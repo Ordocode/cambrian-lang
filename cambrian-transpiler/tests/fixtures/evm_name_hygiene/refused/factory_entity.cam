@@ -1,0 +1,36 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Ported from cambrian-hardening `factory-generated-names/contract.cam`, which renames the framework's name; land refuses the source (E33).
+entity CambrianFactory {
+    routes {
+        view marker() -> u64 => [return(17)]
+    }
+}
+
+entity Host {
+    routes {
+        #[factory_only] constructor(owner:address, _owner:address) => []
+        view first() -> address => [return(m_first)]
+        view second() -> address => [return(m_second)]
+    }
+    m_first: address {
+        in constructor(owner, _owner) => owner
+    }
+    m_second: address {
+        in constructor(owner, _owner) => _owner
+    }
+}
+
+test "source entity keeps its identity" for CambrianFactory {
+    call marker()
+    expect return 17
+}
+
+test "constructor arguments remain distinct" for Host {
+    call constructor(0x11, 0x22)
+    call first()
+    expect return 0x11
+    call second()
+    expect return 0x22
+}

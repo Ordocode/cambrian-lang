@@ -1,0 +1,15 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+import "./ax04_03_mapping_pin_entity.cam"
+
+// Separate admitted input for the prefix-binding probe. The historical fixture
+// remains unchanged: its untyped SEED rejects E30 under checked admission.
+test "mapping pin credit" for MapPinProbe with {
+    m_balances: { SEED => 10 }
+} {
+    let SEED: address = 0x0000000000000000000000000000000000000001
+    call credit(SEED, 5)
+    call read(SEED)
+    expect return 15
+}

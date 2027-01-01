@@ -12,27 +12,37 @@
 //! `evm_domain` (EVM world-model), `evm_namespace` (`evm::*` off EVM),
 //! `solidity_lang` / `lean_lang` (carrier-language expressivity),
 //! `lean_evm_pair` (adapter-pair contracts), `receive_fallback`,
-//! `fuzz_backend_support` (W7), plus the universal `events` / `errors` /
+//! `fuzz_backend_support` (W7), `checked` (checker errors Y / X01 / E31),
+//! plus the universal `events` / `errors` /
 //! `universal` clusters.
 //!
 //! Phase M PM-031: every [`RuleEntry`] carries exactly one diagnostic
 //! code. Same-binding families share a cached walk via [`emit_cached`]
 //! so splitting does not re-walk the AST once per code.
 
+mod checked;
 mod container_compat;
 mod errors;
 mod events;
 mod evm_domain;
 mod evm_namespace;
 mod evm_predicate;
+mod factory_deploy;
+mod on_revert;
 mod fuzz_backend_support;
 mod invariant_identity;
+mod invariant_construction;
 mod lean_evm_pair;
 mod lean_lang;
+mod map_values;
 mod multi_entity_invariants;
 mod receive_fallback;
+mod spec_context;
 mod solidity_lang;
+mod temporal_actions;
 mod tvm_constructs;
+mod total_boundary;
+mod typed_reverts;
 mod universal;
 
 use std::cell::RefCell;
@@ -179,6 +189,13 @@ pub static RULES: &[RuleEntry] = &[
     rule!("V68", RuleBinding::Universal, universal::run_v68),
     rule!("V69", RuleBinding::Universal, universal::run_v69),
     rule!("V70", RuleBinding::Universal, universal::run_v70),
+    rule!("V71", RuleBinding::Universal, universal::run_v71),
+    rule!("V72", RuleBinding::Universal, universal::run_v72),
+    rule!("V73", RuleBinding::Universal, universal::run_v73),
+    rule!("V74", RuleBinding::Universal, universal::run_v74),
+    rule!("V76", RuleBinding::Universal, universal::run_v76),
+    rule!("V77", RuleBinding::Universal, universal::run_v77),
+    rule!("V80", RuleBinding::Universal, universal::run_v80),
     rule!("T1", RuleBinding::Universal, universal::run_t1),
     rule!("T2", RuleBinding::Universal, universal::run_t2),
     rule!("T3", RuleBinding::Universal, universal::run_t3),
@@ -208,6 +225,7 @@ pub static RULES: &[RuleEntry] = &[
     rule!("T30", RuleBinding::Universal, universal::run_t30),
     rule!("T31", RuleBinding::Universal, universal::run_t31),
     rule!("T38", RuleBinding::Universal, universal::run_t38),
+    rule!("T41", RuleBinding::Universal, typed_reverts::run_t41),
     rule!("I1", RuleBinding::Universal, universal::run_i1),
     rule!("I2", RuleBinding::Universal, universal::run_i2),
     rule!("I3", RuleBinding::Universal, universal::run_i3),
@@ -223,6 +241,8 @@ pub static RULES: &[RuleEntry] = &[
     rule!("I14", RuleBinding::Universal, universal::run_i14),
     rule!("I15", RuleBinding::Universal, universal::run_i15),
     rule!("I16", RuleBinding::Universal, universal::run_i16),
+    rule!("I19", RuleBinding::Universal, invariant_construction::validate),
+    rule!("I20", RuleBinding::NotDomains(&[Domain::Evm]), invariant_construction::unsupported_target),
     rule!("W1", RuleBinding::Universal, universal::run_w1),
     rule!("W2", RuleBinding::Universal, universal::run_w2),
     rule!("W3", RuleBinding::Universal, universal::run_w3),
@@ -231,16 +251,18 @@ pub static RULES: &[RuleEntry] = &[
     rule!("W6", RuleBinding::Universal, universal::run_w6),
     rule!("W8", RuleBinding::Universal, universal::run_w8),
     rule!("W9", RuleBinding::Universal, universal::run_w9),
-    rule!("W11", RuleBinding::Universal, universal::run_w11),
     rule!("W13", RuleBinding::Universal, universal::run_w13),
     rule!("W14", RuleBinding::Universal, universal::run_w14),
     rule!("W15", RuleBinding::Universal, universal::run_w15),
     rule!("V34", RuleBinding::Universal, events::run_v34),
     rule!("V35", RuleBinding::Universal, events::run_v35),
+    rule!("T44", RuleBinding::Universal, events::run_t44),
+    rule!("T45", RuleBinding::Universal, events::run_t45),
     rule!("V38", RuleBinding::Universal, errors::run_v38),
     rule!("V39", RuleBinding::Universal, errors::run_v39),
     // --- Targeted (every concrete target; not target-less validate) ---
     rule!("W7", RuleBinding::Targeted, fuzz_backend_support::run),
+    rule!("T42", RuleBinding::Targeted, typed_reverts::run_t42),
     rule!(
         "E01",
         RuleBinding::NotDomains(&[Domain::Tvm]),
@@ -265,11 +287,6 @@ pub static RULES: &[RuleEntry] = &[
         "E04",
         RuleBinding::NotDomains(&[Domain::Tvm, Domain::Container]),
         tvm_constructs::run_e04
-    ),
-    rule!(
-        "E05",
-        RuleBinding::NotDomains(&[Domain::Tvm, Domain::Container]),
-        tvm_constructs::run_e05
     ),
     rule!(
         "E10",
@@ -301,6 +318,7 @@ pub static RULES: &[RuleEntry] = &[
         RuleBinding::NotDomains(&[Domain::Tvm, Domain::Container]),
         tvm_constructs::run_e26
     ),
+    rule!("E34", RuleBinding::Targeted, on_revert::run_e34),
     rule!(
         "E24",
         RuleBinding::Domains(&[Domain::Container]),
@@ -311,6 +329,17 @@ pub static RULES: &[RuleEntry] = &[
         RuleBinding::Domains(&[Domain::Container, Domain::Evm]),
         container_compat::run_e25
     ),
+    // --- Checker over constants and selected pure functions (EVM and Lean) ---
+    rule!("Y01", RuleBinding::Domains(&[Domain::Evm]), checked::run_y01),
+    rule!("Y02", RuleBinding::Domains(&[Domain::Evm]), checked::run_y02),
+    rule!("Y03", RuleBinding::Domains(&[Domain::Evm]), checked::run_y03),
+    rule!("Y04", RuleBinding::Domains(&[Domain::Evm]), checked::run_y04),
+    rule!("Y05", RuleBinding::Domains(&[Domain::Evm]), checked::run_y05),
+    rule!("E31", RuleBinding::Domains(&[Domain::Evm]), checked::run_e31),
+    rule!("V78", RuleBinding::Domains(&[Domain::Evm]), map_values::run_v78),
+    rule!("V81", RuleBinding::Domains(&[Domain::Evm]), factory_deploy::run_v81),
+    rule!("T43", RuleBinding::Domains(&[Domain::Evm]), spec_context::run_t43),
+    rule!("W11", RuleBinding::NotDomains(&[Domain::Evm]), factory_deploy::run_w11),
     // --- EVM world-model rules (all EVM-domain cores) ---
     rule!(
         "E09",
@@ -346,6 +375,11 @@ pub static RULES: &[RuleEntry] = &[
         "V63",
         RuleBinding::Domains(&[Domain::Evm]),
         evm_domain::run_v63
+    ),
+    rule!(
+        "V75",
+        RuleBinding::Domains(&[Domain::Evm]),
+        evm_domain::run_v75
     ),
     rule!(
         "V36",
@@ -426,14 +460,19 @@ pub static RULES: &[RuleEntry] = &[
         solidity_lang::run_e21
     ),
     rule!(
-        "E23",
-        RuleBinding::Language(Language::Solidity),
-        solidity_lang::run_e23
-    ),
-    rule!(
         "E29",
         RuleBinding::Language(Language::Solidity),
         solidity_lang::run_e29
+    ),
+    rule!(
+        "X01",
+        RuleBinding::Targeted,
+        checked::run_x01
+    ),
+    rule!(
+        "X02",
+        RuleBinding::Domains(&[Domain::Evm]),
+        solidity_lang::run_x02
     ),
     rule!(
         "T39",
@@ -485,6 +524,27 @@ pub static RULES: &[RuleEntry] = &[
         RuleBinding::Language(Language::Lean),
         lean_lang::run_l16
     ),
+    rule!(
+        "L17",
+        RuleBinding::Language(Language::Lean),
+        lean_lang::run_l17
+    ),
+    rule!(
+        "L18",
+        RuleBinding::Language(Language::Lean),
+        lean_lang::run_l18
+    ),
+    rule!(
+        "L19",
+        RuleBinding::Language(Language::Lean),
+        total_boundary::run_l19
+    ),
+    rule!(
+        "L20",
+        RuleBinding::Language(Language::Lean),
+        temporal_actions::run_l20
+    ),
+    rule!("V79", RuleBinding::NotDomains(&[Domain::Evm]), temporal_actions::run_v79),
     // --- Adapter-pair contracts ---
     rule!(
         "L8",
@@ -495,11 +555,6 @@ pub static RULES: &[RuleEntry] = &[
         "L9",
         RuleBinding::Pair(Domain::Evm, Language::Lean),
         lean_evm_pair::run_l9
-    ),
-    rule!(
-        "L10",
-        RuleBinding::Pair(Domain::Evm, Language::Lean),
-        lean_evm_pair::run_l10
     ),
     rule!(
         "L11",
@@ -515,12 +570,12 @@ mod tests {
 
     /// All E-codes and L-codes that the family walks can emit.
     const EVM_FAMILY_CODES: &[&str] = &[
-        "E01", "E02", "E03", "E04", "E05", "E06", "E07", "E08", "E09", "E10", "E11", "E12", "E13",
-        "E14", "E15", "E16", "E17", "E18", "E19", "E20", "E21", "E22", "E23", "E24", "E25", "E26",
-        "E28", "E29",
+        "E01", "E02", "E03", "E04", "E06", "E07", "E08", "E09", "E10", "E11", "E12", "E13",
+        "E14", "E15", "E16", "E17", "E18", "E19", "E20", "E21", "E22", "E24", "E25", "E26",
+        "E28", "E29", "E31", "X01", "X02", "Y01", "Y02", "Y03", "Y04", "Y05",
     ];
     const LEAN_FAMILY_CODES: &[&str] = &[
-        "L1", "L2", "L5", "L6", "L7", "L8", "L9", "L10", "L11", "L13", "L14", "L15", "L16",
+        "L1", "L2", "L5", "L6", "L7", "L8", "L9", "L11", "L13", "L14", "L15", "L16", "L17", "L18", "L19", "L20",
     ];
 
     #[test]

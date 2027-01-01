@@ -1,0 +1,66 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Land audit H (fbdb0b1d): each call step of a generated Foundry test is its own
+// Solidity block, so these compile without via-IR ("stack too deep" before).
+entity ScopeProbe {
+    routes {
+        value() -> u64 => [return(41)]
+    }
+}
+
+test "successive reads" for ScopeProbe {
+    let owner = 0x00000000000000000000000000000000000000f1
+    call value()
+    expect return 41
+    call value()
+    expect return 41
+    call value()
+    expect return 41
+    call value()
+    expect return 41
+    call value()
+    expect return 41
+    call value()
+    expect return 41
+    call value()
+    expect return 41
+    call value()
+    expect return 41
+    call value()
+    expect return 41
+    call value()
+    expect return 41
+    call value()
+    expect return 41
+    call value()
+    expect return 41
+    call value()
+    expect return 41
+    call value()
+    expect return 41
+    msg { sender: owner }
+    call value()
+    expect return 41
+}
+
+entity ArgumentProbe {
+    error Rejected();
+    routes {
+        check_value(a: address, b: address, c: address, d: address) -> u64
+            where a != b : throw Rejected()
+            => [return(41)]
+    }
+}
+
+test "successive reverts" for ArgumentProbe {
+    let owner = 0x00000000000000000000000000000000000000f1
+    call check_value(owner, owner, owner, owner)
+    expect throw Rejected()
+    call check_value(owner, owner, owner, owner)
+    expect throw Rejected()
+    call check_value(owner, owner, owner, owner)
+    expect throw Rejected()
+    call check_value(owner, owner, owner, owner)
+    expect throw Rejected()
+}

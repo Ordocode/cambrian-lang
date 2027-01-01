@@ -9,6 +9,9 @@
 //!
 //! See `docs/AUDIT_EVM_LEAN.md` §6 Phase I Wave 4b.
 
+#[path = "harness/tools.rs"]
+mod tools;
+use tools::has_forge;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,7 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use cambrian_transpiler::codegen::{EvmSolidityBackend, OutputBackend};
 use cambrian_transpiler::project::Project;
 use cambrian_transpiler::validate::{
-    self, check_evm_target_compat_with, validate_project_config, Diagnostic, Severity,
+    self, validate_project_config, Diagnostic, Severity,
 };
 
 const FOUNDRY_TOML: &str = r#"[profile.default]
@@ -295,7 +298,7 @@ fn cells() -> Vec<EvmExprCell> {
             id: "T-EVM-EX-011",
             lean_mirror: "T-LEAN-EX-011",
             hypothesis: "EVM-EX-H1",
-            program: program("", "now() -> u64 => [ let t = sys::timestamp; return(t) ]"),
+            program: program("", "now() -> u64 => [ let t = sys::timestamp; return(t as u64) ]"),
             expect: Expect::Faithful,
         },
         EvmExprCell {
@@ -398,14 +401,6 @@ fn unique_out_dir(tag: &str) -> PathBuf {
     ))
 }
 
-fn has_forge() -> bool {
-    Command::new("forge")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
-
 fn has_blocking_errors(diags: &[Diagnostic]) -> bool {
     diags
         .iter()
@@ -416,7 +411,11 @@ fn collect_evm_diagnostics(project: &Project) -> Vec<Diagnostic> {
     let mut diags = validate::validate(&project.merged);
     diags.extend(validate_project_config(&project.config));
     let det = project.config.resolved_deterministic_addresses();
-    diags.extend(check_evm_target_compat_with(&project.merged, det));
+    diags.extend(cambrian_transpiler::validate::check_target_compat(
+        &project.merged,
+        cambrian_transpiler::target::Target::Evm,
+        det,
+    ));
     diags
 }
 

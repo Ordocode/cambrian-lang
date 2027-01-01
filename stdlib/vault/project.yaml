@@ -24,12 +24,9 @@
 # caller's number. It is a fixture, not a component — nothing outside this
 # directory imports it and it is not in the stdlib catalog.
 #
-# There is no `.mut.cam` here and no `project.lean.yaml` to run one from.
-# Every vault route captures a value from a call into the asset
-# (`var paid = transferFrom(...) ~> m_asset`), and the Lean backend rejects
-# such a capture unless it is wrapped in `rescue`, which that backend does not
-# support (P3/L9 against L12). The alarm test is therefore written the other
-# way round, against the EVM build: `mutants.txt` lists eleven real defects,
+# There is no `.mut.cam` here. `project.lean.yaml` builds the same sources on
+# Lean, but nothing samples them there yet, so the alarm test is written the
+# other way round, against the EVM build: `mutants.txt` lists eleven real defects,
 # and `../../scripts/mutation-check.sh .` requires the shipped suite to go red
 # on each one — plus a control mutant that must survive, so a broken sandbox
 # cannot pass itself off as a perfect score.

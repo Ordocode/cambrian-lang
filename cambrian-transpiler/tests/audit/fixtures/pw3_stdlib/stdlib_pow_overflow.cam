@@ -1,7 +1,7 @@
 // Copyright (C) 2025-2026 The Cambrian Authors
 // SPDX-License-Identifier: GPL-3.0-only
 
-// PW3-G-009: std::math::pow overflow — EVM checked mul reverts; Lean BitVec may wrap.
+// PW3-G-009: std::math::pow overflow of the carrier u64 — EVM Panic(0x11); Lean BitVec may wrap.
 
 entity StdPowOverflow {
     routes {

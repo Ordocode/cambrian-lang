@@ -1,0 +1,39 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// A suite whose bodies construct the subject themselves (one expecting a
+// throw) gets no `setUp` instance, which default arguments would refuse;
+// a redeploy expected to revert keeps the subject it had.
+entity Guarded {
+    routes {
+        #[factory_only]
+        constructor(owner: address) where owner != 0x0000000000000000000000000000000000000000 : throw 300 => []
+        view who() -> address => [return(m_owner)]
+    }
+    m_owner: address { in constructor(owner) => owner }
+}
+
+test "zero owner refused" for Guarded {
+    call constructor(0x0000000000000000000000000000000000000000)
+    expect throw 300
+}
+
+test "owner kept" for Guarded {
+    call constructor(0x0000000000000000000000000000000000000a11)
+    call who() expect return 0x0000000000000000000000000000000000000a11
+}
+
+entity Empty {
+    identity id: u64
+    routes {
+        #[factory_only] constructor() => []
+        view readIdentity() -> u64 => [return(id)]
+    }
+    count: u64 { in constructor() => 1 }
+}
+
+test "redeploy keeps the instance" for Empty {
+    call constructor()
+    call constructor() expect throw platform::Create2Occupied
+    expect state { count: 1 }
+}

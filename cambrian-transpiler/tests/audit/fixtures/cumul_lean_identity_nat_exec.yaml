@@ -1,0 +1,12 @@
+# Copyright (C) 2025-2026 The Cambrian Authors
+# SPDX-License-Identifier: GPL-3.0-only
+
+name: cumul_lean_identity_nat_exec
+target: lean
+deterministic_addresses: true
+output_dir: build/
+lean:
+  numerics: nat
+  intrinsics: executable
+sources:
+  - cumul_lean_addr_nat.cam

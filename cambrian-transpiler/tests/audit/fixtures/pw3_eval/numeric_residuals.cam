@@ -1,0 +1,26 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Integer forms the Lean route printer lowers by value (P11b-6a): checked
+// negation, explicit casts that change the sign, `min / -1`, `usize`
+// arithmetic under BitVec numerics, signed ranges and signed bitwise operators.
+// Each Lean oracle decides the EVM results of `P11bNumericResiduals.t.sol`.
+
+entity NumProbe {
+    routes {
+        #[factory_only]
+        constructor() => []
+        neg(a: i64) -> i64 => [ return(-a) ]
+        to_unsigned(a: i64) -> u64 => [ return(a as u64) ]
+        to_signed(a: u64) -> i64 => [ return(a as i64) ]
+        narrow(a: i64) -> i8 => [ return(a as i8) ]
+        quotient(a: i64, b: i64) -> i64 => [ return(a / b) ]
+        magnitude(a: i64) -> U256 => [ return(std::math::abs(a) as U256) ]
+        last_index(xs: Vec<U256>) -> usize => [ return(xs.len() - 1) ]
+        count_byte(xs: Vec<U256>) -> u8 => [ return(xs.len() as u8) ]
+        index_of_signed(a: i64) -> usize => [ return(a as usize) ]
+        signed_sum(a: i64) -> i64 => [ return(((a - 3)..a).fold(0 as i64, |acc, i| acc + i)) ]
+        bits(a: i64, b: i64) -> i64 => [ return((a & b) + (a | b) * 16 + (a ^ b) * 256) ]
+        halve(a: i64) -> i64 => [ return(a >> 1) ]
+    }
+}

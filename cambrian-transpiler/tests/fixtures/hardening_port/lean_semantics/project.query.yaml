@@ -1,0 +1,11 @@
+# Copyright (C) 2025-2026 The Cambrian Authors
+# SPDX-License-Identifier: GPL-3.0-only
+
+name: lean-semantics-query
+target: lean
+deterministic_addresses: true
+sources: [Query.cam]
+output_dir: build-query
+lean:
+  numerics: nat
+  proof_helpers: false

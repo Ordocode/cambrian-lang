@@ -1,0 +1,12 @@
+# Copyright (C) 2025-2026 The Cambrian Authors
+# SPDX-License-Identifier: GPL-3.0-only
+
+name: lean-transforms-nat
+target: lean
+deterministic_addresses: true
+lean:
+  numerics: nat
+  proof_helpers: false
+sources:
+  - LeanTransforms.cam
+output_dir: build-lean-nat/

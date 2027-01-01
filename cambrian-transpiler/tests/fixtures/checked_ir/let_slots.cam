@@ -1,0 +1,45 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// `let` slot shapes for the Checked IR corpus test: each binding's checked type
+// must equal the declaration the legacy EVM printer emits for it.
+
+pure fn mixed(a: u8, b: U256, c: u32) -> U256 {
+    let x = a + b;
+    let y = b * c;
+    let z = c + a;
+    let w = 5 + 7;
+    let v = if a > 1 { c } else { a };
+    let u = if b > 0 { b } else { 3 };
+    let big = 340282366920938463463374607431768211455;
+    let t = (a as u16) * 2;
+    let m = std::math::min(a, c);
+    let q = x - 1;
+    x + y + z + w + v + u + big + t + m + q
+}
+
+pure fn pick(s: u8, a: U256) -> U256 {
+    let r = match s { 0 => a + 1, _ => a };
+    let k = match s { 0 => 1, _ => 2 };
+    r + k
+}
+
+pure fn signed(a: i64, b: i32) -> i64 {
+    let s = a + b;
+    let n = -b;
+    s + n
+}
+
+entity LetSlots {
+    routes {
+        bump(a: u8, b: U256, c: u32) => []
+    }
+
+    m_total: U256 {
+        in bump(a, b, c) => m_total + mixed(a, b, c) + pick(a, b)
+    }
+
+    m_signed: i64 {
+        in bump(a, b, c) => signed(m_signed, 1)
+    }
+}

@@ -1,0 +1,55 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// False claims about the same entity: each fails under Forge, and
+// ProofsWrong.lean proves its negation on the Lean model.
+entity Vault {
+    routes {
+        #[factory_only] constructor() => []
+        accept pay() => []
+        poke() => []
+    }
+    m_seed: U256 { in constructor() => msg::value }
+    m_total: U256 {
+        in constructor() => 0
+        in pay() => m_total + msg::value
+    }
+    m_pays: U256 {
+        in constructor() => 0
+        in pay() => m_pays + 1
+    }
+    m_pokes: U256 {
+        in constructor() => 0
+        in poke() => m_pokes + 1
+    }
+}
+
+property "the pin reaches every call" for Vault ctx { msg::value: 7 } {
+    call pay()
+    call pay()
+    expect m_total == 14
+}
+
+property "the deployment takes the pin" for Vault ctx { msg::value: 7 } {
+    call pay()
+    expect m_seed == 7
+}
+
+invariant "nothing is paid" for Vault {
+    ctx { msg::value: 3 }
+    action pay() { }
+    check m_total == 0
+}
+
+invariant "a pin stops the other actions" for Vault {
+    ctx { msg::value: 3 }
+    action pay() { }
+    action poke() { }
+    check m_pokes == 0
+}
+
+invariant "no value is paid" for Vault {
+    ctx { msg::value: * }
+    action pay() { assume msg::value > 0 }
+    check m_total == 0
+}

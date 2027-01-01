@@ -6,5 +6,7 @@ target: lean
 output_dir: build/
 lean:
   intrinsics: executable
+  # The pins read BitVec emission; `nat` is the default numerics.
+  numerics: overflow-wrap
 sources:
   - lean_h4_typed_send_value.cam

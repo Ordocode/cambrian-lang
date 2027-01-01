@@ -1,0 +1,8 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+test "overflow" for Box {
+    call addw(200)
+    call addw(100)
+    expect panic 0x11
+}

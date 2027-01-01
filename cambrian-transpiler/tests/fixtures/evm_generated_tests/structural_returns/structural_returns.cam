@@ -1,0 +1,37 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// `expect return` of a record, nested record, `Option`, payload enum and
+// `Vec<u64>` compares through the structural-equality helpers.
+enum Mode {Off,On}
+enum K { A, B(u64) }
+record Flags {mode:Mode,n:u64}
+record Outer {f:Flags,s:String,v:Vec<u64>,o:Option<Flags>,k:K}
+entity FlagProbe {
+ routes {
+  view echo(value:Flags)->Flags=>[return(value)]
+  view mk(n:u64)->Outer=>[return(Outer{f:Flags{mode:Mode::On,n:n},s:"x",v:array(n,n),o:some(Flags{mode:Mode::Off,n:1}),k:K::B(n)})]
+  view pair(n:u64)->(Flags,u64)=>[return((Flags{mode:Mode::On,n:n}, n))]
+  view vec(n:u64)-> Vec<u64> =>[return(array(n))]
+ }
+}
+test "struct echo" for FlagProbe {
+ let e = Flags{mode:Mode::On,n:3}
+ call echo(e)
+ expect return e
+}
+test "outer" for FlagProbe {
+ let e = Outer{f:Flags{mode:Mode::On,n:4},s:"x",v:array(4,4),o:some(Flags{mode:Mode::Off,n:1}),k:K::B(4)}
+ call mk(4)
+ expect return e
+}
+test "tuple" for FlagProbe {
+ let e = Flags{mode:Mode::On,n:2}
+ call pair(2)
+ expect return (e, 2)
+}
+test "vec" for FlagProbe {
+ let e: Vec<u64> = array(7)
+ call vec(7)
+ expect return e
+}

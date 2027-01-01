@@ -3,14 +3,19 @@
 
 # Canonical SMAFD dual-target layout — EVM / Foundry leg.
 # See README.md in this directory.
+name: smafd-canonical
 target: evm
 deterministic_addresses: true
 output_dir: build/
 sources:
   - cambrian-contracts/RehearsalToken.cam
+  - cambrian-contracts/RhtRegistry.cam
   - docs/cambrian-spec/RehearsalToken.properties.cam
+  - docs/cambrian-spec/RehearsalToken.multi.properties.cam
   - cambrian-contracts/RehearsalToken.test.cam
+  - cambrian-contracts/RehearsalToken.evm.test.cam
   - cambrian-contracts/RehearsalToken.integration.test.cam
   - cambrian-contracts/RehearsalToken.fuzz.cam
   - cambrian-contracts/RehearsalToken.invariant.cam
   - cambrian-contracts/RehearsalToken.invariant_ctor_mint.cam
+  - cambrian-contracts/RehearsalToken.multi.invariant.cam

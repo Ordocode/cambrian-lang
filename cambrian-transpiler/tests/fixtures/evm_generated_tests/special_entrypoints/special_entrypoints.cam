@@ -1,0 +1,55 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+entity Inbox {
+ routes {
+  accept receive() where msg::value != 13 : throw 77 => []
+  #[factory_only] constructor()=>[]
+  fallback() where msg::value != 13 : throw 78 => []
+ }
+ m_received:u64{in receive()=>m_received+1}
+ m_fallback:u64{in fallback()=>m_fallback+1}
+ m_paid:U256{in receive()=>m_paid+msg::value in fallback()=>m_paid+msg::value}
+ m_sender:address{in receive()=>msg::sender in fallback()=>msg::sender}
+ m_origin:address{in receive()=>sys::origin in fallback()=>sys::origin}
+}
+entity OtherInbox {
+ routes { accept receive()=>[] #[factory_only] constructor()=>[] fallback()=>[] }
+ m_received:u64{in receive()=>m_received+1}
+ m_fallback:u64{in fallback()=>m_fallback+1}
+ m_paid:U256{in receive()=>m_paid+msg::value in fallback()=>m_paid+msg::value}
+}
+test "dispatch value sender origin and rollback" for Inbox {
+ msg{sender:0xa11,value:55}
+ sys{origin:0xb22}
+ call receive()
+ expect state{m_received:1,m_fallback:0,m_paid:55,m_sender:0xa11,m_origin:0xb22}
+ msg{value:0}
+ call fallback()
+ expect state{m_received:1,m_fallback:1,m_paid:55,m_sender:0xa11,m_origin:0xb22}
+ msg{value:13}
+ call receive()
+ expect throw 77
+ expect state{m_received:1,m_fallback:1,m_paid:55}
+ msg{value:13}
+ call fallback()
+ expect throw 78
+ expect state{m_received:1,m_fallback:1,m_paid:55}
+ msg{value:7}
+ call fallback()
+ expect state{m_received:1,m_fallback:2,m_paid:62,m_sender:0xa11,m_origin:0xb22}
+}
+invariant "single dispatch" for Inbox {
+ action receive(){}
+ action fallback(){}
+ check m_received == trace::count(receive)
+ check m_fallback == trace::count(fallback)
+}
+invariant "multi dispatch" for {a:Inbox,b:OtherInbox} {
+ action a.receive(){}
+ action a.fallback(){}
+ action b.receive(){}
+ action b.fallback(){}
+ check a.m_received + b.m_received == trace::count(receive)
+ check a.m_fallback + b.m_fallback == trace::count(fallback)
+}

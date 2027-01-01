@@ -1,0 +1,18 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+entity FromSkip {
+    routes {
+        #[factory_only]
+        constructor() => []
+        secret() from Admin(m_id) : throw 1 => []
+    }
+
+    m_id: U256 {
+        in constructor() => 7
+    }
+}
+
+test "skip from ignored" for FromSkip skip from {
+    call secret()
+}

@@ -1,0 +1,12 @@
+# Copyright (C) 2025-2026 The Cambrian Authors
+# SPDX-License-Identifier: GPL-3.0-only
+
+# The Lean project's sources on Foundry: the second oracle for its properties.
+name: smafd_run7b
+target: evm
+output_dir: build-evm/
+deterministic_addresses: true
+sources:
+  - cambrian-contracts/RehearsalToken.cam
+  - docs/cambrian-spec/RehearsalToken.properties.cam
+  - cambrian-contracts/RehearsalToken.invariant.cam

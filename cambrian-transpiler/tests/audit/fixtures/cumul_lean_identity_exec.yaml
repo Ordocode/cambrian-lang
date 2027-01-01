@@ -1,0 +1,13 @@
+# Copyright (C) 2025-2026 The Cambrian Authors
+# SPDX-License-Identifier: GPL-3.0-only
+
+name: cumul_lean_identity_exec
+target: lean
+deterministic_addresses: true
+output_dir: build/
+lean:
+  # The Lean checks are written against BitVec emission; `nat` is the default numerics.
+  numerics: overflow-wrap
+  intrinsics: executable
+sources:
+  - cumul_lean_addr_axiom.cam

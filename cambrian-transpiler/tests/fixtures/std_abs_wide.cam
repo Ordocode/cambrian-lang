@@ -1,0 +1,54 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// T-STD-DIFF-004: `std::math::abs` against exact values (`std_abs_wide.tsv`)
+// on EVM and in every `lean.numerics` mode.
+
+pure fn pureAbs(x: int256) -> int256 { std::math::abs(x) }
+// Fails through a call only.
+pure fn callsAbs(x: int256) -> int256 { pureAbs(x) }
+// These cannot fail.
+pure fn literalAbs() -> int256 { std::math::abs(-5 as int256) }
+pure fn widenedAbs(x: i8) -> int256 { std::math::abs(x as int256) }
+pure fn unsignedAbs(x: U256) -> U256 { std::math::abs(x) }
+// A bare number: a minus sign or a signed result picks the signed overload.
+pure fn bareNegative() -> int256 { std::math::abs(-5) }
+pure fn barePositive() -> int256 { std::math::abs(6) }
+pure fn bareUnsigned() -> U256 { std::math::abs(7) }
+pure fn bareSign() -> int256 { std::math::sign(-5) + std::math::sign(-6) + std::math::sign(7) }
+
+entity StdAbsWide {
+    routes {
+        #[factory_only]
+        constructor() => []
+
+        view abs8(x: i8) -> i8 => [ return(std::math::abs(x)) ]
+        view abs64(x: i64) -> i64 => [ return(std::math::abs(x)) ]
+        view abs128(x: i128) -> i128 => [ return(std::math::abs(x)) ]
+        view abs256(x: int256) -> int256 => [ return(std::math::abs(x)) ]
+        view pureAbs256(x: int256) -> int256 => [ return(callsAbs(x)) ]
+
+        view literal() -> int256 => [ return(literalAbs()) ]
+        view widened(x: i8) -> int256 => [ return(widenedAbs(x)) ]
+        view unsigned(x: U256) -> U256 => [ return(unsignedAbs(x)) ]
+        view bareSigned() -> (int256, int256) => [ return(bareNegative(), barePositive()) ]
+        view bare() -> (U256, int256) => [ return(bareUnsigned(), bareSign()) ]
+
+        storeAbs8(x: i8) => []
+        storeAbs256(x: int256) => []
+        storeBare() => []
+    }
+
+    m_word: int256 {
+        in constructor() => 0
+        in storeAbs256(x) => std::math::abs(x)
+        in storeBare() => std::math::abs(-8)
+    }
+    m_byte: i8 {
+        in constructor() => 0
+        in storeAbs8(x) => std::math::abs(x)
+        in storeBare() => std::math::abs(9)
+    }
+    m_fixed: int256 = std::math::abs(-7 as int256) {}
+    m_bare: int256 = std::math::abs(-10) {}
+}

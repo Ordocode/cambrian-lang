@@ -159,7 +159,6 @@ pub fn tarjan_sccs(
 }
 
 /// Convenience: build a name→index map for `Hash`+`Eq` keys.
-#[allow(dead_code)]
 pub fn index_map<T: Eq + Hash + Clone>(items: &[T]) -> HashMap<T, usize> {
     items
         .iter()

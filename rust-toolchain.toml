@@ -1,0 +1,8 @@
+# Copyright (C) 2025-2026 The Cambrian Authors
+# SPDX-License-Identifier: GPL-3.0-only
+
+# The one Rust version for every build, local or CI. Bump it deliberately: a
+# newer cargo can move build files that tests rely on (1.100 did).
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"

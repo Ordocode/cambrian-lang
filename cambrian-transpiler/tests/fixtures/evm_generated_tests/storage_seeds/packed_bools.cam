@@ -1,0 +1,51 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+entity PackedBoolSeed {
+    routes { view inspect() => [] }
+    m_first: bool {}
+    m_account: address {}
+    m_middle: bool {}
+    m_counter: u64 {}
+    m_tail: u128 {}
+    m_last: bool {}
+    m_full: U256 {}
+    m_boundary: bool {}
+}
+
+property "packed bool seeds preserve every adjacent carrier"
+    (first: bool, account: address, middle: bool, counter: u64,
+     tail: u128, last: bool, full: U256, boundary: bool)
+    for PackedBoolSeed
+    with { m_first: first, m_account: account, m_middle: middle,
+           m_counter: counter, m_tail: tail, m_last: last,
+           m_full: full, m_boundary: boundary } {
+    call inspect()
+    expect state { m_first: first, m_account: account, m_middle: middle,
+                   m_counter: counter, m_tail: tail, m_last: last,
+                   m_full: full, m_boundary: boundary }
+}
+
+test "false flags preserve maximum adjacent words" for PackedBoolSeed
+    with { m_first: false, m_account: 0xffffffffffffffffffffffffffffffffffffffff,
+           m_middle: false, m_counter: 18446744073709551615,
+           m_tail: 340282366920938463463374607431768211455, m_last: false,
+           m_full: 115792089237316195423570985008687907853269984665640564039457584007913129639935,
+           m_boundary: false } {
+    call inspect()
+    expect state { m_first: false, m_account: 0xffffffffffffffffffffffffffffffffffffffff,
+                   m_middle: false, m_counter: 18446744073709551615,
+                   m_tail: 340282366920938463463374607431768211455, m_last: false,
+                   m_full: 115792089237316195423570985008687907853269984665640564039457584007913129639935,
+                   m_boundary: false }
+}
+
+test "true flags preserve zero adjacent words" for PackedBoolSeed
+    with { m_first: true, m_account: 0x0000000000000000000000000000000000000000,
+           m_middle: true, m_counter: 0, m_tail: 0, m_last: true,
+           m_full: 0, m_boundary: true } {
+    call inspect()
+    expect state { m_first: true, m_account: 0x0000000000000000000000000000000000000000,
+                   m_middle: true, m_counter: 0, m_tail: 0, m_last: true,
+                   m_full: 0, m_boundary: true }
+}

@@ -1,6 +1,8 @@
 # Rust build artifacts
 target/
 Cargo.lock
+!/Cargo.lock
+!/release/overlay/Cargo.lock
 
 # Generated parser (rebuilt by lalrpop)
 cambrian-transpiler/src/cambrian.rs
@@ -63,3 +65,6 @@ build-lean/
 
 # Local-only transpile output for contracts/project_trace_invariant.yaml (tests codegen in-memory)
 contracts/build_trace_invariant/
+
+# Scratch project files of tests/test_hardening_fixtures.rs (removed after each unit)
+.fixture-port-*.yaml

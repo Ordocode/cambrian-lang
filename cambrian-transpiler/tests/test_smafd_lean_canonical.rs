@@ -5,6 +5,9 @@
 //!
 //! Fixture: `tests/fixtures/smafd_canonical/` + `project.lean.yaml`
 
+#[path = "harness/tools.rs"]
+mod tools;
+use tools::has_lake;
 use std::path::PathBuf;
 
 use cambrian_transpiler::codegen::{LeanBackend, OutputBackend};
@@ -12,15 +15,6 @@ use cambrian_transpiler::project::Project;
 
 fn fixture_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/smafd_canonical")
-}
-
-fn has_lake() -> bool {
-    use std::process::Command;
-    Command::new("lake")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
 }
 
 fn transpile_lean_spec() -> String {
@@ -90,8 +84,12 @@ const EXPECTED_SPEC_THEOREM_SLUGS: &[&str] = &[
     "prop_rht_016_allowancereflectsstorage",
     "prop_rht_017_totalsupplyreflectsstorage",
     "prop_rht_021_ownerisdeployer",
+    "prop_rht_m01_registrypointsattoken",
+    "prop_rht_m02_foreignconstinassume",
+    "prop_rht_m03_deploypositionalinitonly",
     "cp_001_stateful_fixed_total_supply",
     "cp_002_ctor_mint_only_total_supply",
+    "inv_rht_m01_token_supply_and_registry_pointer_stable",
 ];
 
 fn prop_rht_013_fragment(spec: &str) -> &str {
@@ -137,11 +135,11 @@ fn smafd_plf16_prop_rht_013_dual_throw_error_arms() {
     let spec = transpile_lean_spec();
     let frag = prop_rht_013_fragment(&spec);
     assert!(
-        frag.contains("n_throw_0 = 201"),
+        frag.contains("thrown_0 = Cambrian.ThrowCode.ofNat 201"),
         "first transferFrom throw must match code 201, not bare False:\n{frag}"
     );
     assert!(
-        frag.contains("n_throw_1 = 201"),
+        frag.contains("thrown_1 = Cambrian.ThrowCode.ofNat 201"),
         "second transferFrom throw must match code 201:\n{frag}"
     );
     assert!(
@@ -150,29 +148,16 @@ fn smafd_plf16_prop_rht_013_dual_throw_error_arms() {
     );
 }
 
+/// The property deploys as the factory owner and then acts as `deployer` (Theme 6 Q3: a
+/// `msg { sender }` before the first constructor call would make `deployer` the factory
+/// caller). Lean keeps the authored order.
 #[test]
-fn smafd_lean_canonical_prop_deployer_ctx_before_constructor() {
-    let spec = transpile_lean_spec();
-    let frag = prop_rht_001_fragment(&spec);
-    let ctx_line = frag
-        .find("let ctx := { ctx with sender := deployer }")
-        .expect("deployer ctx update");
-    let ctor_line = frag
-        .find("RehearsalToken.Routes.constructor")
-        .expect("constructor route call");
-    assert!(
-        ctx_line < ctor_line,
-        "canonical property must set MsgCtx.sender before constructor:\n{frag}"
-    );
-}
-
-#[test]
-fn smafd_lean_canonical_prop_no_ctor_under_default_sender() {
+fn smafd_lean_canonical_prop_sender_follows_the_constructor() {
     let spec = transpile_lean_spec();
     let frag = prop_rht_001_fragment(&spec);
     assert!(
-        !frag.contains("let w := RehearsalToken.Routes.constructor w inst ctx deployer\n  let ctx := { ctx with sender"),
-        "must not call constructor before msg ctx update (PL-F anti-pattern):\n{frag}"
+        frag.contains("let w := RehearsalToken.Routes.constructor w inst ctx deployer\n  let ctx := { ctx with sender := deployer, origin := deployer }"),
+        "the constructor runs under the default sender, then the ctx switches to deployer:\n{frag}"
     );
 }
 
@@ -191,10 +176,7 @@ fn smafd_lean_canonical_lake_build_smoke() {
     // `project.lean.yaml` pins `output_dir: build-lean/` (relative to fixture root).
     let out = fixture_dir().join("build-lean");
     let yaml = fixture_dir().join("project.lean.yaml");
-    let status = Command::new(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../target/release/cambrian-transpiler"),
-    )
+    let status = Command::new(env!("CARGO_BIN_EXE_cambrian-transpiler"))
         .args(["--project", yaml.to_str().unwrap(), "--target", "lean"])
         .status()
         .expect("transpile");

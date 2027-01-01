@@ -55,7 +55,7 @@ entity Staking {
         view getPendingReward(staker: address) -> Amount
             where m_stakes.exists(staker) : throw 2 => [
             let info = m_stakes[staker];
-            let now = msg::timestamp;
+            let now = msg::timestamp as u64;
             let duration = now - info.last_claim;
             let pending = calc_reward(info.amount, duration, 500) + info.accumulated_reward;
             return(pending)
@@ -91,7 +91,7 @@ entity Staking {
     m_stakes: HashMap<address, StakeInfo> {
         in stake(amount) => {
             let sender = msg::sender;
-            let now = msg::timestamp;
+            let now = msg::timestamp as u64;
             let info = if m_stakes.exists(sender) {
                 let existing = m_stakes[sender];
                 let duration = now - existing.last_claim;
@@ -113,7 +113,7 @@ entity Staking {
         }
         in unstake(amount) => {
             let sender = msg::sender;
-            let now = msg::timestamp;
+            let now = msg::timestamp as u64;
             let existing = m_stakes[sender];
             let duration = now - existing.last_claim;
             let new_reward = calc_reward(existing.amount, duration, 500);
@@ -126,7 +126,7 @@ entity Staking {
         }
         in claimRewards() => {
             let sender = msg::sender;
-            let now = msg::timestamp;
+            let now = msg::timestamp as u64;
             let existing = m_stakes[sender];
             let updated = existing {
                 last_claim: now,

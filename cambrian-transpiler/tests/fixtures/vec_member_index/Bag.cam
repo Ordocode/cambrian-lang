@@ -1,0 +1,19 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// An invariant reading an element of a `Vec` member: the array is internal
+// (only `m_itemsLength()` is public), so the check runs in the entity's
+// test-only harness instead of calling a getter `m_items(i)` that does not exist.
+
+entity Bag {
+    routes {
+        #[factory_only] constructor() => []
+        put(x: u64) => []
+    }
+    m_items: Vec<u64> { in put(x) => m_items.push(x) }
+}
+
+invariant "first item bounded" for Bag {
+    action put(x: u64) { bound x in 0..100 }
+    check m_items.len() == 0 || m_items[0] < 100
+}

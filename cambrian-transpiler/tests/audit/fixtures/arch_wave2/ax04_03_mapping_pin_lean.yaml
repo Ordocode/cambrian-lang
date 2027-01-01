@@ -6,3 +6,6 @@ target: lean
 output_dir: build/
 sources:
   - ax04_03_mapping_pin_entity.cam
+lean:
+  # The Lean checks are written against BitVec emission; `nat` is the default numerics.
+  numerics: overflow-wrap

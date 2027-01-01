@@ -1,0 +1,31 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// CI-D-004 follow-up: entity under test for the ctor-hoist platform-throw
+// fixtures (3-arg init route, identity member so `deploy` can add instances).
+entity Vault {
+    routes {
+        #[factory_only]
+        constructor(admin: address, treasury: address, cap: U256)
+            where cap > 0 : throw 7
+        => []
+        view getCap() -> U256 => [ return(m_cap) ]
+    }
+    identity m_id: U256
+    m_admin: address {
+        in constructor(admin, _, _) => admin
+    }
+    m_treasury: address {
+        in constructor(_, treasury, _) => treasury
+    }
+    m_cap: U256 {
+        in constructor(_, _, cap) => cap
+    }
+}
+
+entity Peer {
+    routes {
+        #[factory_only]
+        constructor() => []
+    }
+}

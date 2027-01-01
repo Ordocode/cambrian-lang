@@ -1,0 +1,42 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Tuple destructures E23 used to refuse (retired in P11b-6d): `std::math::divmod`
+// and `minmax` results, a wildcard slot, and a library function returning a
+// mixed `(address, U256, bool)` through `Lib::f` and `Lib.f`. The checked IR types
+// every slot. The Lean oracle decides the EVM results of
+// `P11bTupleDestructure.t.sol`.
+
+pure fn pick(ok: bool, same: bool, m: U256) -> U256 { if ok && same { m } else { 0 } }
+
+library Split {
+    pure fn head(who: address, n: U256) -> (address, U256, bool) { (who, n, n > 0) }
+}
+
+entity Destructure {
+    routes {
+        #[factory_only]
+        constructor() => []
+        view dm(a: U256, b: U256) -> U256 => [
+            let (q, r) = std::math::divmod(a, b);
+            return(q * 1000 + r)
+        ]
+        view dm_wild(a: U256, b: U256) -> U256 => [
+            let (q, _) = std::math::divmod(a, b);
+            return(q)
+        ]
+        view mm(a: U256, b: U256) -> U256 => [
+            let (lo, hi) = std::math::minmax(a, b);
+            return(hi - lo)
+        ]
+        view lib(who: address, n: U256) -> U256 => [
+            let (w, m, ok) = Split::head(who, n);
+            return(pick(ok, w == who, m))
+        ]
+        view lib_dot(who: address, n: U256) -> address => [
+            let (w, _, _) = Split.head(who, n);
+            return(w)
+        ]
+    }
+    m_x: U256 { in constructor() => 0 }
+}

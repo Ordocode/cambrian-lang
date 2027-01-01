@@ -121,10 +121,17 @@ pub(crate) fn expand_type_aliases(program: &Program) -> Cow<'_, Program> {
     Cow::Owned(p)
 }
 
+/// The aliases visible in a scope, each already expanded: an outer scope's
+/// targets were expanded in that scope, so an inner `type Row = bool` does not
+/// change what an outer `type Matrix = Vec<Row>` means.
 fn alias_map(outer: &AliasMap, aliases: &[TypeAlias]) -> AliasMap {
+    let mut raw = outer.clone();
+    for ta in aliases {
+        raw.insert(ta.name.clone(), ta.ty.clone());
+    }
     let mut m = outer.clone();
     for ta in aliases {
-        m.insert(ta.name.clone(), ta.ty.clone());
+        m.insert(ta.name.clone(), expand(&ta.ty, &raw));
     }
     m
 }
@@ -196,4 +203,76 @@ fn steps(body: &mut [TestStep], m: &AliasMap) {
             *t = expand(t, m);
         }
     }
+}
+
+/// Uses of a program alias that Solidity cannot keep apart: in an entity or
+/// library that declares a type (alias, record or enum) of a name the
+/// alias's target mentions, the expanded name would mean the local type.
+/// Each item names the scope, the alias and the captured name.
+pub(crate) fn alias_captures(program: &Program) -> Vec<(String, String, String)> {
+    fn names_in<'a>(ty: &'a Type, out: &mut Vec<&'a str>) {
+        match ty {
+            Type::Simple(n) => out.push(n),
+            Type::Generic(_, ps) => ps.iter().for_each(|p| names_in(p, out)),
+            Type::Tuple(es) => es.iter().for_each(|e| names_in(e, out)),
+            Type::TypedAddress(_) => {}
+        }
+    }
+    let prog_map = alias_map(&AliasMap::new(), &program.type_aliases);
+    let mut out = Vec::new();
+    let mut scope = |label: String, local_aliases: &[TypeAlias], local: Vec<&str>, types: Vec<&Type>| {
+        let mut used = Vec::new();
+        types.into_iter().for_each(|t| names_in(t, &mut used));
+        for name in used {
+            if local_aliases.iter().any(|a| a.name == name) {
+                continue;
+            }
+            let Some(target) = prog_map.get(name) else { continue };
+            let mut mentioned = Vec::new();
+            names_in(target, &mut mentioned);
+            if let Some(hit) = mentioned.into_iter().find(|m| local.contains(m)) {
+                let item = (label.clone(), name.to_owned(), hit.to_owned());
+                if !out.contains(&item) {
+                    out.push(item);
+                }
+            }
+        }
+    };
+    for e in &program.entities {
+        let local = e
+            .type_aliases
+            .iter()
+            .map(|a| a.name.as_str())
+            .chain(e.records.iter().map(|r| r.name.as_str()))
+            .chain(e.enums.iter().map(|x| x.name.as_str()))
+            .collect();
+        let mut types: Vec<&Type> = Vec::new();
+        types.extend(e.type_aliases.iter().map(|a| &a.ty));
+        types.extend(e.records.iter().flat_map(|r| r.fields.iter().map(|f| &f.ty)));
+        types.extend(e.enums.iter().flat_map(|x| x.variants.iter().flat_map(|v| v.fields.iter())));
+        types.extend(e.constants.iter().map(|c| &c.ty));
+        types.extend(e.members.iter().map(|m| &m.ty));
+        for m in &e.macros {
+            types.extend(m.params.iter().map(|p| &p.ty));
+            types.push(&m.return_type);
+        }
+        for r in &e.routes {
+            types.extend(r.params.iter().map(|p| &p.ty));
+            types.extend(r.return_type.iter());
+        }
+        types.extend(e.events.iter().flat_map(|x| x.params.iter().map(|p| &p.ty)));
+        types.extend(e.errors.iter().flat_map(|x| x.params.iter().map(|p| &p.ty)));
+        scope(format!("entity `{}`", e.name), &e.type_aliases, local, types);
+    }
+    for l in &program.libraries {
+        let local = l.type_aliases.iter().map(|a| a.name.as_str()).collect();
+        let mut types: Vec<&Type> = l.type_aliases.iter().map(|a| &a.ty).collect();
+        types.extend(l.constants.iter().map(|c| &c.ty));
+        for f in &l.pure_fns {
+            types.extend(f.params.iter().map(|p| &p.ty));
+            types.push(&f.return_type);
+        }
+        scope(format!("library `{}`", l.name), &l.type_aliases, local, types);
+    }
+    out
 }

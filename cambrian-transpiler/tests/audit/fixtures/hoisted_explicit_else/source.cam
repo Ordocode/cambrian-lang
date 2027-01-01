@@ -1,0 +1,14 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+entity ExplicitElse {
+    routes {
+        #[factory_only]
+        constructor() => []
+        explicitElse(flag: bool) -> bool => [
+            let value = if flag { let n = m_count; n > 0 } else { false };
+            return(value)
+        ]
+    }
+    m_count: u64 { in constructor() => 7 }
+}

@@ -1,0 +1,51 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// A `deploy` whose constructor is expected to throw (`Create2Occupied`) leaves
+// no instance: the next subject call still targets the subject.
+entity Owned {
+    identity m_id: u64
+    routes {
+        #[factory_only]
+        constructor(seed: u64) => []
+        view read() -> u64 => [return(m_value)]
+    }
+    m_value: u64 { in constructor(seed) => seed }
+}
+
+entity Builder {
+    identity m_id: u64
+    routes {
+        #[factory_only]
+        constructor() => [deploy Owned(0, 17)]
+        view read() -> u64 => [return(m_id)]
+    }
+}
+
+test "body owned prefix is not occupied" for Owned {
+    deploy b = Builder() with {m_id: 7}
+    deploy live = Owned(29) with {m_id: 1}
+    call read()
+    expect return 29
+}
+
+test "first construction at default identity" for Owned {
+    deploy live = Owned(29) with {m_id: 0}
+    call read()
+    expect return 29
+}
+
+property "body owned property prefix is not occupied" () for Owned {
+    deploy b = Builder() with {m_id: 8}
+    deploy live = Owned(29) with {m_id: 2}
+    call read()
+    expect return 29
+}
+
+test "authored construction really occupies identity" for Builder {
+    call constructor()
+    deploy collision = Builder() with {m_id: 9}
+    expect throw platform::Create2Occupied
+    call read()
+    expect return 0
+}

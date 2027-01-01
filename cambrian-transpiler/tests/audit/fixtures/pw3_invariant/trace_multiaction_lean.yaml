@@ -9,3 +9,6 @@ sources:
 
 invariant:
   fail_on_revert: false
+lean:
+  # The Lean checks are written against BitVec emission; `nat` is the default numerics.
+  numerics: overflow-wrap

@@ -9,7 +9,7 @@
 //!   - Both EVM and Acki Nacki backends see the rewritten form.
 //!   - V55 / V56 / V57 validation rules fire on bad inputs.
 
-use cambrian_transpiler::ast::{Expr, Program};
+use cambrian_transpiler::ast::{Expr, ExprKind, Program};
 use cambrian_transpiler::codegen::gen_evm_solidity;
 use cambrian_transpiler::using_rewrite::apply_using_rewrites;
 use cambrian_transpiler::validate;
@@ -49,11 +49,11 @@ fn using_single_fn_rewrites_receiver_call() {
     // `MethodCall(v, "add_two", [1])`.
     let transform = &program.entities[0].members[0].transforms[0];
     match &transform.body {
-        Expr::FnCall(name, args) => {
+        Expr { kind: ExprKind::FnCall(name, args), .. } => {
             assert_eq!(name, "add_two");
             assert_eq!(args.len(), 2);
-            assert!(matches!(args[0], Expr::Ident(ref s) if s == "v"));
-            assert!(matches!(args[1], Expr::IntLiteral(v) if v == U256::from_u128(1)));
+            assert!(matches!(args[0], Expr { kind: ExprKind::Ident(ref s), .. } if s == "v"));
+            assert!(matches!(args[1], Expr { kind: ExprKind::IntLiteral(v), .. } if v == U256::from_u128(1)));
         }
         other => panic!("expected FnCall, got {:?}", other),
     }
@@ -79,11 +79,11 @@ fn using_fn_list_rewrites_all_listed_methods() {
     let transform = &program.entities[0].members[0].transforms[0];
     // Outer: mul(add(v, 1), 2)
     match &transform.body {
-        Expr::FnCall(outer, outer_args) => {
+        Expr { kind: ExprKind::FnCall(outer, outer_args), .. } => {
             assert_eq!(outer, "mul");
             assert_eq!(outer_args.len(), 2);
             match &outer_args[0] {
-                Expr::FnCall(inner, inner_args) => {
+                Expr { kind: ExprKind::FnCall(inner, inner_args), .. } => {
                     assert_eq!(inner, "add");
                     assert_eq!(inner_args.len(), 2);
                 }

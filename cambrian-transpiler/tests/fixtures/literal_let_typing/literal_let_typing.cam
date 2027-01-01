@@ -1,0 +1,74 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Literal `let`s take their type from use, typed `let`s keep their own type,
+// and addresses are ordered only through an explicit numeric cast.
+
+pure fn fit(a: u8) -> u8 { let x = 5; a + x }
+pure fn wide(a: u8, b: U256) -> U256 { let x = a + b; let y = b + a; let z = 7; x + y + z }
+pure fn hexa() -> address { let w = 0x000000000000000000000000000000000000a01; w }
+pure fn hm(s: u8, a: U256) -> U256 { match s { 0 => a + 0, _ => a } }
+pure fn neg(a: i16) -> i16 { let m = -7; a * m }
+pure fn bare() -> U256 { let n = 12; n }
+pure fn before(a: address, b: address) -> bool { (a as U256) < (b as U256) }
+
+entity A {
+    routes {
+        #[factory_only]
+        constructor() => []
+        view f1(a: u8) -> u8 => [ return(fit(a)) ]
+        view f2(a: u8, b: U256) -> U256 => [ return(wide(a, b)) ]
+        view f3() -> bool => [ return(hexa() == 0xa01 as address) ]
+        view f5(s: u8, a: U256) -> U256 => [ return(hm(s, a)) ]
+        view f6(a: i16) -> i16 => [ return(neg(a)) ]
+        view f7() -> U256 => [ return(bare()) ]
+        view lt(a: address, b: address) -> bool => [ return(before(a, b)) ]
+        view ge(a: address, b: address) -> bool => [ return((a as U256) >= (b as U256)) ]
+        view low(a: address) -> u64 => [ return(a as u64) ]
+    }
+}
+
+test "typed lets do not truncate" for A {
+    call f2(200, 1000)
+    expect return 2407
+}
+
+test "hoisted match does not truncate" for A {
+    call f5(1, 1000)
+    expect return 1000
+}
+
+test "literal let takes u8 from use" for A {
+    call f1(250)
+    expect return 255
+}
+
+test "hex literal let as an address" for A {
+    call f3()
+    expect return true
+}
+
+test "negative literal let" for A {
+    call f6(3)
+    expect return -21
+}
+
+test "unused literal let defaults to U256" for A {
+    call f7()
+    expect return 12
+}
+
+test "address order through U256" for A {
+    call lt(0x0000000000000000000000000000000000000001, 0x0000000000000000000000000000000000000002)
+    expect return true
+}
+
+test "address order through U256, reversed" for A {
+    call ge(0x0000000000000000000000000000000000000001, 0x0000000000000000000000000000000000000002)
+    expect return false
+}
+
+test "address to u64 when the value fits" for A {
+    call low(0x0000000000000000000000000000000000010003)
+    expect return 65539
+}

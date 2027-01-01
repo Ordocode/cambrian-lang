@@ -1,0 +1,170 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Value sent to an entry point that takes none is rejected at entry, before the
+// route's own checks; a zero value is an ordinary call. Every test here passes
+// under Forge and is proved on the Lean model (ProofsNativeValue.lean). A raw
+// transfer of a non-zero value to `Sink` is only checked there: the sender's
+// Solidity reports it as `transfer failed`, not as the callee's empty revert.
+entity Seats {
+    routes {
+        #[factory_only] constructor() => []
+        book() where m_free > 0 : throw 101 => []
+        bump() => []
+        free() -> u64 => [ return(m_free) ]
+        pair() -> (u64, U256) => [ return((m_free, m_got)) ]
+        pay() => []
+        accept take() => [ call bump() ]
+    }
+    m_free: u64 {
+        in constructor() => 3
+        in book() => m_free - 1
+        in bump() => m_free + 1
+    }
+    m_got: U256 {
+        in constructor() => 0
+        in pay() => m_got + msg::value
+    }
+}
+
+test "value is rejected" for Seats {
+    msg { value: 1 }
+    call book()
+    expect throw platform::NonPayableValue
+    expect state { m_free: 3 }
+}
+
+test "rejection precedes the route's guard" for Seats with { m_free: 0 } {
+    msg { value: 1 }
+    call book()
+    expect throw platform::NonPayableValue
+}
+
+test "the guard answers without value" for Seats with { m_free: 0 } {
+    call book()
+    expect throw 101
+}
+
+test "a route that cannot fail rejects value" for Seats {
+    msg { value: 1 }
+    call bump()
+    expect throw platform::NonPayableValue
+}
+
+test "a returning route rejects value" for Seats {
+    msg { value: 1 }
+    call free()
+    expect throw platform::NonPayableValue
+}
+
+test "zero is an ordinary call" for Seats {
+    msg { value: 0 }
+    call bump()
+    expect m_free == 4
+}
+
+test "computed zero is an ordinary call" for Seats {
+    let zero: U256 = 0
+    msg { value: zero }
+    call book()
+    expect m_free == 2
+    msg { value: zero }
+    call free()
+    expect return 2
+    msg { value: zero }
+    call pair()
+    expect return (2, 0)
+}
+
+test "value reaches one call" for Seats {
+    msg { value: 5 }
+    call pay()
+    expect m_got == 5
+    call book()
+    expect m_free == 2
+}
+
+test "a deploy takes the value" for Seats {
+    msg { value: 5 }
+    deploy other = Seats()
+    call book()
+    expect m_free == 2
+}
+
+test "a peer rejects value" for Sender {
+    deploy seats = Seats()
+    msg { value: 1 }
+    call seats.book()
+    expect throw platform::NonPayableValue
+}
+
+test "an internal call keeps the message" for Seats {
+    msg { value: 5 }
+    call take()
+    expect m_free == 4
+}
+
+property "a pinned value is rejected" for Seats ctx { msg::value: 1 } {
+    call book()
+    expect throw platform::NonPayableValue
+}
+
+// Sends to entries that take no value: a non-payable `fallback` and a private
+// route. A zero value runs them, any other is rejected.
+entity Sink {
+    routes {
+        #[factory_only] constructor() => []
+        fallback() => []
+    }
+    m_hits: U256 {
+        in constructor() => 0
+        in fallback() => m_hits + 1
+    }
+}
+
+entity Sender {
+    routes {
+        #[factory_only] constructor() => []
+        accept poke(v: U256) => [ ~> Sink.address() with { value: v } ]
+        accept pokeZero() => [ ~> Sink.address() with { value: 0 } ]
+        accept pokeAt(dest: address, v: U256) => [ ~> dest with { value: v } ]
+        accept relay(v: U256) => [ closed() ~> Sender.address() with { value: v } ]
+        private closed() => []
+    }
+    m_sent: U256 {
+        in constructor() => 0
+        in poke(v) => m_sent + 1
+        in pokeZero() => m_sent + 1
+        in pokeAt(dest, v) => m_sent + 1
+        in closed() => m_sent + 1
+    }
+}
+
+test "zero to a non-payable fallback" for Sender {
+    deploy sink = Sink()
+    call poke(0)
+    expect m_sent == 1
+}
+
+test "literal zero to a non-payable fallback" for Sender {
+    deploy sink = Sink()
+    call pokeZero()
+    expect m_sent == 1
+}
+
+test "zero to a non-payable fallback at run time" for Sender {
+    deploy sink = Sink()
+    call pokeAt((sink as address), 0)
+    expect m_sent == 1
+}
+
+test "zero to a private route" for Sender {
+    call relay(0)
+    expect m_sent == 1
+}
+
+test "value to a private route" for Sender {
+    msg { value: 5 }
+    call relay(5)
+    expect throw platform::NonPayableValue
+}

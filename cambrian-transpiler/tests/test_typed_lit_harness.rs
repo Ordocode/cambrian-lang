@@ -4,12 +4,8 @@
 //! TYPED-LIT-1 — Foundry harness: numeric default `let`, call-site address coercion.
 
 use cambrian_transpiler::ast::Program;
-#[cfg(feature = "revm")]
-use cambrian_transpiler::codegen::evm_revm_test_codegen::generate_revm_tests;
 use cambrian_transpiler::codegen::evm_test_codegen::generate_evm_tests;
 use cambrian_transpiler::project::InvariantConfig;
-#[cfg(feature = "revm")]
-use cambrian_transpiler::project::{FuzzConfig, RevmTestConfig};
 use cambrian_transpiler::ProgramParser;
 
 fn program_with_test(test_body: &str) -> Program {
@@ -105,17 +101,12 @@ fn typed_lit_harness_det_init_and_prank_coerce_numeric_deployer() {
         .map(|(_, s)| s)
         .expect("test sol");
     assert!(
-        sol.contains("deployToken(address(uint160(uint256(deployer)))")
-            || sol.contains("deployToken(address(uint160")
-            || sol.contains("initialize(address(uint160(uint256(deployer)))")
-            || sol.contains("initialize(address(uint160"),
-        "factory deploy / init must coerce deployer to address: {sol}"
+        sol.contains("address deployer = address(uint160(uint256(0x"),
+        "the numeric deployer let must be declared as an address: {sol}"
     );
-    assert!(
-        sol.contains("startPrank(address(uint160(uint256(deployer)))")
-            || sol.contains("startPrank(address(uint160"),
-        "msg sender prank must coerce numeric deployer: {sol}"
-    );
+    let prank = sol.find("vm.startPrank(deployer);").expect("msg sender prank");
+    let deploy = sol.find("_cambrianFactory.deployToken(deployer)").expect("factory deploy");
+    assert!(prank < deploy, "the msg sender calls factory.deploy* (Theme 6 Q3): {sol}");
 }
 
 #[test]
@@ -171,40 +162,3 @@ fn typed_lit_harness_entity_const_u256_not_address() {
     );
 }
 
-#[cfg(feature = "revm")]
-#[test]
-fn typed_lit_revm_harness_typed_address_let() {
-    let src = r#"
-        entity Token {
-            routes { transfer(to: address, amount: u64) => [] }
-            m_balance: u64 { in transfer(to, amount) => m_balance }
-        }
-        test "revm typed let" for Token {
-            let deployer: address = 0x0000000000000000000000000000000000000000000000000000000000000d01
-            call transfer(deployer, 1)
-        }
-    "#;
-    let mut program = ProgramParser::new().parse(src).unwrap();
-    cambrian_transpiler::ast::normalize_program_types(&mut program);
-    let cfg = RevmTestConfig {
-        enabled: true,
-        ..Default::default()
-    };
-    let files = generate_revm_tests(
-        &program,
-        "typed-lit",
-        false,
-        &cfg,
-        &FuzzConfig::default(),
-        &InvariantConfig::default(),
-    );
-    let rust = files
-        .into_iter()
-        .find(|(p, _)| p.starts_with("revm-tests/tests/"))
-        .map(|(_, c)| c)
-        .expect("revm test module");
-    assert!(
-        rust.contains("let deployer: Address ="),
-        "revm harness must honor typed address let: {rust}"
-    );
-}

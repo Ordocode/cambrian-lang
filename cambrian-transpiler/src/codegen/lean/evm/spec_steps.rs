@@ -9,8 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use cambrian_core::U256;
-use crate::ast::{Entity, Expr, FieldPath, PathSegment, Program, TestStep, Type};
+use crate::ast::{Entity, Expr, ExprKind, FieldPath, PathSegment, Program, TestStep, Type};
 use crate::graph::dfs_topo;
 
 use super::super::core::emitter::push_indent;
@@ -39,6 +38,222 @@ pub(crate) fn conjoin_props(pieces: &[String]) -> String {
 // Events
 // ---------------------------------------------------------------------------
 
+/// The failure an `expect throw` / `expect panic` asserts.
+#[derive(Debug, Clone)]
+pub(crate) enum ThrowTarget {
+    /// `expect throw N` / `expect throw platform::Name`.
+    Code(u32),
+    /// `expect panic C`.
+    Panic(Expr),
+    /// `expect throw Name(args)`.
+    Custom { name: String, args: Vec<Expr> },
+}
+
+impl ThrowTarget {
+    pub(crate) fn of(target: &crate::ast::ExpectThrowRef) -> Self {
+        use crate::ast::ExpectThrowRef;
+        match target {
+            ExpectThrowRef::Panic(code) => ThrowTarget::Panic(code.clone()),
+            ExpectThrowRef::Custom { name, args } => ThrowTarget::Custom { name: name.clone(), args: args.clone() },
+            other => ThrowTarget::Code(other.resolved_code()),
+        }
+    }
+}
+
+/// `CambrianFactory.deploy*` admits only its owner (the test caller, whose
+/// Lean sender is `MsgCtx.default.sender`) or a deployed contract. An init
+/// call whose sender may be someone else is guarded on the owner; the
+/// deployed-contract path is not modelled.
+///
+/// A call that may carry value to a route that takes none is guarded on the
+/// value (see [`guard_native_value`]).
+///
+/// `total`: the route itself cannot fail; the guarded call lifts it into
+/// `RouteResult`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EntryGuard {
+    Off,
+    Factory { total: bool },
+    Value { total: bool },
+}
+
+impl EntryGuard {
+    /// `call` admitted by this guard, for the message `ctx_var`.
+    fn wrap(self, ctx_var: &str, call: String) -> String {
+        let (cond, total, code) = match self {
+            EntryGuard::Off => return call,
+            EntryGuard::Factory { total } => {
+                ("sender = Cambrian.MsgCtx.default.sender", total, crate::platform_throw::FACTORY_UNAUTHORIZED)
+            }
+            EntryGuard::Value { total } => ("value = 0#256", total, crate::platform_throw::NON_PAYABLE_VALUE),
+        };
+        let admitted = if total { format!("Except.ok ({call})") } else { call };
+        format!(
+            "(if {ctx_var}.{cond} then {admitted} else Except.error (Cambrian.ThrowCode.ofNat {code}) : Cambrian.RouteResult _)"
+        )
+    }
+}
+
+/// Guards every call that takes a `msg { value }` which may be non-zero into a
+/// route that accepts none: the EVM rejects it at entry, before the route's
+/// own checks. `ctx_value` tells whether a `ctx { msg::value }` pin starts the
+/// body; it is guarded on the first call, the one Foundry sends it with. The
+/// value is taken by the next route call, as in [`bind_one_shot_msg_ctx`].
+/// Deploys keep their own value policy. The frozen predictable profile is
+/// not guarded.
+pub(crate) fn guard_native_value(program: &Program, owner: &Entity, ctx_value: bool, events: &mut [SpecEvent]) {
+    if crate::codegen::lean::use_predictable_profile() {
+        return;
+    }
+    let mut pending = ctx_value;
+    for ev in events {
+        let (route_name, callee_entity) = match ev {
+            SpecEvent::SetMsgCtx { fields, .. } => {
+                if let Some(v) = crate::platform_throw::set_value(fields) {
+                    pending = crate::platform_throw::may_be_nonzero(v);
+                }
+                continue;
+            }
+            SpecEvent::InstallPeer { peer_entity, .. } => {
+                pending &= deploy_leaves_value(program, peer_entity);
+                continue;
+            }
+            SpecEvent::RawCall { route_name, callee_entity, .. }
+            | SpecEvent::WrappedCall { route_name, callee_entity, .. } => (route_name, callee_entity),
+            _ => continue,
+        };
+        if !std::mem::take(&mut pending) {
+            continue;
+        }
+        let callee = resolve_callee_entity(program, owner, callee_entity.as_deref());
+        let Some(route) = callee.routes.iter().find(|r| r.name == *route_name) else { continue };
+        if !crate::platform_throw::entry_rejects_value(callee, route) {
+            continue;
+        }
+        match ev {
+            SpecEvent::WrappedCall { entry_guard, .. } => *entry_guard = EntryGuard::Value { total: false },
+            SpecEvent::RawCall { route_name, args, is_view, callee_entity, callee_inst } => {
+                *ev = SpecEvent::WrappedCall {
+                    route_name: std::mem::take(route_name),
+                    args: std::mem::take(args),
+                    is_view: *is_view,
+                    callee_entity: callee_entity.take(),
+                    callee_inst: callee_inst.take(),
+                    entry_guard: EntryGuard::Value { total: true },
+                };
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+/// The event of a `msg { .. }` step at `at` of `body`.
+pub(crate) fn msg_ctx_event(body: &[TestStep], at: usize, fields: &[(String, Expr)]) -> SpecEvent {
+    SpecEvent::SetMsgCtx {
+        fields: fields.to_vec(),
+        bind_value: !crate::codegen::lean::use_predictable_profile()
+            && crate::platform_throw::set_value(fields).is_some()
+            && crate::platform_throw::value_is_bound(body, at),
+    }
+}
+
+/// Ends every message value written to `ctx`, by a property's
+/// `ctx { msg::value }` pin (`pinned`) or by a bound `msg { value }` step,
+/// after the call or deploy that takes it, with the expectations on that call:
+/// as under Foundry, it is sent once. Nothing is inserted when no step
+/// follows. The frozen predictable profile keeps the pin for every call.
+pub(crate) fn end_sent_values(program: &Program, pinned: bool, events: &mut Vec<SpecEvent>) {
+    if crate::codegen::lean::use_predictable_profile() {
+        return;
+    }
+    let mut carried = pinned;
+    let mut i = 0;
+    while i < events.len() {
+        let taken = match &events[i] {
+            SpecEvent::SetMsgCtx { bind_value, .. } => {
+                carried |= bind_value;
+                false
+            }
+            SpecEvent::RawCall { .. } | SpecEvent::WrappedCall { .. } => true,
+            SpecEvent::InstallPeer { peer_entity, .. } => !deploy_leaves_value(program, peer_entity),
+            _ => false,
+        };
+        i += 1;
+        if taken && std::mem::take(&mut carried) {
+            i += events[i..].iter().take_while(|ev| is_expect_event(ev)).count();
+            if events[i..].iter().any(|ev| !matches!(ev, SpecEvent::Comment(_))) {
+                events.insert(i, SpecEvent::ClearMsgValue);
+            }
+        }
+    }
+}
+
+/// `term`, the print of `expr` at step `at` of a property body, placed before
+/// the body: a `msg::value` it reads is the one pending at that step. `pinned`
+/// tells whether the initial `ctx` carries a pin.
+pub(crate) fn at_pending_value(
+    body: &[TestStep],
+    at: usize,
+    pinned: bool,
+    expr: &Expr,
+    term: String,
+    ctx: &LeanExprCtx<'_>,
+) -> String {
+    use crate::platform_throw::PendingValue;
+    if crate::codegen::lean::use_predictable_profile() || !crate::platform_throw::reads_value(expr) {
+        return term;
+    }
+    let value = match crate::platform_throw::pending_value(body, at) {
+        PendingValue::Set(i, v) => {
+            let v_term = super::spec_frame::print_context_field(v, ctx, "Cambrian.U256");
+            at_pending_value(body, i, pinned, v, v_term, ctx)
+        }
+        PendingValue::Spent if pinned => "0#256".to_string(),
+        PendingValue::Spent | PendingValue::Start => return term,
+    };
+    format!("(let ctx := {{ ctx with value := {value} }}; {term})")
+}
+
+/// Whether the install step of `deploy peer` leaves a pending `msg { value }`
+/// for the call after it: the init call takes the value. A deploy without an
+/// init route has no such call and takes the value itself.
+fn deploy_leaves_value(program: &Program, peer: &str) -> bool {
+    crate::codegen::lean::use_predictable_profile()
+        || program.entities.iter().any(|e| e.name == peer && find_init_route(e).is_some())
+}
+
+/// The spec event for one route call: wrapped when the route can fail or the
+/// call is factory-guarded.
+pub(crate) fn call_event(
+    route_name: &str,
+    args: &[Expr],
+    is_view: bool,
+    callee_entity: Option<String>,
+    callee_inst: Option<String>,
+    fail: bool,
+    guarded: bool,
+) -> SpecEvent {
+    let entry_guard = if guarded { EntryGuard::Factory { total: !fail } } else { EntryGuard::Off };
+    if fail || guarded {
+        SpecEvent::WrappedCall {
+            route_name: route_name.to_string(),
+            args: args.to_vec(),
+            is_view,
+            callee_entity,
+            callee_inst,
+            entry_guard,
+        }
+    } else {
+        SpecEvent::RawCall {
+            route_name: route_name.to_string(),
+            args: args.to_vec(),
+            is_view,
+            callee_entity,
+            callee_inst,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum SpecEvent {
     Let {
@@ -48,10 +263,16 @@ pub(crate) enum SpecEvent {
     },
     SetMsgCtx {
         fields: Vec<(String, Expr)>,
+        /// The step's value is written to `ctx` here, for the reads before
+        /// its call ([`crate::platform_throw::value_is_bound`]), instead of
+        /// only in the message of that call.
+        bind_value: bool,
     },
     SetSysCtx {
         fields: Vec<(String, Expr)>,
     },
+    /// The world with the map pins whose keys the `let`s above bind.
+    PinMaps(String),
     RawCall {
         route_name: String,
         args: Vec<Expr>,
@@ -65,13 +286,23 @@ pub(crate) enum SpecEvent {
         is_view: bool,
         callee_entity: Option<String>,
         callee_inst: Option<String>,
+        entry_guard: EntryGuard,
     },
+    /// The value `ctx` carries has been sent: later messages carry none
+    /// ([`end_sent_values`]).
+    ClearMsgValue,
     /// `deploy peer = Peer(...)` — install a second entity into `w`.
     InstallPeer {
         peer_entity: String,
         inst_var: String,
         args: Vec<Expr>,
         init_state: Vec<(String, Expr)>,
+    },
+    /// A successful `deploy` of the subject entity: later subject reads
+    /// (`expect state`, member reads, `sys::address`) see this instance, as the
+    /// EVM harness re-points its subject variable. Default profile only.
+    RebindSubject {
+        inst_var: String,
     },
     /// `expect emit Event(args)` before the next route call.
     ExpectEmit {
@@ -80,7 +311,7 @@ pub(crate) enum SpecEvent {
     },
     ExpectState(Vec<(FieldPath, Expr)>),
     ExpectThrow {
-        code: u32,
+        target: ThrowTarget,
     },
     ExpectReturn {
         value: Expr,
@@ -103,12 +334,19 @@ pub(crate) enum SpecEvent {
     },
     /// Effects were present but none are Lean-modelable (TVM platform /
     /// typed sends without a transfer log). Goal becomes `False` so lake
-    /// cannot "prove" the test.
+    /// cannot "prove" the test. Predictable profile only.
     ExpectEffectsUnmodelable,
+    /// `expect effects [...]` on the default profile: the preceding call's
+    /// direct calls, from the ghost call log, match the list exactly (P9, C6).
+    ExpectEffects {
+        elements: Vec<crate::ast::TestEffectElement>,
+    },
     Comment(String),
 }
 
-/// Lower `expect effects [...]` into modelled transfer props (PM-005).
+/// Lower `expect effects [...]`. The default profile checks the call log
+/// ([`SpecEvent::ExpectEffects`]); the predictable profile, whose routes keep
+/// no call log, keeps the transfer props below (PM-005).
 ///
 /// Raw `~> dest` entries become [`SpecEvent::ExpectTransfers`]. When the
 /// list is non-empty but contains only unmodelable effects (typed sends /
@@ -119,8 +357,13 @@ pub(crate) fn lower_expect_effects(
     elements: &[crate::ast::TestEffectElement],
     diags: &mut Vec<super::spec::SpecDiag>,
     label: &str,
+    profile: super::super::LeanProfile,
 ) -> Vec<SpecEvent> {
     use crate::ast::{TestEffect, TestEffectElement};
+
+    if !profile.predictable {
+        return vec![SpecEvent::ExpectEffects { elements: elements.to_vec() }];
+    }
 
     if elements.is_empty() {
         return vec![SpecEvent::Comment(
@@ -195,29 +438,24 @@ pub(crate) fn deploy_positional_init_event(
     inst_var: &str,
     args: &[Expr],
 ) -> Option<SpecEvent> {
-    if args.is_empty() {
+    // A deploy runs the init route whether or not it takes arguments
+    // (EVM's factory `initialize`). The frozen predictable profile keeps
+    // installing an argument-free deploy's state without running it.
+    if args.is_empty() && crate::codegen::lean::use_predictable_profile() {
         return None;
     }
     let route = find_init_route(peer_entity)?;
     let fail = route_fail_mode(program, peer_entity, route);
     let view = route_is_view(route);
-    Some(if fail {
-        SpecEvent::WrappedCall {
-            route_name: route.name.clone(),
-            args: args.to_vec(),
-            is_view: view,
-            callee_entity: Some(peer_entity.name.clone()),
-            callee_inst: Some(inst_var.to_string()),
-        }
-    } else {
-        SpecEvent::RawCall {
-            route_name: route.name.clone(),
-            args: args.to_vec(),
-            is_view: view,
-            callee_entity: Some(peer_entity.name.clone()),
-            callee_inst: Some(inst_var.to_string()),
-        }
-    })
+    Some(call_event(
+        &route.name,
+        args,
+        view,
+        Some(peer_entity.name.clone()),
+        Some(inst_var.to_string()),
+        fail,
+        false,
+    ))
 }
 
 pub(crate) fn init_call_folded_into_deploy(
@@ -241,6 +479,48 @@ pub(crate) fn note_sut_deploy_instance(
     if peer_entity == owner_entity {
         *active = Some(inst_var.to_string());
     }
+}
+
+/// The events of `deploy <binding> = <peer>(args) with { init_state }`: the
+/// install, the subject rebinding when `peer` is the subject entity and the
+/// deploy is not expected to revert, then the positional init call. Returns
+/// whether an init call was emitted.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn push_deploy_events(
+    program: &Program,
+    owner_entity: &str,
+    peer: &str,
+    inst_var: &str,
+    args: &[Expr],
+    init_state: &[(String, Expr)],
+    following: &[crate::ast::TestStep],
+    events: &mut Vec<SpecEvent>,
+) -> (bool, bool) {
+    let init_ev = program
+        .entities
+        .iter()
+        .find(|e| e.name == peer)
+        .and_then(|e| deploy_positional_init_event(program, e, inst_var, args));
+    // A deploy whose init route is expected to throw leaves no instance on
+    // EVM: later subject calls keep their target.
+    let default_profile = !crate::codegen::lean::use_predictable_profile();
+    let reverted = default_profile
+        && init_ev.is_some()
+        && crate::platform_throw::call_expects_throw(following);
+    events.push(SpecEvent::InstallPeer {
+        peer_entity: peer.to_string(),
+        inst_var: inst_var.to_string(),
+        args: args.to_vec(),
+        init_state: init_state.to_vec(),
+    });
+    if default_profile && !reverted && peer == owner_entity {
+        events.push(SpecEvent::RebindSubject { inst_var: inst_var.to_string() });
+    }
+    let applied = init_ev.is_some();
+    if let Some(ev) = init_ev {
+        events.push(ev);
+    }
+    (applied, reverted)
 }
 
 pub(crate) fn sut_self_call_instance(active: &Option<String>) -> Option<String> {
@@ -269,11 +549,12 @@ pub(crate) fn spec_state_var(entity: &Entity) -> String {
     )
 }
 
-/// Stable `let <binding>_inst` name for a `deploy <binding> = …` step.
+/// Stable `let <binding>_inst` name for a `deploy <binding> = …` step. The
+/// suffix already keeps it apart from the generated names of the statement.
 pub(crate) fn alloc_peer_inst(binding: &str) -> String {
     format!(
         "{}_inst",
-        super::super::core::types::lean_safe_ident(binding)
+        super::super::core::types::lean_field_ident(binding)
     )
 }
 
@@ -306,8 +587,29 @@ struct EmitState {
     current_result_ty: Option<Type>,
     /// One-shot `msg { value: N }` for the next route call only (W2-BC-04a).
     pending_msg_value: Option<String>,
-    /// Pre-call `expect emit` consumed after the next route call (W2-BC-06).
-    pending_expect_emit: Option<(String, Vec<Expr>)>,
+    /// Frozen predictable profile: the last pre-call `expect emit`, rendered
+    /// after the next route call (W2-BC-06).
+    pending_expect_emits: Vec<(String, Vec<Expr>)>,
+    /// Default profile: the pre-call `expect emit`s, each bound to an
+    /// `__evN` where it is written (`None` for an unknown event), consumed by
+    /// the next route call.
+    pending_emit_binders: Vec<Option<String>>,
+    /// One of them names an event whose log another declaration shares, so the
+    /// call's events are compared by their log (`Event.canon`).
+    emits_by_log: bool,
+    /// `events_N`, the event-log length before the most recent route call,
+    /// with the expected events that call must append, as an ordered
+    /// subsequence (Foundry's `expectEmit`).
+    call_emits: Option<(String, Vec<Option<String>>)>,
+    events_idx: usize,
+    emit_binder_idx: usize,
+    /// `calls_N`, the call-log length before the most recent route call,
+    /// when an `expect effects` of that call reads it (P9).
+    calls_mark: Option<String>,
+    calls_idx: usize,
+    /// A `sys { origin }` is in force: a later `msg { sender }` keeps it, as
+    /// Foundry's prank does.
+    origin_pinned: bool,
 }
 
 impl EmitState {
@@ -320,18 +622,27 @@ impl EmitState {
             current_result: None,
             current_result_ty: None,
             pending_msg_value: None,
-            pending_expect_emit: None,
+            origin_pinned: false,
+            pending_expect_emits: Vec::new(),
+            pending_emit_binders: Vec::new(),
+            emits_by_log: false,
+            call_emits: None,
+            events_idx: 0,
+            emit_binder_idx: 0,
+            calls_mark: None,
+            calls_idx: 0,
         }
     }
 
     fn alloc_throw_arm(&mut self) -> String {
-        let name = format!("n_throw_{}", self.throw_arm_idx);
+        let name = format!("thrown_{}", self.throw_arm_idx);
         self.throw_arm_idx += 1;
         name
     }
 
     fn alloc_result(&mut self, ty: Option<Type>) -> String {
         let name = format!("_result_{}", self.result_idx);
+        super::spec_frame::set_result(&name);
         self.result_idx += 1;
         self.current_result = Some(name.clone());
         self.current_result_ty = ty;
@@ -350,17 +661,36 @@ impl EmitState {
 // Throw target
 // ---------------------------------------------------------------------------
 
+/// Moves each `expect throw` right behind the call it belongs to, so the checks
+/// written before it are kept in the error branch like the ones after it.
+pub(crate) fn throws_first(events: &mut [SpecEvent]) {
+    let mut call = None;
+    for i in 0..events.len() {
+        match &events[i] {
+            SpecEvent::WrappedCall { .. } => call = Some(i),
+            SpecEvent::ExpectThrow { .. } => {
+                if let Some(c) = call.take() {
+                    events[c + 1..=i].rotate_right(1);
+                }
+            }
+            SpecEvent::ExpectState(_) | SpecEvent::ExpectPred { .. } | SpecEvent::ExpectEffects { .. }
+            | SpecEvent::ExpectTransfers { .. } => {}
+            _ => call = None,
+        }
+    }
+}
+
 /// Pair each `WrappedCall` with the next `expect throw N` on the linear spine
 /// (success expects between call and throw are skipped).
-pub(crate) fn collect_throw_targets(events: &[SpecEvent]) -> HashMap<usize, u32> {
+pub(crate) fn collect_throw_targets(events: &[SpecEvent]) -> HashMap<usize, ThrowTarget> {
     let mut map = HashMap::new();
     let mut pending_wrapped: Option<usize> = None;
     for (i, ev) in events.iter().enumerate() {
         match ev {
             SpecEvent::WrappedCall { .. } => pending_wrapped = Some(i),
-            SpecEvent::ExpectThrow { code } => {
+            SpecEvent::ExpectThrow { target } => {
                 if let Some(idx) = pending_wrapped {
-                    map.insert(idx, *code);
+                    map.insert(idx, target.clone());
                 }
                 pending_wrapped = None;
             }
@@ -369,15 +699,6 @@ pub(crate) fn collect_throw_targets(events: &[SpecEvent]) -> HashMap<usize, u32>
         }
     }
     map
-}
-
-/// `Some((wrapped_call_index, throw_code))` for the **last** throw pair — used
-/// by legacy shape heuristics. Multi-throw bodies use [`collect_throw_targets`].
-#[allow(dead_code)] // retained for cambrian-predict mirror; use collect_throw_targets in emitters.
-pub(crate) fn find_throw_target(events: &[SpecEvent]) -> Option<(usize, u32)> {
-    collect_throw_targets(events)
-        .into_iter()
-        .max_by_key(|(idx, _)| *idx)
 }
 
 /// Index after the `expect throw` paired with `call_idx`, if any.
@@ -391,7 +712,8 @@ fn index_after_throw_pair(events: &[SpecEvent], call_idx: usize) -> Option<usize
             | SpecEvent::ExpectReturnLens { .. }
             | SpecEvent::ExpectPred { .. }
             | SpecEvent::ExpectTransfers { .. }
-            | SpecEvent::ExpectEffectsUnmodelable => i += 1,
+            | SpecEvent::ExpectEffectsUnmodelable
+            | SpecEvent::ExpectEffects { .. } => i += 1,
             SpecEvent::ExpectThrow { .. } => return Some(i + 1),
             _ => return None,
         }
@@ -493,7 +815,7 @@ fn is_map_type(ty: &crate::ast::Type) -> bool {
 }
 
 fn expr_has_conditional(expr: &Expr) -> bool {
-    if matches!(expr, Expr::If(..) | Expr::Match(..)) {
+    if matches!(&expr.kind, ExprKind::If(..) | ExprKind::Match(..)) {
         return true;
     }
     let mut found = false;
@@ -508,7 +830,7 @@ fn expr_has_conditional(expr: &Expr) -> bool {
 fn route_depth_on_success_path(
     events: &[SpecEvent],
     start: usize,
-    throw_targets: &HashMap<usize, u32>,
+    throw_targets: &HashMap<usize, ThrowTarget>,
 ) -> usize {
     let mut i = skip_leading_success_expects(events, start);
 
@@ -522,7 +844,10 @@ fn route_depth_on_success_path(
             SpecEvent::Let { .. }
             | SpecEvent::SetMsgCtx { .. }
             | SpecEvent::SetSysCtx { .. }
+            | SpecEvent::PinMaps(_)
+            | SpecEvent::ClearMsgValue
             | SpecEvent::InstallPeer { .. }
+            | SpecEvent::RebindSubject { .. }
             | SpecEvent::ExpectEmit { .. }
             | SpecEvent::Comment(_) => {
                 i += 1;
@@ -536,7 +861,8 @@ fn route_depth_on_success_path(
             | SpecEvent::ExpectReturnLens { .. }
             | SpecEvent::ExpectPred { .. }
             | SpecEvent::ExpectTransfers { .. }
-            | SpecEvent::ExpectEffectsUnmodelable => {
+            | SpecEvent::ExpectEffectsUnmodelable
+            | SpecEvent::ExpectEffects { .. } => {
                 i = skip_leading_success_expects(events, i);
             }
         }
@@ -577,6 +903,7 @@ fn is_expect_event(ev: &SpecEvent) -> bool {
             | SpecEvent::ExpectPred { .. }
             | SpecEvent::ExpectTransfers { .. }
             | SpecEvent::ExpectEffectsUnmodelable
+            | SpecEvent::ExpectEffects { .. }
     )
 }
 
@@ -590,6 +917,7 @@ fn is_success_expect(ev: &SpecEvent) -> bool {
             | SpecEvent::ExpectPred { .. }
             | SpecEvent::ExpectTransfers { .. }
             | SpecEvent::ExpectEffectsUnmodelable
+            | SpecEvent::ExpectEffects { .. }
     )
 }
 
@@ -600,7 +928,8 @@ fn is_success_expect(ev: &SpecEvent) -> bool {
 /// `let` bindings that must appear in the theorem prefix (before `→`
 /// hypotheses), in dependency order.
 pub(crate) struct HoistLetsForAssumes {
-    pub prefix_lets: Vec<(String, Option<Type>, Expr)>,
+    /// Name, declared type, value and step index.
+    pub prefix_lets: Vec<(String, Option<Type>, Expr, usize)>,
     pub hoisted_names: HashSet<String>,
 }
 
@@ -620,81 +949,81 @@ pub(crate) fn gen_expr_for_spec_let(
 
 /// Collect identifier names referenced in `expr` (for dependency analysis).
 fn expr_free_idents(expr: &Expr, out: &mut HashSet<String>) {
-    match expr {
-        Expr::Ident(name) => {
+    match &expr.kind {
+        ExprKind::Ident(name) => {
             out.insert(name.clone());
         }
-        Expr::FnCall(name, args) => {
+        ExprKind::FnCall(name, args) => {
             out.insert(name.clone());
             for a in args {
                 expr_free_idents(a, out);
             }
         }
-        Expr::BinOp(l, _, r) | Expr::Range(l, r) => {
+        ExprKind::BinOp(l, _, r) | ExprKind::Range(l, r) => {
             expr_free_idents(l, out);
             expr_free_idents(r, out);
         }
-        Expr::UnaryOp(_, e)
-        | Expr::FieldAccess(e, _)
-        | Expr::Cast(e, _)
-        | Expr::Some(e)
-        | Expr::Closure(_, e) => {
+        ExprKind::UnaryOp(_, e)
+        | ExprKind::FieldAccess(e, _)
+        | ExprKind::Cast(e, _)
+        | ExprKind::Some(e)
+        | ExprKind::Closure(_, e) => {
             expr_free_idents(e, out);
         }
-        Expr::Index(e, idx) => {
+        ExprKind::Index(e, idx) => {
             expr_free_idents(e, out);
             expr_free_idents(idx, out);
         }
-        Expr::MethodCall(e, _, args) => {
+        ExprKind::MethodCall(e, _, args) => {
             expr_free_idents(e, out);
             for a in args {
                 expr_free_idents(a, out);
             }
         }
-        Expr::If(cond, t, e) => {
+        ExprKind::If(cond, t, e) => {
             expr_free_idents(cond, out);
             expr_free_idents(t, out);
             if let Some(el) = e {
                 expr_free_idents(el, out);
             }
         }
-        Expr::Let(_, val, body) | Expr::For(_, val, body) => {
+        ExprKind::Let(_, val, body) | ExprKind::For(_, val, body) => {
             expr_free_idents(val, out);
             expr_free_idents(body, out);
         }
-        Expr::Block(stmts) | Expr::ArrayLit(stmts) | Expr::Tuple(stmts) => {
+        ExprKind::Block(stmts) | ExprKind::ArrayLit(stmts) | ExprKind::Tuple(stmts) => {
             for s in stmts {
                 expr_free_idents(s, out);
             }
         }
-        Expr::RecordConstruct(_, fields) => {
+        ExprKind::RecordConstruct(_, fields) => {
             for (_, v) in fields {
                 expr_free_idents(v, out);
             }
         }
-        Expr::RecordUpdate(base, fields) => {
+        ExprKind::RecordUpdate(base, fields) => {
             expr_free_idents(base, out);
             for (_, v) in fields {
                 expr_free_idents(v, out);
             }
         }
-        Expr::Match(subject, arms) => {
+        ExprKind::Match(subject, arms) => {
             expr_free_idents(subject, out);
             for arm in arms {
                 expr_free_idents(&arm.body, out);
             }
         }
-        Expr::MacroRef(_, args) | Expr::EnumVariantWithData(_, _, args) => {
+        ExprKind::MacroRef(_, args) | ExprKind::EnumVariantWithData(_, _, args) => {
             for a in args {
                 expr_free_idents(a, out);
             }
         }
-        Expr::NamespacedCall { args, .. } => {
+        ExprKind::NamespacedCall { args, .. } => {
             for a in args {
                 expr_free_idents(a, out);
             }
         }
-        Expr::AddressOf { args, with_params, .. } => {
+        ExprKind::AddressOf { args, with_params, .. } => {
             for a in args {
                 expr_free_idents(a, out);
             }
@@ -702,43 +1031,28 @@ fn expr_free_idents(expr: &Expr, out: &mut HashSet<String>) {
                 expr_free_idents(v, out);
             }
         }
-        Expr::Encode { value, .. } => {
+        ExprKind::Encode { value, .. } => {
             expr_free_idents(value, out);
         }
-        Expr::BoolLiteral(_)
-        | Expr::IntLiteral(_)
+        ExprKind::BoolLiteral(_)
+        | ExprKind::IntLiteral(_)
        
-        | Expr::StringLiteral(_)
+        | ExprKind::StringLiteral(_)
        
-        | Expr::BytesLiteral(_)
-        | Expr::EmptyCollection
-        | Expr::MsgField(_)
-        | Expr::SysField(_)
-        | Expr::TraceField(_)
-        | Expr::None
-        | Expr::EnumVariant(_, _) => {}
-        Expr::TemporalRef(name) => {
+        | ExprKind::BytesLiteral(_)
+        | ExprKind::EmptyCollection
+        | ExprKind::MsgField(_)
+        | ExprKind::SysField(_)
+        | ExprKind::TraceField(_)
+        | ExprKind::None
+        | ExprKind::EnumVariant(_, _) => {}
+        ExprKind::TemporalRef(name) => {
             out.insert(name.clone());
         }
-        Expr::TraceCall { route, .. } => {
+        ExprKind::TraceCall { route, .. } => {
             out.insert(route.clone());
         }
     }
-}
-
-/// True when `expr` mentions any identifier in `names`.
-pub(crate) fn expr_refs_any_ident(expr: &Expr, names: &HashSet<String>) -> bool {
-    if names.is_empty() {
-        return false;
-    }
-    let mut idents = HashSet::new();
-    expr_free_idents(expr, &mut idents);
-    idents.iter().any(|n| names.contains(n))
-}
-
-/// True when any expression in `exprs` mentions an identifier in `names`.
-pub(crate) fn exprs_refs_any_ident(exprs: &[Expr], names: &HashSet<String>) -> bool {
-    exprs.iter().any(|e| expr_refs_any_ident(e, names))
 }
 
 /// Comment standing in for an expectation whose call was dropped.
@@ -757,14 +1071,26 @@ pub(crate) fn dropped_step_comment(kind: &str, detail: &str) -> SpecEvent {
 /// Property `assume` steps become `→` hypotheses **before** the goal body.
 /// Any `let` referenced (directly or through other `let`s) by an `assume`
 /// must be hoisted into the prefix first, in topological order so each
-/// binding appears after its dependencies.
-pub(crate) fn hoist_lets_for_assume_hypotheses(steps: &[TestStep]) -> HoistLetsForAssumes {
+/// binding appears after its dependencies. `also` names further `let`s to hoist.
+pub(crate) fn hoist_lets_for_assume_hypotheses(steps: &[TestStep], also: &[String]) -> HoistLetsForAssumes {
+    // A `msg::value` read depends on the value pending at the read.
+    let idents_at = |at: usize, expr: &Expr| {
+        let mut refs = HashSet::new();
+        if crate::codegen::lean::use_predictable_profile() {
+            expr_free_idents(expr, &mut refs);
+        } else {
+            for e in crate::platform_throw::with_pending_values(steps, at, expr) {
+                expr_free_idents(e, &mut refs);
+            }
+        }
+        refs
+    };
     let mut let_bindings: Vec<(String, Option<Type>, Expr)> = Vec::new();
-    let mut let_map: HashMap<String, (Option<Type>, Expr)> = HashMap::new();
-    for step in steps {
+    let mut let_map: HashMap<String, (Option<Type>, Expr, usize)> = HashMap::new();
+    for (at, step) in steps.iter().enumerate() {
         if let TestStep::Let { name, ty, value } = step {
             let_bindings.push((name.clone(), ty.clone(), value.clone()));
-            let_map.insert(name.clone(), (ty.clone(), value.clone()));
+            let_map.insert(name.clone(), (ty.clone(), value.clone(), at));
         }
     }
     let let_names: HashSet<String> = let_map.keys().cloned().collect();
@@ -775,11 +1101,10 @@ pub(crate) fn hoist_lets_for_assume_hypotheses(steps: &[TestStep]) -> HoistLetsF
         };
     }
 
-    let mut needed: HashSet<String> = HashSet::new();
-    for step in steps {
+    let mut needed: HashSet<String> = also.iter().filter(|n| let_names.contains(*n)).cloned().collect();
+    for (at, step) in steps.iter().enumerate() {
         if let TestStep::Assume { cond } = step {
-            let mut refs = HashSet::new();
-            expr_free_idents(cond, &mut refs);
+            let mut refs = idents_at(at, cond);
             refs.retain(|n| let_names.contains(n));
             needed.extend(refs);
         }
@@ -789,9 +1114,8 @@ pub(crate) fn hoist_lets_for_assume_hypotheses(steps: &[TestStep]) -> HoistLetsF
     while changed {
         changed = false;
         for name in needed.clone() {
-            if let Some((_, value)) = let_map.get(&name) {
-                let mut deps = HashSet::new();
-                expr_free_idents(value, &mut deps);
+            if let Some((_, value, at)) = let_map.get(&name) {
+                let mut deps = idents_at(*at, value);
                 deps.retain(|d| let_names.contains(d));
                 for dep in deps {
                     if needed.insert(dep) {
@@ -823,8 +1147,8 @@ pub(crate) fn hoist_lets_for_assume_hypotheses(steps: &[TestStep]) -> HoistLetsF
     let order = dfs_topo(needed_vec.len(), |i| {
         let name = &needed_vec[i];
         let mut deps = HashSet::new();
-        if let Some((_, value)) = let_map.get(name) {
-            expr_free_idents(value, &mut deps);
+        if let Some((_, value, at)) = let_map.get(name) {
+            deps = idents_at(*at, value);
         }
         deps.retain(|d| needed.contains(d) && d != name);
         deps.iter()
@@ -832,12 +1156,12 @@ pub(crate) fn hoist_lets_for_assume_hypotheses(steps: &[TestStep]) -> HoistLetsF
             .collect()
     });
 
-    let prefix_lets: Vec<(String, Option<Type>, Expr)> = order
+    let prefix_lets: Vec<(String, Option<Type>, Expr, usize)> = order
         .iter()
         .map(|&i| {
             let n = &needed_vec[i];
-            let (ty, value) = let_map[n].clone();
-            (n.clone(), ty, value)
+            let (ty, value, at) = let_map[n].clone();
+            (n.clone(), ty, value, at)
         })
         .collect();
 
@@ -867,15 +1191,17 @@ pub(crate) fn filter_property_body_after_hoist(
 pub(crate) fn emit_prefix_let_bindings(
     out: &mut String,
     indent: usize,
-    lets: &[(String, Option<Type>, Expr)],
+    lets: &[(String, Option<Type>, Expr, usize)],
+    body: &[TestStep],
+    pinned: bool,
     ctx: &LeanExprCtx,
 ) {
-    for (name, ty, value) in lets {
+    for (name, ty, value, at) in lets {
         push_indent(out, indent);
         out.push_str(&format!(
             "let {} := {}\n",
             super::super::core::types::lean_safe_ident(name),
-            gen_expr_for_spec_let(value, ctx, ty.as_ref()),
+            at_pending_value(body, *at, pinned, value, gen_expr_for_spec_let(value, ctx, ty.as_ref()), ctx),
         ));
     }
 }
@@ -887,7 +1213,7 @@ pub(crate) fn emit_prefix_let_bindings(
 pub(crate) fn emit_body(
     events: &[SpecEvent],
     start: usize,
-    throw_targets: &HashMap<usize, u32>,
+    throw_targets: &HashMap<usize, ThrowTarget>,
     indent: usize,
     ctx: &SpecStepCtx<'_>,
     out: &mut String,
@@ -899,7 +1225,7 @@ pub(crate) fn emit_body(
 fn emit_body_rec(
     events: &[SpecEvent],
     start: usize,
-    throw_targets: &HashMap<usize, u32>,
+    throw_targets: &HashMap<usize, ThrowTarget>,
     indent: usize,
     ctx: &SpecStepCtx<'_>,
     state: &mut EmitState,
@@ -926,10 +1252,23 @@ fn emit_body_rec(
                     indent,
                     out,
                 );
+                if !deploy_leaves_value(ctx.program, peer_entity) {
+                    state.pending_msg_value = None;
+                }
+                i += 1;
+            }
+            SpecEvent::RebindSubject { inst_var } => {
+                push_indent(out, indent);
+                out.push_str(&format!("let inst := {}\n", inst_var));
                 i += 1;
             }
             SpecEvent::ExpectEmit { event_name, args } => {
-                state.pending_expect_emit = Some((event_name.clone(), args.clone()));
+                if ctx.profile.predictable {
+                    state.pending_expect_emits.clear();
+                    state.pending_expect_emits.push((event_name.clone(), args.clone()));
+                } else {
+                    bind_expect_emit(ctx, state, event_name, args, indent, out);
+                }
                 i += 1;
             }
             SpecEvent::RawCall {
@@ -939,6 +1278,8 @@ fn emit_body_rec(
                 callee_entity,
                 callee_inst,
             } => {
+                mark_calls(events, i, state, indent, out);
+                mark_events(ctx, state, indent, out);
                 emit_raw_call(
                     ctx,
                     state,
@@ -963,30 +1304,62 @@ fn emit_body_rec(
                 ));
                 i += 1;
             }
-            SpecEvent::SetMsgCtx { fields } => {
+            SpecEvent::SetMsgCtx { fields, bind_value } => {
                 let ec = ctx.expr_ctx();
                 let mut sticky: Vec<(String, Expr)> = Vec::new();
                 for (name, expr) in fields {
-                    if name == "value" {
-                        state.pending_msg_value = Some(gen_expr(expr, &ec));
+                    if name == "value" && !bind_value {
+                        state.pending_msg_value = Some(super::spec_frame::print_context_field(expr, &ec, "Cambrian.U256"));
                     } else {
                         sticky.push((name.clone(), expr.clone()));
                     }
                 }
                 if !sticky.is_empty() {
                     push_indent(out, indent);
-                    out.push_str(&format_ctx_update_inline(ctx, "ctx", &sticky));
+                    out.push_str(&format_ctx_update_inline(ctx, "ctx", &sticky, state.origin_pinned));
                     out.push('\n');
                 }
-                i += 1;
-            }
-            SpecEvent::SetSysCtx { fields } => {
-                let upd = format_block_update_inline(ctx, fields);
+                // The message was created at the block time in the EVM domain
+                // (P9): a pinned message time moves the block clock too.
+                let clock: Vec<(String, Expr)> = sticky
+                    .iter()
+                    .filter(|(n, _)| n == "timestamp")
+                    .map(|(_, e)| ("timestamp".to_string(), e.clone()))
+                    .collect();
+                let upd = format_block_update_inline(ctx, &clock);
                 if !upd.is_empty() {
                     push_indent(out, indent);
                     out.push_str(&upd);
                     out.push('\n');
                 }
+                i += 1;
+            }
+            SpecEvent::ClearMsgValue => {
+                push_indent(out, indent);
+                out.push_str("let ctx := { ctx with value := 0#256 }\n");
+                i += 1;
+            }
+            SpecEvent::SetSysCtx { fields } => {
+                // `sys::origin` is the transaction origin, carried by the message.
+                let (origin, block): (Vec<_>, Vec<_>) = fields.iter().cloned().partition(|(n, _)| n == "origin");
+                if !origin.is_empty() {
+                    state.origin_pinned = true;
+                    push_indent(out, indent);
+                    out.push_str(&format_ctx_update_inline(ctx, "ctx", &origin, true));
+                    out.push('\n');
+                }
+                let upd = format_block_update_inline(ctx, &block);
+                if !upd.is_empty() {
+                    push_indent(out, indent);
+                    out.push_str(&upd);
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            SpecEvent::PinMaps(line) => {
+                push_indent(out, indent);
+                out.push_str(line);
+                out.push('\n');
                 i += 1;
             }
             SpecEvent::Comment(text) => {
@@ -1006,7 +1379,8 @@ fn emit_body_rec(
             | SpecEvent::ExpectReturnLens { .. }
             | SpecEvent::ExpectPred { .. }
             | SpecEvent::ExpectTransfers { .. }
-            | SpecEvent::ExpectEffectsUnmodelable => {
+            | SpecEvent::ExpectEffectsUnmodelable
+            | SpecEvent::ExpectEffects { .. } => {
                 // Orphan success expects (no preceding call in this segment).
                 i = flush_success_expects(events, i, indent, ctx, state, out);
             }
@@ -1014,24 +1388,28 @@ fn emit_body_rec(
     }
 
     if i < events.len() {
-        let (route_name, args, is_view, callee_entity, callee_inst) = match &events[i] {
+        let (route_name, args, is_view, callee_entity, callee_inst, entry_guard) = match &events[i] {
             SpecEvent::WrappedCall {
                 route_name,
                 args,
                 is_view,
                 callee_entity,
                 callee_inst,
+                entry_guard,
             } => (
                 route_name.clone(),
                 args.clone(),
                 *is_view,
                 callee_entity.clone(),
                 callee_inst.clone(),
+                *entry_guard,
             ),
             _ => unreachable!(),
         };
         let throw_code = throw_targets.get(&i);
         let is_throw_target = throw_code.is_some();
+        mark_calls(events, i, state, indent, out);
+        mark_events(ctx, state, indent, out);
         let ctx_var = bind_one_shot_msg_ctx(state, indent, out);
         let route_call = format_route_call(
             ctx,
@@ -1041,9 +1419,13 @@ fn emit_body_rec(
             callee_inst.as_deref(),
             &ctx_var,
         );
+        let route_call = entry_guard.wrap(&ctx_var, route_call);
 
         if ctx.profile.predictable {
-            if let Some(code) = throw_code {
+            if let Some(target) = throw_code {
+                let ThrowTarget::Code(code) = target else {
+                    panic!("T42: the predictable profile has no typed failure codes");
+                };
                 if has_throw_continuation(events, i) {
                     let cont = index_after_throw_pair(events, i).unwrap_or(i + 1);
                     push_indent(out, indent);
@@ -1051,7 +1433,7 @@ fn emit_body_rec(
                     push_indent(out, indent + 1);
                     out.push_str(&format!(
                         "Cambrian.RouteResult.errCodeIs ({}) {}",
-                        route_call, *code,
+                        route_call, code,
                     ));
                     push_indent(out, indent + 1);
                     out.push_str("&&\n");
@@ -1069,7 +1451,7 @@ fn emit_body_rec(
                     push_indent(out, indent);
                     out.push_str(&format!(
                         "Cambrian.RouteResult.errCodeIs ({}) {}\n",
-                        route_call, *code,
+                        route_call, code,
                     ));
                 }
                 return;
@@ -1100,13 +1482,22 @@ fn emit_body_rec(
         out.push_str(&format!("match {} with\n", route_call));
 
         push_indent(out, indent);
-        if let Some(code) = throw_code {
+        if let Some(target) = throw_code {
             let n_name = state.alloc_throw_arm();
-            out.push_str(&format!("| .error (Cambrian.ThrowCode.ofNat {}) =>\n", n_name));
+            out.push_str(&format!("| .error {} =>\n", n_name));
+            // A reverted call appends no events: an `expect emit` written
+            // for it fails, as Foundry's `expectEmit` does.
+            if state.call_emits.take().is_some() {
+                state.emits_by_log = false;
+                state.expect_names.push("False".to_string());
+            }
             push_indent(out, indent + 1);
+            let expected = expected_throw_code(target, callee_entity.as_deref(), ctx);
             if has_throw_continuation(events, i) {
                 let cont = index_after_throw_pair(events, i).unwrap_or(i + 1);
-                out.push_str(&format!("({} = {}) && (\n", n_name, *code));
+                // Expectations and their continuation are propositions, including
+                // event equality, which need not have a Decidable instance.
+                out.push_str(&format!("({} = {}) ∧ (\n", n_name, expected));
                 emit_body_rec(events, cont, throw_targets, indent + 2, ctx, state, out);
                 if out.ends_with('\n') {
                     out.pop();
@@ -1114,7 +1505,12 @@ fn emit_body_rec(
                 push_indent(out, indent + 1);
                 out.push_str(")\n");
             } else {
-                out.push_str(&format!("{} = {}\n", n_name, *code));
+                // A final expected throw is a leaf: the expectations flushed
+                // before it are part of the goal, as at the success leaf.
+                let mut pieces = state.expect_names.clone();
+                pieces.push(format!("{} = {}", n_name, expected));
+                out.push_str(&conjoin_props(&pieces));
+                out.push('\n');
             }
         } else {
             out.push_str("| .error _ => False\n");
@@ -1184,6 +1580,25 @@ fn flush_success_expects(
     i
 }
 
+/// The `ThrowCode` an `expect throw` / `expect panic` compares the failure to.
+fn expected_throw_code(target: &ThrowTarget, callee_entity: Option<&str>, ctx: &SpecStepCtx<'_>) -> String {
+    let ec = ctx.expr_ctx();
+    match target {
+        ThrowTarget::Code(code) => format!("Cambrian.ThrowCode.ofNat {code}"),
+        ThrowTarget::Panic(code) => match &code.kind {
+            ExprKind::IntLiteral(n) => format!("Cambrian.ThrowCode.panic {n}"),
+            _ if ec.type_ctx.use_nat_numerics => format!("Cambrian.ThrowCode.panic ({})", gen_expr(code, &ec)),
+            _ => format!("Cambrian.ThrowCode.panic ({}).toNat", gen_expr(code, &ec)),
+        },
+        ThrowTarget::Custom { name, args } => {
+            let entity = callee_entity
+                .and_then(|n| ctx.program.entities.iter().find(|e| e.name == n))
+                .unwrap_or(ctx.entity);
+            super::super::core::error::custom_error_term(name, args, entity, &ec)
+        }
+    }
+}
+
 fn render_expect_prop(ev: &SpecEvent, ctx: &SpecStepCtx<'_>, state: &EmitState) -> String {
     let ec = ctx.expr_ctx();
     let result = state.current_result.as_deref().unwrap_or("_result");
@@ -1215,7 +1630,7 @@ fn render_expect_prop(ev: &SpecEvent, ctx: &SpecStepCtx<'_>, state: &EmitState) 
                 crate::ast::rename_ident(&mut cond, crate::ast::EXPECT_RESULT_NAME, &binder);
                 ec.lets.insert(binder);
             }
-            gen_expr(&cond, &ec)
+            super::spec_frame::prop_term(&cond, &ec)
         }
         SpecEvent::ExpectState(fields) => {
             let state_root = spec_state_var(ctx.entity);
@@ -1261,6 +1676,7 @@ fn render_expect_prop(ev: &SpecEvent, ctx: &SpecStepCtx<'_>, state: &EmitState) 
             // Non-empty effects with no Lean model — fail-loud, not vacuous.
             "False".to_string()
         }
+        SpecEvent::ExpectEffects { elements } => render_effects(elements, &ec, ctx, state),
         _ => "True".to_string(),
     }
 }
@@ -1357,8 +1773,8 @@ fn render_lens(
                 items.and_then(|items| items.get(*n).cloned())
             }
             (PathSegment::Index(key), Some(Type::Generic(g, ps))) if g == "Vec" && ps.len() == 1 => {
-                let idx = match key {
-                    Expr::IntLiteral(_) => gen_expr(key, ec),
+                let idx = match &key.kind {
+                    ExprKind::IntLiteral(_) => gen_expr(key, ec),
                     _ if ec.type_ctx.use_nat_numerics => format!("({})", gen_expr(key, ec)),
                     _ => format!("({}).toNat", gen_expr(key, ec)),
                 };
@@ -1387,35 +1803,96 @@ fn flush_pending_expect_emit(
     indent: usize,
     out: &mut String,
 ) {
-    if let Some((event_name, args)) = state.pending_expect_emit.take() {
-        let prop = render_expect_emit_prop(ctx.entity, &event_name, &args, ctx);
+    if ctx.profile.predictable {
+        if let Some((event_name, args)) = state.pending_expect_emits.pop() {
+            let prop = render_expect_emit_prop(ctx.entity, &event_name, &args, ctx);
+            let ename = state.alloc_expect();
+            push_indent(out, indent);
+            out.push_str(&format!("let {} := {}\n", ename, prop));
+        }
+        return;
+    }
+    if let Some((mark, emits)) = state.call_emits.take() {
+        let payloads: Option<Vec<String>> = emits.into_iter().collect();
+        let prop = match payloads {
+            Some(p) if std::mem::take(&mut state.emits_by_log) => format!(
+                "List.Sublist [{}] ((w.events.drop {}).map Cambrian.Generated.Event.canon)",
+                p.join(", "),
+                mark
+            ),
+            Some(p) => format!("List.Sublist [{}] (w.events.drop {})", p.join(", "), mark),
+            None => "False".to_string(),
+        };
         let ename = state.alloc_expect();
         push_indent(out, indent);
         out.push_str(&format!("let {} := {}\n", ename, prop));
     }
 }
 
+/// Before a route call: the `expect emit`s written ahead of it belong to it.
+/// Record the event-log length so they match only the events it appends.
+fn mark_events(ctx: &SpecStepCtx<'_>, state: &mut EmitState, indent: usize, out: &mut String) {
+    if ctx.profile.predictable {
+        return;
+    }
+    state.call_emits = None;
+    if state.pending_emit_binders.is_empty() {
+        return;
+    }
+    let name = format!("events_{}", state.events_idx);
+    state.events_idx += 1;
+    push_indent(out, indent);
+    out.push_str(&format!("let {name} := w.events.length\n"));
+    state.call_emits = Some((name, std::mem::take(&mut state.pending_emit_binders)));
+}
+
+/// Default profile: evaluate an `expect emit`'s event where it is written,
+/// with the world, subject and context in force there. Foundry evaluates the
+/// `emit` arguments before the call, so a member read sees the pre-call state.
+fn bind_expect_emit(
+    ctx: &SpecStepCtx<'_>,
+    state: &mut EmitState,
+    event_name: &str,
+    args: &[Expr],
+    indent: usize,
+    out: &mut String,
+) {
+    let binder = expect_emit_payload(ctx.entity, event_name, args, ctx).map(|payload| {
+        let name = format!("__ev{}", state.emit_binder_idx);
+        state.emit_binder_idx += 1;
+        push_indent(out, indent);
+        if super::world::event_log_is_shared(ctx.program, ctx.entity, event_name) {
+            state.emits_by_log = true;
+            out.push_str(&format!("let {name} := Cambrian.Generated.Event.canon {payload}\n"));
+        } else {
+            out.push_str(&format!("let {name} := {payload}\n"));
+        }
+        name
+    });
+    state.pending_emit_binders.push(binder);
+}
+
+/// The `Event` term an `expect emit` names, or `None` for an unknown event.
+fn expect_emit_payload(owner: &Entity, event_name: &str, args: &[Expr], ctx: &SpecStepCtx<'_>) -> Option<String> {
+    let ec = ctx.expr_ctx();
+    let ctor = resolve_event_ctor(ctx.program, owner, event_name)?;
+    let arg_terms: Vec<String> = args.iter().map(|a| gen_expr(a, &ec)).collect();
+    Some(if arg_terms.is_empty() {
+        format!("Cambrian.Generated.Event.{}", ctor)
+    } else {
+        format!("(Cambrian.Generated.Event.{} {})", ctor, arg_terms.join(" "))
+    })
+}
+
+/// The frozen predictable profile's `expect emit`: the last event of the log.
 fn render_expect_emit_prop(
     owner: &Entity,
     event_name: &str,
     args: &[Expr],
     ctx: &SpecStepCtx<'_>,
 ) -> String {
-    let ec = ctx.expr_ctx();
-    let payload = match resolve_event_ctor(ctx.program, owner, event_name) {
-        Some(ctor) => {
-            let arg_terms: Vec<String> = args.iter().map(|a| gen_expr(a, &ec)).collect();
-            if arg_terms.is_empty() {
-                format!("Cambrian.Generated.Event.{}", ctor)
-            } else {
-                format!(
-                    "(Cambrian.Generated.Event.{} {})",
-                    ctor,
-                    arg_terms.join(" ")
-                )
-            }
-        }
-        None => return "False".to_string(),
+    let Some(payload) = expect_emit_payload(owner, event_name, args, ctx) else {
+        return "False".to_string();
     };
     format!(
         "match w.events.getLast? with | some e => e = {} | none => False",
@@ -1457,9 +1934,11 @@ fn emit_install_peer(
     )
     .with_world("w", inst_var)
     .with_deploy_bindings(ctx.deploy_bindings.clone());
+    let inst_line = format_init_instance_named(peer, init_state, inst_var, &init_ctx);
     push_indent(out, indent);
-    out.push_str(&format_init_instance_named(peer, init_state, inst_var, &init_ctx));
+    out.push_str(&inst_line);
     out.push('\n');
+    out.push_str(&super::spec_addresses::premises(&peer.name, inst_var, &inst_line, indent));
     let state_val = state_expr_named(peer, init_state, inst_var, &world_ctx);
     push_indent(out, indent);
     out.push_str(&format!(
@@ -1490,15 +1969,83 @@ fn format_route_call(
 ) -> String {
     let callee = resolve_callee_entity(ctx.program, ctx.entity, callee_entity);
     let inst = call_inst(ctx, callee_entity, callee_inst);
-    let arg_str = lower_call_args(ctx, args, Some(callee), &inst);
+    let arg_str = lower_call_args(ctx, args);
     format!(
-        "{}.Routes.{} w {} {}{}",
+        "{}.Routes.{} {}w {} {}{}",
         callee.name,
         route_name,
+        super::host::spec_host_arg(ctx.program, &callee.name, route_name),
         inst,
         ctx_var,
         space_prefixed(&arg_str),
     )
+}
+
+/// Binds `calls_N := w.calls.length` before the call at `i` when one of its
+/// expectations is `expect effects`, which reads the entries appended after it.
+fn mark_calls(events: &[SpecEvent], i: usize, state: &mut EmitState, indent: usize, out: &mut String) {
+    let reads = events[i + 1..]
+        .iter()
+        .take_while(|e| is_expect_event(e) || matches!(e, SpecEvent::Comment(_)))
+        .any(|e| matches!(e, SpecEvent::ExpectEffects { .. }));
+    state.calls_mark = None;
+    if reads {
+        let name = format!("calls_{}", state.calls_idx);
+        state.calls_idx += 1;
+        push_indent(out, indent);
+        out.push_str(&format!("let {name} := w.calls.length\n"));
+        state.calls_mark = Some(name);
+    }
+}
+
+/// `expect effects [...]` as a Prop over the ghost call log: the calls the
+/// preceding route call made at its own message depth match the list (P9).
+fn render_effects(elements: &[crate::ast::TestEffectElement], ec: &LeanExprCtx<'_>, ctx: &SpecStepCtx<'_>, state: &EmitState) -> String {
+    use crate::analysis::send_target::{effect_message, EffectMessage};
+    use crate::ast::{TestEffect, TestEffectElement};
+    use super::world::{call_ctor_name, deploy_ctor_name};
+    let term = |e: &Expr| {
+        let t = super::spec_frame::print(e, ec).unwrap_or_else(|| gen_expr(e, ec));
+        if needs_parens(&t) { format!("({t})") } else { t }
+    };
+    let kind = |ctor: String, args: &[Expr]| {
+        let mut k = format!("Cambrian.Generated.Call.{ctor}");
+        for a in args {
+            k = format!("{k} {}", term(a));
+        }
+        if args.is_empty() { k } else { format!("({k})") }
+    };
+    let pats: Vec<String> = elements
+        .iter()
+        .map(|el| match el {
+            TestEffectElement::Wildcard => "Cambrian.Effect.anyRun".to_string(),
+            TestEffectElement::Effect(TestEffect::Send { message: None, dest, .. }) => {
+                if !ctx.profile.predictable && super::world::send_effect_skips_deploys(ctx.program) {
+                    return format!("Cambrian.Effect.call {} Cambrian.Generated.Call.isDeploy", term(dest));
+                }
+                format!("Cambrian.Effect.to {}", term(dest))
+            }
+            TestEffectElement::Effect(TestEffect::Send { message: Some(m), args, dest, .. }) => {
+                let ctor = match effect_message(ctx.program, dest, m, args.len()) {
+                    Ok(EffectMessage::Entity(e, r)) => call_ctor_name(&e.name, &r.name),
+                    Ok(EffectMessage::Extern(x, r)) => call_ctor_name(&x.name, &r.name),
+                    Err(why) => panic!("X02 refuses an unresolved `expect effects` message: {why}"),
+                };
+                format!("Cambrian.Effect.msg {} {}", term(dest), kind(ctor, args))
+            }
+            TestEffectElement::Effect(TestEffect::Deploy { entity, args, .. }) => {
+                format!("Cambrian.Effect.deploy {}", kind(deploy_ctor_name(entity), args))
+            }
+            TestEffectElement::Effect(TestEffect::PlatformEffect { name, .. }) => {
+                panic!("E11 refuses the TVM platform effect `{name}` on the EVM domain")
+            }
+        })
+        .collect();
+    let calls = match &state.calls_mark {
+        Some(mark) => format!("(Cambrian.WorldState.directCalls w {mark} ctx.depth)"),
+        None => "[]".to_string(),
+    };
+    format!("Cambrian.Effect.Matches [{}] {calls}", pats.join(", "))
 }
 
 fn bind_one_shot_msg_ctx(state: &mut EmitState, indent: usize, out: &mut String) -> String {
@@ -1522,8 +2069,6 @@ fn emit_raw_call(
     indent: usize,
     out: &mut String,
 ) {
-    let callee = resolve_callee_entity(ctx.program, ctx.entity, callee_entity);
-    let inst = call_inst(ctx, callee_entity, callee_inst);
     let ctx_var = bind_one_shot_msg_ctx(state, indent, out);
     if is_view {
         let rname = state.alloc_result(route_return_ty(ctx, route_name, callee_entity));
@@ -1549,22 +2094,10 @@ fn emit_raw_call(
 fn lower_call_args(
     ctx: &SpecStepCtx<'_>,
     args: &[Expr],
-    callee: Option<&Entity>,
-    inst_var: &str,
 ) -> String {
-    let ec = match callee {
-        Some(e) => LeanExprCtx::for_spec(
-            ctx.program,
-            e,
-            spec_state_var(e),
-            ctx.params.clone(),
-            ctx.lets.clone(),
-            ctx.profile,
-        )
-        .with_world("w", inst_var)
-        .with_deploy_bindings(ctx.deploy_bindings.clone()),
-        None => ctx.expr_ctx(),
-    };
+    // Arguments are evaluated by the specification subject, before entering
+    // the callee. Only the route invocation changes the receiver.
+    let ec = ctx.expr_ctx();
     args.iter()
         .map(|a| {
             let s = gen_expr(a, &ec);
@@ -1594,13 +2127,22 @@ fn space_prefixed(s: &str) -> String {
     }
 }
 
-fn format_ctx_update_inline(ctx: &SpecStepCtx<'_>, var: &str, fields: &[(String, Expr)]) -> String {
+fn format_ctx_update_inline(ctx: &SpecStepCtx<'_>, var: &str, fields: &[(String, Expr)], origin_pinned: bool) -> String {
     let ec = ctx.expr_ctx();
     let updates: Vec<String> = fields
         .iter()
         .map(|(name, expr)| {
             let lean_field = remap_ctx_field(var, name);
-            format!("{} := {}", lean_field, gen_expr(expr, &ec))
+            let ty = super::spec_frame::msg_field_lean_type(&lean_field);
+            let term = super::spec_frame::print_context_field(expr, &ec, ty);
+            // A top-level message comes from an externally owned account: its
+            // sender is the transaction origin (P9, SL-22), unless the
+            // specification pinned the origin.
+            if lean_field == "sender" && !origin_pinned {
+                format!("sender := {term}, origin := {term}")
+            } else {
+                format!("{} := {}", lean_field, term)
+            }
         })
         .collect();
     format!("let {} := {{ {} with {} }}", var, var, updates.join(", "))
@@ -1611,7 +2153,7 @@ fn format_block_update_inline(ctx: &SpecStepCtx<'_>, fields: &[(String, Expr)]) 
     let updates: Vec<String> = fields
         .iter()
         .filter_map(|(name, expr)| {
-            sys_block_field(name).map(|(bf, _)| format!("{} := {}", bf, gen_expr(expr, &ec)))
+            sys_block_field(name).map(|(bf, ty)| format!("{} := {}", bf, super::spec_frame::print_context_field(expr, &ec, ty)))
         })
         .collect();
     if updates.is_empty() {
@@ -1627,14 +2169,15 @@ fn format_block_update_inline(ctx: &SpecStepCtx<'_>, fields: &[(String, Expr)]) 
 fn remap_ctx_field(var: &str, name: &str) -> String {
     match (var, name) {
         ("sys", "now") | ("sys", "timestamp") => "timestamp".to_string(),
-        ("sys", "chainid") => "chainId".to_string(),
-        ("sys", "block_number") | ("sys", "blocknumber") => "blockNumber".to_string(),
+        ("sys", "chainid" | "chain_id") => "chainId".to_string(),
+        ("sys", "block_number" | "blocknumber" | "number" | "logicaltime") => "blockNumber".to_string(),
         _ => name.to_string(),
     }
 }
 
 #[cfg(test)]
 mod shape_tests {
+    use cambrian_core::U256;
     use super::*;
 
     fn raw(name: &str) -> SpecEvent {
@@ -1654,6 +2197,7 @@ mod shape_tests {
             is_view: false,
             callee_entity: None,
             callee_inst: None,
+            entry_guard: EntryGuard::Off,
         }
     }
 
@@ -1712,23 +2256,23 @@ mod shape_tests {
     /// `if <cond> { m } else { m.update(k, v) }` — nested one level down so the
     /// walker, not just the top-level match, has to find it.
     fn guarded_update() -> Expr {
-        Expr::Block(vec![Expr::If(
-            Box::new(Expr::BoolLiteral(true)),
-            Box::new(Expr::Ident("m".to_string())),
-            Some(Box::new(Expr::MethodCall(
-                Box::new(Expr::Ident("m".to_string())),
+        Expr::new(ExprKind::Block(vec![Expr::new(ExprKind::If(
+            Box::new(Expr::new(ExprKind::BoolLiteral(true))),
+            Box::new(Expr::new(ExprKind::Ident("m".to_string()))),
+            Some(Box::new(Expr::new(ExprKind::MethodCall(
+                Box::new(Expr::new(ExprKind::Ident("m".to_string()))),
                 "update".to_string(),
-                vec![Expr::IntLiteral(U256::from(0)), Expr::IntLiteral(U256::from(1))],
-            ))),
-        )])
+                vec![Expr::new(ExprKind::IntLiteral(U256::from(0))), Expr::new(ExprKind::IntLiteral(U256::from(1)))],
+            )))),
+        ))]))
     }
 
     fn plain_update() -> Expr {
-        Expr::MethodCall(
-            Box::new(Expr::Ident("m".to_string())),
+        Expr::new(ExprKind::MethodCall(
+            Box::new(Expr::new(ExprKind::Ident("m".to_string()))),
             "update".to_string(),
-            vec![Expr::IntLiteral(U256::from(0)), Expr::IntLiteral(U256::from(1))],
-        )
+            vec![Expr::new(ExprKind::IntLiteral(U256::from(0))), Expr::new(ExprKind::IntLiteral(U256::from(1)))],
+        ))
     }
 
     fn bare(name: &str) -> Entity {
@@ -1751,7 +2295,7 @@ mod shape_tests {
 
     #[test]
     fn shape_throw_expect_needs_sorry() {
-        let events = vec![raw("ok"), wrapped("fail"), SpecEvent::ExpectThrow { code: 1 }];
+        let events = vec![raw("ok"), wrapped("fail"), SpecEvent::ExpectThrow { target: ThrowTarget::Code(1) }];
         let shape = SpecStatementShape::from_events(&events, &bare("Token"));
         assert!(shape.has_throw_expect);
         assert_eq!(shape.max_route_depth, 1);

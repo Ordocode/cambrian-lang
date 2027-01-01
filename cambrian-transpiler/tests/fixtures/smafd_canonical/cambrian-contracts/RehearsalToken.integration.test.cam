@@ -12,8 +12,8 @@ test "integration distribute from deployer to three holders" for RehearsalToken 
     let carol    = 0x0000000000000000000000000000000000000000000000000000000000000a04
     let chunk    = 10000000000000000000000
 
-    msg { sender: deployer }
     call constructor(deployer)
+    msg { sender: deployer }
     call transfer(alice, chunk)
     msg { sender: deployer }
     call transfer(bob, chunk)
@@ -40,8 +40,8 @@ test "integration multi holder transfer chain" for RehearsalToken {
     let carol    = 0x0000000000000000000000000000000000000000000000000000000000000a04
     let hop      = 1000000000000000000
 
-    msg { sender: deployer }
     call constructor(deployer)
+    msg { sender: deployer }
     call transfer(alice, hop * 3)
     msg { sender: alice }
     call transfer(bob, hop)
@@ -65,8 +65,8 @@ test "integration approve and spend with second spend reverts" for RehearsalToke
     let carol    = 0x0000000000000000000000000000000000000000000000000000000000000a04
     let amount   = 5000000000000000000000
 
-    msg { sender: deployer }
     call constructor(deployer)
+    msg { sender: deployer }
     call approve(spender, amount)
     msg { sender: spender }
     call transferFrom(deployer, carol, amount)
@@ -83,8 +83,8 @@ test "integration repeated partial transferFrom exhausts allowance" for Rehearsa
     let total    = 1000000000000000000
     let slice    = 100000000000000000
 
-    msg { sender: deployer }
     call constructor(deployer)
+    msg { sender: deployer }
     call approve(spender, total)
     msg { sender: spender }
     call transferFrom(deployer, carol, slice)
@@ -120,8 +120,8 @@ test "integration allowance reset to zero then spend" for RehearsalToken {
     let carol    = 0x0000000000000000000000000000000000000000000000000000000000000a04
     let amount   = 1000000000000000000
 
-    msg { sender: deployer }
     call constructor(deployer)
+    msg { sender: deployer }
     call approve(spender, amount)
     msg { sender: deployer }
     call approve(spender, 0)
@@ -143,8 +143,8 @@ test "integration zero value transfer in multi holder context" for RehearsalToke
     let bob      = 0x0000000000000000000000000000000000000000000000000000000000000a02
     let seed     = 1000000000000000000
 
-    msg { sender: deployer }
     call constructor(deployer)
+    msg { sender: deployer }
     call transfer(alice, seed)
     msg { sender: alice }
     call transfer(bob, 0)
@@ -162,8 +162,8 @@ test "integration near max single transfer" for RehearsalToken {
     let bob      = 0x0000000000000000000000000000000000000000000000000000000000000a02
     let amount   = 1000000000000000000000000 - 1
 
-    msg { sender: deployer }
     call constructor(deployer)
+    msg { sender: deployer }
     call transfer(bob, amount)
 
     call balanceOf(deployer)
@@ -180,8 +180,8 @@ test "integration majority supply transfer" for RehearsalToken {
     let alice    = 0x0000000000000000000000000000000000000000000000000000000000000a01
     let majority = 600000000000000000000000
 
-    msg { sender: deployer }
     call constructor(deployer)
+    msg { sender: deployer }
     call transfer(alice, majority)
 
     call balanceOf(deployer)
@@ -201,8 +201,8 @@ test "integration chain transfer then partial pull" for RehearsalToken {
     let carol    = 0x0000000000000000000000000000000000000000000000000000000000000a04
     let hop      = 1000000000000000000
 
-    msg { sender: deployer }
     call constructor(deployer)
+    msg { sender: deployer }
     call transfer(alice, hop * 2)
     msg { sender: alice }
     call transfer(bob, hop)

@@ -1,0 +1,18 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Ported from cambrian-hardening `lean_multi_action_names/source.cam`.
+entity First {
+    routes { b_c(value: U256) => [] }
+    m_value: U256 { in b_c(value) => value }
+}
+entity Second {
+    routes { c(value: U256) => [] }
+    m_value: U256 { in c(value) => value }
+}
+invariant "distinct actions" for { a: First, a_b: Second } {
+    action a.b_c(value: U256) {}
+    action a_b.c(value: U256) {}
+    check a.m_value >= 0
+    check a_b.m_value >= 0
+}

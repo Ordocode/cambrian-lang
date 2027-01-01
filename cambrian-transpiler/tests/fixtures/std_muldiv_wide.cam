@@ -1,0 +1,40 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// T-STD-DIFF-002: `std::math::{muldiv,muldivmod}` against exact values
+// (`std_muldiv_wide.tsv`) on EVM and in every `lean.numerics` mode.
+
+pure fn pureMuldiv(x: U256, y: U256, z: U256) -> U256 { std::math::muldiv(x, y, z) }
+pure fn pureMuldivmod(x: U256, y: U256, z: U256) -> (U256, U256) { std::math::muldivmod(x, y, z) }
+
+entity StdMuldivWide {
+    routes {
+        #[factory_only]
+        constructor() => []
+
+        view div8(x: u8, y: u8, z: u8) -> u8 => [ return(std::math::muldiv(x, y, z)) ]
+        view div64(x: u64, y: u64, z: u64) -> u64 => [ return(std::math::muldiv(x, y, z)) ]
+        view div128(x: u128, y: u128, z: u128) -> u128 => [ return(std::math::muldiv(x, y, z)) ]
+        view div256(x: U256, y: U256, z: U256) -> U256 => [ return(std::math::muldiv(x, y, z)) ]
+
+        view divmod8(x: u8, y: u8, z: u8) -> (u8, u8) => [ return(std::math::muldivmod(x, y, z)) ]
+        view divmod64(x: u64, y: u64, z: u64) -> (u64, u64) => [ return(std::math::muldivmod(x, y, z)) ]
+        view divmod128(x: u128, y: u128, z: u128) -> (u128, u128) => [ return(std::math::muldivmod(x, y, z)) ]
+        view divmod256(x: U256, y: U256, z: U256) -> (U256, U256) => [ return(std::math::muldivmod(x, y, z)) ]
+
+        view pureDiv256(x: U256, y: U256, z: U256) -> U256 => [ return(pureMuldiv(x, y, z)) ]
+        view pureDivmod256(x: U256, y: U256, z: U256) -> (U256, U256) => [ return(pureMuldivmod(x, y, z)) ]
+
+        // `usize` is `Nat` on Lean and 256 bits on EVM.
+        view usizeDiv256(x: U256, y: U256, z: U256) -> U256 => [
+            return(std::math::muldiv(x as usize, y as usize, z as usize) as U256)
+        ]
+
+        store(x: U256, y: U256, z: U256) => []
+    }
+
+    m_quotient: U256 {
+        in constructor() => 0
+        in store(x, y, z) => std::math::muldiv(x, y, z)
+    }
+}

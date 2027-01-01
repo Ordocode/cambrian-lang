@@ -1,0 +1,18 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// PoC EVA2-04: Option none arm must not silently return 0 without tag check.
+entity OptNone {
+    routes {
+        #[factory_only]
+        constructor() => []
+
+        classify(opt: Option<U256>) -> U256 => [
+            let r = match opt {
+                some(v) => v,
+                none => 111,
+            };
+            return(r)
+        ]
+    }
+}

@@ -75,27 +75,16 @@ fn lean_p4b_extern_module_emitted() {
         .extra_files(&program, "Caller")
         .into_iter()
         .collect();
+    // P9-3: extern routes are host functions that may revert.
     let ext = files
-        .get("Cambrian/Generated/Extern.lean")
-        .expect("Extern.lean must exist for extern entity (P4b)");
+        .get("Cambrian/Generated/Host.lean")
+        .expect("Host.lean must exist when an extern route is called (P9-3)");
     assert!(
-        ext.contains("opaque transfer") && ext.contains("Except Cambrian.ThrowCode"),
-        "extern routes must be opaque Except axioms (P4b / PN-106):\n{}",
+        ext.contains("  Token_transfer : ") && ext.contains("  Token_balanceOf : ") && ext.contains("Except Cambrian.ThrowCode"),
+        "extern routes must be host functions returning Except (P9-3 / PN-106):\n{}",
         ext
     );
-    // Regression guard: the axiom namespace must be valid Lean 4
-    // (`namespace Routes`, not the ill-typed `namespace Routes where`),
-    // and the binders must use `opaque <name>` (not `opaque def`).
-    assert!(
-        ext.contains("namespace Routes\n") && !ext.contains("namespace Routes where"),
-        "extern Routes namespace must be plain `namespace Routes`:\n{}",
-        ext
-    );
-    assert!(
-        !ext.contains("opaque def"),
-        "`opaque def` is not valid Lean 4 — use `opaque <name>`:\n{}",
-        ext
-    );
+    assert!(!files.contains_key("Cambrian/Generated/Extern.lean"), "no opaque Extern module on the default profile");
     let routes = files
         .get("Cambrian/Generated/CallerRoutes.lean")
         .expect("CallerRoutes.lean");

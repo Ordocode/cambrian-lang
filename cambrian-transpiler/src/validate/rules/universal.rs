@@ -12,7 +12,7 @@ use super::super::warnings;
 use super::super::{
     check_action_for_body, check_file_imports, check_imports, check_libraries,
     check_namespace_usage, check_temporal_dag, check_using_decls, check_var_call_scoping,
-    set_program_pure_fn_names, Diagnostic,
+    Diagnostic,
 };
 use super::family_runners;
 
@@ -22,17 +22,16 @@ pub const CODES: &[&str] = &[
     "V1", "V2", "V3", "V4", "V7", "V8", "V9", "V10", "V11", "V12", "V13", "V14", "V15", "V16",
     "V17", "V20", "V21", "V22", "V23", "V24", "V25", "V26", "V27", "V28", "V29", "V30", "V31",
     "V32", "V42", "V43", "V44", "V45", "V47", "V48", "V49", "V50", "V51", "V52", "V53",
-    "V54", "V55", "V56", "V57", "V58", "V59", "V60", "V64", "V65", "V66", "V67", "V68", "V69", "V70", "T1", "T2", "T3", "T4", "T5", "T6", "T8", "T9", "T10", "T11",
+    "V54", "V55", "V56", "V57", "V58", "V59", "V60", "V64", "V65", "V66", "V67", "V68", "V69", "V70", "V71", "V72", "V73", "V74", "V76", "V77", "V80", "T1", "T2", "T3", "T4", "T5", "T6", "T8", "T9", "T10", "T11",
     "T12", "T15", "T16", "T17", "T18", "T19", "T20", "T21", "T22", "T23", "T24", "T25", "T26",
     "T27", "T28", "T29", "T30", "T31", "T32", "T33", "T37", "T38", "I1", "I2", "I3", "I4", "I5", "I6",
     "I8",
     "I9", "I10", "I11", "I12", "I13", "I14", "I15", "I16", "W1", "W2", "W3", "W4", "W5", "W6",
-    "W8", "W9", "W11", "W12", "W13", "W14", "W15",
+    "W8", "W9", "W12", "W13", "W14", "W15",
 ];
 
 pub fn collect(ctx: &ValidateCtx<'_>, diags: &mut Vec<Diagnostic>) {
     let program: &Program = ctx.program;
-    set_program_pure_fn_names(program);
 
     let state = entity::pure_fn_state_names(program);
     for pure_fn in &program.pure_fns {
@@ -40,7 +39,9 @@ pub fn collect(ctx: &ValidateCtx<'_>, diags: &mut Vec<Diagnostic>) {
     }
     entity::check_bare_stdlib_calls_pure_fns(program, diags);
 
+    let qualified_const_refs = warnings::qualified_const_refs(program);
     for entity in &program.entities {
+        check_member_declarations(entity, diags);
         entity::check_route_references(entity, diags);
         check_temporal_dag(entity, diags);
         entity::check_constant_values(entity, diags);
@@ -62,7 +63,7 @@ pub fn collect(ctx: &ValidateCtx<'_>, diags: &mut Vec<Diagnostic>) {
         entity::check_factory_only_placement(entity, diags);
         entity::check_empty_string_as_address(entity, diags);
         warnings::lint_unused_members(entity, diags);
-        warnings::lint_unused_constants(entity, diags);
+        warnings::lint_unused_constants(entity, &qualified_const_refs, diags);
     }
 
     for entity in &program.entities {
@@ -90,7 +91,7 @@ pub fn collect(ctx: &ValidateCtx<'_>, diags: &mut Vec<Diagnostic>) {
     }
 
     for entity in &program.entities {
-        entity::check_duplicate_deploys(entity, diags);
+        entity::check_duplicate_deploys(program, entity, diags);
         entity::check_match_arm_priority_entity(entity, diags);
         entity::check_match_exhaustive_entity(entity, program, diags);
         entity::check_route_returns(entity, program, diags);
@@ -103,6 +104,8 @@ pub fn collect(ctx: &ValidateCtx<'_>, diags: &mut Vec<Diagnostic>) {
     entity::check_recursive_records(program, diags);
     entity::check_let_some_nested_patterns(program, diags);
     entity::check_option_arithmetic(program, diags);
+    entity::check_platform_throw_codes(program, diags);
+    entity::check_vec_push_placement(program, diags);
     for pure_fn in &program.pure_fns {
         entity::check_match_arm_priority_pure_fn(pure_fn, diags);
         entity::check_match_exhaustive_pure_fn(pure_fn, program, diags);
@@ -123,14 +126,6 @@ pub fn collect(ctx: &ValidateCtx<'_>, diags: &mut Vec<Diagnostic>) {
 
     for test in &program.tests {
         test_checks::validate_test(test, program, diags);
-        if let Some(entity) = program.entities.iter().find(|e| e.name == test.entity_name) {
-            warnings::lint_ctor_before_msg(
-                &format!("test \"{}\"", test.name),
-                entity,
-                &test.body,
-                diags,
-            );
-        }
     }
 
     for fuzz in &program.fuzz_tests {
@@ -140,6 +135,7 @@ pub fn collect(ctx: &ValidateCtx<'_>, diags: &mut Vec<Diagnostic>) {
             &format!("fuzz \"{}\"", fuzz.name),
             &fuzz.body,
             &param_names,
+            &program.type_aliases,
             diags,
         );
         if let Some(entity) = program.entities.iter().find(|e| e.name == fuzz.entity_name) {
@@ -155,19 +151,49 @@ pub fn collect(ctx: &ValidateCtx<'_>, diags: &mut Vec<Diagnostic>) {
     }
 
     for prop in &program.properties {
-        test_checks::validate_property(prop, &program.entities, diags);
-        if let Some(entity) = program.entities.iter().find(|e| e.name == prop.entity_name) {
-            warnings::lint_ctor_before_msg(
-                &format!("property \"{}\"", prop.name),
-                entity,
-                &prop.body,
-                diags,
-            );
-        }
+        test_checks::validate_property(prop, &program.entities, &program.type_aliases, diags);
     }
 
     for inv in &program.invariants {
-        test_checks::validate_invariant(inv, &program.entities, diags);
+        test_checks::validate_invariant(inv, &program.entities, &program.type_aliases, diags);
+    }
+}
+
+/// V77: a member name identifies one declaration within its entity,
+/// whatever its type or `identity` modifier. V80: a member has at most one
+/// transform per route (and phase).
+fn check_member_declarations(entity: &crate::ast::Entity, diags: &mut Vec<Diagnostic>) {
+    let mut names = std::collections::HashSet::new();
+    for member in &entity.members {
+        if !names.insert(member.name.as_str()) {
+            diags.push(
+                Diagnostic::error(
+                    "V77",
+                    format!("duplicate member '{}' in entity '{}'", member.name, entity.name),
+                )
+                .with_span(member.span),
+            );
+        }
+        let mut runs = std::collections::HashSet::new();
+        for tr in &member.transforms {
+            if runs.insert((tr.route_name.as_str(), tr.phase.as_deref())) {
+                continue;
+            }
+            let route = match &tr.phase {
+                Some(phase) => format!("{}.{}", tr.route_name, phase),
+                None => tr.route_name.clone(),
+            };
+            diags.push(
+                Diagnostic::error(
+                    "V80",
+                    format!(
+                        "member '{}' of entity '{}' has more than one transform for route '{}'; merge them into one expression",
+                        member.name, entity.name, route,
+                    ),
+                )
+                .with_span(tr.span),
+            );
+        }
     }
 }
 
@@ -226,6 +252,13 @@ family_runners! {
     run_v68 => "V68",
     run_v69 => "V69",
     run_v70 => "V70",
+    run_v71 => "V71",
+    run_v72 => "V72",
+    run_v73 => "V73",
+    run_v74 => "V74",
+    run_v76 => "V76",
+    run_v77 => "V77",
+    run_v80 => "V80",
     run_t1 => "T1",
     run_t2 => "T2",
     run_t3 => "T3",
@@ -278,7 +311,6 @@ family_runners! {
     run_w6 => "W6",
     run_w8 => "W8",
     run_w9 => "W9",
-    run_w11 => "W11",
     run_w13 => "W13",
     run_w14 => "W14",
     run_w15 => "W15",

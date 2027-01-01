@@ -11,6 +11,9 @@
 //!   cargo test -p cambrian-transpiler --test test_audit_deploy_matrix -- --nocapture
 //!   cargo test -p cambrian-transpiler --test test_audit_deploy_matrix pw3_g002 -- --nocapture
 
+#[path = "harness/tools.rs"]
+mod tools;
+use tools::has_forge;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -55,14 +58,6 @@ fn unique_out_dir(tag: &str) -> PathBuf {
         std::process::id(),
         n
     ))
-}
-
-fn has_forge() -> bool {
-    Command::new("forge")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
 }
 
 fn ensure_forge_std(out_dir: &Path) {

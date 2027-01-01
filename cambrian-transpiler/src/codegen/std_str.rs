@@ -3,7 +3,7 @@
 
 //! `std::str::parse_*` metadata — see `docs/STDLIB.md` §4.1.
 
-use crate::ast::{Expr, Program, RouteAction, Type};
+use crate::ast::{Expr, ExprKind, Program, RouteAction, Type};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ParseStrMeta {
@@ -82,37 +82,12 @@ pub fn parse_str_meta(name: &str) -> Option<ParseStrMeta> {
 }
 
 pub fn parse_str_meta_from_expr(expr: &Expr) -> Option<ParseStrMeta> {
-    match expr {
-        Expr::NamespacedCall {
+    match &expr.kind {
+        ExprKind::NamespacedCall {
             namespace, name, ..
         } if namespace == "std::str" => parse_str_meta(name),
         _ => None,
     }
-}
-
-pub fn parse_str_meta_sol_type(meta: &ParseStrMeta) -> String {
-    if meta.signed {
-        if meta.bits >= 128 {
-            "int256".to_string()
-        } else {
-            format!("int{}", meta.bits)
-        }
-    } else if meta.bits >= 256 {
-        "uint256".to_string()
-    } else {
-        format!("uint{}", meta.bits)
-    }
-}
-
-pub fn infer_match_on_std_parse_sol_type(
-    subject: &Expr,
-    arms: &[crate::ast::MatchArm],
-) -> Option<String> {
-    let meta = parse_str_meta_from_expr(subject)?;
-    if arms.iter().all(|a| matches!(a.body, Expr::BoolLiteral(_))) {
-        return Some("bool".to_string());
-    }
-    Some(parse_str_meta_sol_type(&meta))
 }
 
 pub fn is_std_str_parse_call(namespace: &str, name: &str) -> bool {
@@ -120,45 +95,45 @@ pub fn is_std_str_parse_call(namespace: &str, name: &str) -> bool {
 }
 
 pub fn std_str_parse_used_in_expr(expr: &Expr) -> bool {
-    match expr {
-        Expr::NamespacedCall {
+    match &expr.kind {
+        ExprKind::NamespacedCall {
             namespace,
             name,
             args,
             ..
         } => is_std_str_parse_call(namespace, name) || args.iter().any(std_str_parse_used_in_expr),
-        Expr::FnCall(_, args) | Expr::MacroRef(_, args) => {
+        ExprKind::FnCall(_, args) | ExprKind::MacroRef(_, args) => {
             args.iter().any(std_str_parse_used_in_expr)
         }
-        Expr::BinOp(l, _, r) => std_str_parse_used_in_expr(l) || std_str_parse_used_in_expr(r),
-        Expr::UnaryOp(_, e) | Expr::FieldAccess(e, _) | Expr::Cast(e, _) | Expr::Some(e) => {
+        ExprKind::BinOp(l, _, r) => std_str_parse_used_in_expr(l) || std_str_parse_used_in_expr(r),
+        ExprKind::UnaryOp(_, e) | ExprKind::FieldAccess(e, _) | ExprKind::Cast(e, _) | ExprKind::Some(e) => {
             std_str_parse_used_in_expr(e)
         }
-        Expr::Index(b, k) => std_str_parse_used_in_expr(b) || std_str_parse_used_in_expr(k),
-        Expr::If(c, t, e) => {
+        ExprKind::Index(b, k) => std_str_parse_used_in_expr(b) || std_str_parse_used_in_expr(k),
+        ExprKind::If(c, t, e) => {
             std_str_parse_used_in_expr(c)
                 || std_str_parse_used_in_expr(t)
                 || e.as_ref().is_some_and(|el| std_str_parse_used_in_expr(el))
         }
-        Expr::Let(_, v, b) => std_str_parse_used_in_expr(v) || std_str_parse_used_in_expr(b),
-        Expr::Match(s, arms) => {
+        ExprKind::Let(_, v, b) => std_str_parse_used_in_expr(v) || std_str_parse_used_in_expr(b),
+        ExprKind::Match(s, arms) => {
             std_str_parse_used_in_expr(s)
                 || arms.iter().any(|a| std_str_parse_used_in_expr(&a.body))
         }
-        Expr::Tuple(items) | Expr::Block(items) | Expr::ArrayLit(items) => {
+        ExprKind::Tuple(items) | ExprKind::Block(items) | ExprKind::ArrayLit(items) => {
             items.iter().any(std_str_parse_used_in_expr)
         }
-        Expr::RecordConstruct(_, fields) | Expr::RecordUpdate(_, fields) => {
+        ExprKind::RecordConstruct(_, fields) | ExprKind::RecordUpdate(_, fields) => {
             fields.iter().any(|(_, v)| std_str_parse_used_in_expr(v))
         }
-        Expr::MethodCall(b, _, args) => {
+        ExprKind::MethodCall(b, _, args) => {
             std_str_parse_used_in_expr(b) || args.iter().any(std_str_parse_used_in_expr)
         }
-        Expr::For(_, iter, body) => {
+        ExprKind::For(_, iter, body) => {
             std_str_parse_used_in_expr(iter) || std_str_parse_used_in_expr(body)
         }
-        Expr::Closure(_, body) => std_str_parse_used_in_expr(body),
-        Expr::AddressOf {
+        ExprKind::Closure(_, body) => std_str_parse_used_in_expr(body),
+        ExprKind::AddressOf {
             args, with_params, ..
         } => {
             args.iter().any(std_str_parse_used_in_expr)
@@ -166,7 +141,7 @@ pub fn std_str_parse_used_in_expr(expr: &Expr) -> bool {
                     .iter()
                     .any(|(_, v)| std_str_parse_used_in_expr(v))
         }
-        Expr::Encode { value, .. } => std_str_parse_used_in_expr(value),
+        ExprKind::Encode { value, .. } => std_str_parse_used_in_expr(value),
         _ => false,
     }
 }
@@ -216,6 +191,7 @@ pub fn std_str_parse_used_in_action(action: &RouteAction) -> bool {
                     .as_ref()
                     .is_some_and(std_str_parse_used_in_expr)
         }
+        RouteAction::OnRevert { action, throw } => std_str_parse_used_in_action(action) || std_str_parse_used_in_action(throw),
         RouteAction::Rescue { action, .. } => std_str_parse_used_in_action(action),
         RouteAction::UpdateCode {
             update_args,
@@ -272,8 +248,8 @@ pub fn std_str_parse_used_in_program(program: &Program) -> bool {
 
 pub fn std_str_u256_parse_used_in_program(program: &Program) -> bool {
     fn in_expr(expr: &Expr) -> bool {
-        match expr {
-            Expr::NamespacedCall {
+        match &expr.kind {
+            ExprKind::NamespacedCall {
                 namespace,
                 name,
                 args,
@@ -288,30 +264,30 @@ pub fn std_str_u256_parse_used_in_program(program: &Program) -> bool {
                 }
                 args.iter().any(in_expr)
             }
-            Expr::FnCall(_, args) | Expr::MacroRef(_, args) => args.iter().any(in_expr),
-            Expr::BinOp(l, _, r) => in_expr(l) || in_expr(r),
-            Expr::UnaryOp(_, e) | Expr::FieldAccess(e, _) | Expr::Cast(e, _) | Expr::Some(e) => {
+            ExprKind::FnCall(_, args) | ExprKind::MacroRef(_, args) => args.iter().any(in_expr),
+            ExprKind::BinOp(l, _, r) => in_expr(l) || in_expr(r),
+            ExprKind::UnaryOp(_, e) | ExprKind::FieldAccess(e, _) | ExprKind::Cast(e, _) | ExprKind::Some(e) => {
                 in_expr(e)
             }
-            Expr::Index(b, k) => in_expr(b) || in_expr(k),
-            Expr::If(c, t, e) => {
+            ExprKind::Index(b, k) => in_expr(b) || in_expr(k),
+            ExprKind::If(c, t, e) => {
                 in_expr(c) || in_expr(t) || e.as_ref().is_some_and(|el| in_expr(el))
             }
-            Expr::Let(_, v, b) => in_expr(v) || in_expr(b),
-            Expr::Match(s, arms) => in_expr(s) || arms.iter().any(|a| in_expr(&a.body)),
-            Expr::Tuple(items) | Expr::Block(items) | Expr::ArrayLit(items) => {
+            ExprKind::Let(_, v, b) => in_expr(v) || in_expr(b),
+            ExprKind::Match(s, arms) => in_expr(s) || arms.iter().any(|a| in_expr(&a.body)),
+            ExprKind::Tuple(items) | ExprKind::Block(items) | ExprKind::ArrayLit(items) => {
                 items.iter().any(in_expr)
             }
-            Expr::RecordConstruct(_, fields) | Expr::RecordUpdate(_, fields) => {
+            ExprKind::RecordConstruct(_, fields) | ExprKind::RecordUpdate(_, fields) => {
                 fields.iter().any(|(_, v)| in_expr(v))
             }
-            Expr::MethodCall(b, _, args) => in_expr(b) || args.iter().any(in_expr),
-            Expr::For(_, iter, body) => in_expr(iter) || in_expr(body),
-            Expr::Closure(_, body) => in_expr(body),
-            Expr::AddressOf {
+            ExprKind::MethodCall(b, _, args) => in_expr(b) || args.iter().any(in_expr),
+            ExprKind::For(_, iter, body) => in_expr(iter) || in_expr(body),
+            ExprKind::Closure(_, body) => in_expr(body),
+            ExprKind::AddressOf {
                 args, with_params, ..
             } => args.iter().any(in_expr) || with_params.iter().any(|(_, v)| in_expr(v)),
-            Expr::Encode { value, .. } => in_expr(value),
+            ExprKind::Encode { value, .. } => in_expr(value),
             _ => false,
         }
     }
@@ -332,8 +308,8 @@ pub fn std_str_u256_parse_used_in_program(program: &Program) -> bool {
 
 pub fn std_str_parse_needs_signed_helper(program: &Program) -> bool {
     fn in_expr(expr: &Expr) -> bool {
-        match expr {
-            Expr::NamespacedCall {
+        match &expr.kind {
+            ExprKind::NamespacedCall {
                 namespace,
                 name,
                 args,
@@ -348,30 +324,30 @@ pub fn std_str_parse_needs_signed_helper(program: &Program) -> bool {
                 }
                 args.iter().any(in_expr)
             }
-            Expr::FnCall(_, args) | Expr::MacroRef(_, args) => args.iter().any(in_expr),
-            Expr::BinOp(l, _, r) => in_expr(l) || in_expr(r),
-            Expr::UnaryOp(_, e) | Expr::FieldAccess(e, _) | Expr::Cast(e, _) | Expr::Some(e) => {
+            ExprKind::FnCall(_, args) | ExprKind::MacroRef(_, args) => args.iter().any(in_expr),
+            ExprKind::BinOp(l, _, r) => in_expr(l) || in_expr(r),
+            ExprKind::UnaryOp(_, e) | ExprKind::FieldAccess(e, _) | ExprKind::Cast(e, _) | ExprKind::Some(e) => {
                 in_expr(e)
             }
-            Expr::Index(b, k) => in_expr(b) || in_expr(k),
-            Expr::If(c, t, e) => {
+            ExprKind::Index(b, k) => in_expr(b) || in_expr(k),
+            ExprKind::If(c, t, e) => {
                 in_expr(c) || in_expr(t) || e.as_ref().is_some_and(|el| in_expr(el))
             }
-            Expr::Let(_, v, b) => in_expr(v) || in_expr(b),
-            Expr::Match(s, arms) => in_expr(s) || arms.iter().any(|a| in_expr(&a.body)),
-            Expr::Tuple(items) | Expr::Block(items) | Expr::ArrayLit(items) => {
+            ExprKind::Let(_, v, b) => in_expr(v) || in_expr(b),
+            ExprKind::Match(s, arms) => in_expr(s) || arms.iter().any(|a| in_expr(&a.body)),
+            ExprKind::Tuple(items) | ExprKind::Block(items) | ExprKind::ArrayLit(items) => {
                 items.iter().any(in_expr)
             }
-            Expr::RecordConstruct(_, fields) | Expr::RecordUpdate(_, fields) => {
+            ExprKind::RecordConstruct(_, fields) | ExprKind::RecordUpdate(_, fields) => {
                 fields.iter().any(|(_, v)| in_expr(v))
             }
-            Expr::MethodCall(b, _, args) => in_expr(b) || args.iter().any(in_expr),
-            Expr::For(_, iter, body) => in_expr(iter) || in_expr(body),
-            Expr::Closure(_, body) => in_expr(body),
-            Expr::AddressOf {
+            ExprKind::MethodCall(b, _, args) => in_expr(b) || args.iter().any(in_expr),
+            ExprKind::For(_, iter, body) => in_expr(iter) || in_expr(body),
+            ExprKind::Closure(_, body) => in_expr(body),
+            ExprKind::AddressOf {
                 args, with_params, ..
             } => args.iter().any(in_expr) || with_params.iter().any(|(_, v)| in_expr(v)),
-            Expr::Encode { value, .. } => in_expr(value),
+            ExprKind::Encode { value, .. } => in_expr(value),
             _ => false,
         }
     }

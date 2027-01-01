@@ -1,0 +1,11 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Lean gold-vesting regression (fbdb0b1d): a private self-message keeps its call-log constructor.
+entity SelfMessage {
+    routes {
+        run() => [ unlockGuard() ~> SelfMessage.address() ]
+        private unlockGuard() => []
+    }
+    m_entered: bool { in unlockGuard() => false }
+}

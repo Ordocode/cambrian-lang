@@ -1,0 +1,51 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+entity Chain {
+ routes {
+  bounce() => [ call run() ]
+  run() => [
+   before: [call touch(2) let amount=3 as u16; call middle(3 as address,amount)]
+   after: [call touch(1) call middle(4 as address,4 as u8)]
+  ]
+  bad() => [
+   call touch(2)
+   call middle(3 as address,3 as u8)
+   call middle(array(4 as address)[1],4 as u8)
+  ]
+  rejected() => [
+   call touch(2)
+   call middle(3 as address,3 as u8)
+   call touch(1)
+   call failAfter(4 as address,4 as u8)
+  ]
+  middle(to:address,amount:u32) => [ call pay(to,amount) ]
+  private pay(to:address,amount:u64) => [ ~> to with {value:amount} ]
+  private failAfter(to:address,amount:u64) => [ ~> to with {value:amount} throw 9 ]
+  touch(delta:u64) => []
+  ownBalance()->U256 => [ return(sys::balance) ]
+ }
+ m_marker:u64 { in run()=>before:10 in bad()=>10 in rejected()=>10 in touch(delta)=>m_marker+delta }
+ m_seenMarker:u64 { in pay(_,_)=>m_marker }
+ m_seenSender:address { in pay(_,_)=>msg::sender }
+ m_seenValue:U256 { in pay(_,_)=>msg::value }
+ m_total:u64 { in pay(_,amount)=>m_total+amount in failAfter(_,amount)=>m_total+amount }
+}
+test "chained" for Chain {
+ msg {sender:(1 as address),value:7}
+ call bounce() expect effects [~>(3 as address),~>(4 as address)]
+ expect state {m_marker:13,m_seenMarker:13,m_seenSender:(1 as address),m_seenValue:7,m_total:7}
+ call ownBalance() expect return 0
+}
+test "argument failure" for Chain {
+ msg {sender:Chain.address(),value:7}
+ call bad() expect panic 0x32 expect effects []
+ expect state {m_marker:0,m_total:0}
+ call ownBalance() expect return 7
+}
+test "source rejection" for Chain {
+ msg {sender:Chain.address(),value:7}
+ call rejected() expect throw 9 expect effects []
+ expect state {m_marker:0,m_total:0}
+ call ownBalance() expect return 7
+}

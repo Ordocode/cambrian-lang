@@ -1,0 +1,36 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+pure fn get_allowance(inner: HashMap<address, U256>, spender: address) -> U256 {
+    if inner.exists(spender) { inner[spender] } else { 0 }
+}
+
+entity Allowances {
+    routes {
+        #[factory_only] constructor() => []
+        approve(spender: address, amount: U256) => []
+        view mine(spender: address) -> U256 => [
+            return(get_allowance(m_allowances[msg::sender], spender))
+        ]
+    }
+
+    m_allowances: HashMap<address, HashMap<address, U256>> {
+        in approve(spender, amount) => {
+            let sender = msg::sender;
+            let inner = if m_allowances.exists(sender) { m_allowances[sender] } else { {} };
+            m_allowances.update(sender, inner.update(spender, amount))
+        }
+    }
+}
+
+test "an inner map passed to a pure fn reads the stored entry" for Allowances {
+    call approve(0x0000000000000000000000000000000000000000000000000000000000000007, 42)
+    call mine(0x0000000000000000000000000000000000000000000000000000000000000007)
+    expect return == 42
+}
+
+test "an entry the inner map does not hold reads zero" for Allowances {
+    call approve(0x0000000000000000000000000000000000000000000000000000000000000007, 42)
+    call mine(0x0000000000000000000000000000000000000000000000000000000000000008)
+    expect return == 0
+}

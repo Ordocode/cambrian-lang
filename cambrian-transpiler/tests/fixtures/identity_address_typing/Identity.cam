@@ -1,0 +1,74 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+entity IdentityTarget {
+    identity owner: address
+    identity number: U256
+    routes {
+        #[factory_only]
+        constructor() => []
+        view ownerOf() -> address => [ return(owner) ]
+    }
+}
+
+entity IdentityProbe {
+    routes {
+        #[factory_only]
+        constructor() => []
+        view predicted() -> address => [ return(IdentityTarget.address(0x0000000000000000000000000000000000000100, 7)) ]
+        captureOwner() -> address => [
+            make: [ deploy IdentityTarget(sys::address, 8) ]
+            inspect: [ var ownerValue = ownerOf() ~> IdentityTarget.address(sys::address, 8); ]
+            done: [ return(ownerValue) ]
+        ]
+    }
+}
+
+test "phased capture preserves address return type" for IdentityProbe {
+    call constructor()
+    call captureOwner()
+    expect return IdentityProbe.address()
+}
+
+test "method address identity is typed" for IdentityProbe {
+    call constructor()
+    call predicted()
+    expect return IdentityTarget.address(0x0000000000000000000000000000000000000100, 7)
+}
+test "keyword address identity is typed" for IdentityProbe {
+    call constructor()
+    call predicted()
+    expect return address_of IdentityTarget(0x0000000000000000000000000000000000000100, 7)
+}
+test "state address identity is typed" for IdentityProbe {
+    call constructor()
+    call predicted()
+    expect return addressOf(IdentityTarget.state(0x0000000000000000000000000000000000000100, 7))
+}
+
+test "constructor retains identity pin" for IdentityTarget with { owner: 0x0000000000000000000000000000000000000100, number: 7 } {
+    call constructor()
+    call ownerOf()
+    expect return 0x0000000000000000000000000000000000000100
+}
+
+test "implicit setup retains different identity pin" for IdentityTarget with { owner: 0x0000000000000000000000000000000000000200, number: 8 } {
+    call ownerOf()
+    expect return 0x0000000000000000000000000000000000000200
+}
+
+test "occupied identity returns platform rejection" for IdentityProbe {
+    call constructor()
+    deploy first = IdentityTarget() with { owner: 0x0000000000000000000000000000000000000100, number: 11 }
+    deploy duplicate = IdentityTarget() with { owner: 0x0000000000000000000000000000000000000100, number: 11 }
+    expect throw platform::Create2Occupied
+    call first.ownerOf()
+    expect return 0x0000000000000000000000000000000000000100
+}
+
+property "constructor retains property identity pin"(sample: U256) for IdentityTarget
+    with { owner: 0x0000000000000000000000000000000000000300, number: 9 } {
+    call constructor()
+    call ownerOf()
+    expect return 0x0000000000000000000000000000000000000300
+}

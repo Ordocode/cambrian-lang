@@ -1,0 +1,14 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+pure fn wadd(a: U256, b: U256) -> U256 {
+    a +% b
+}
+
+entity WrapFor {
+    routes {
+        #[factory_only]
+        constructor() => []
+        pair(a: U256, b: U256) -> U256 => [ return(wadd(a, b)) ]
+    }
+}

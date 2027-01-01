@@ -1,0 +1,44 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// PoC Run #13 (Q14/Q18): expectations after `deploy` bind to that deploy and
+// must be emitted. Tests named `WRONG_*` assert a false value and must FAIL
+// under forge; `RIGHT_*` assert the true value and must PASS. Test peers are
+// deployed at `m_id: 1` so they do not collide with the default instance
+// (`m_id: 0`) that `call` steps use; `RIGHT_call_default_instance` needs that
+// default instance although other tests in the suite deploy the host.
+entity Token {
+    identity m_id: u64
+    const INITIAL_SUPPLY: U256 = 1000
+    routes {
+        #[factory_only]
+        constructor() => []
+        view totalSupply() -> U256 => [ return(m_total) ]
+        bump() => []
+    }
+    m_total: U256 {
+        in constructor() => INITIAL_SUPPLY
+        in bump() => m_total + 1
+    }
+}
+
+test "WRONG_state_after_deploy" for Token {
+    deploy t = Token() with { m_id: 1 }
+    expect state { m_total: 42 }
+}
+
+test "WRONG_state_after_call_then_deploy" for Token {
+    call bump()
+    deploy t = Token() with { m_id: 1 }
+    expect state { m_total: 42 }
+}
+
+test "RIGHT_state_after_deploy" for Token {
+    deploy t = Token() with { m_id: 1 }
+    expect state { m_total: 1000 }
+}
+
+test "RIGHT_call_default_instance" for Token {
+    call bump()
+    expect state { m_total: 1001 }
+}

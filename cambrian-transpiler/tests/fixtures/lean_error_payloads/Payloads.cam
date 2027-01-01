@@ -1,0 +1,68 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+record Pt { x: u64, y: u64 }
+enum Kind { Small, Large }
+enum Shape { Dot, Line(u64) }
+error Bad(code: u64, who: address, ok: bool, n: i32, b: bytes32, w: U256);
+error Agg(p: Pt, xs: Vec<u64>, k: Kind, s: String, o: Option<u64>);
+error Sh(s: Shape);
+error Plain();
+
+entity Gate {
+    error TooMany(limit: u64, got: u64);
+    routes {
+        #[factory_only] constructor(v: u64) where v < 100 : throw TooMany(100, v) => []
+    }
+    m_v: u64 { in constructor(v) => v }
+}
+
+entity Box {
+    error TooBig(limit: u64, got: u64);
+    routes {
+        #[factory_only] constructor() => []
+        bump(v: u64) where v <= 10 : throw TooBig(10, v) => []
+        bad(v: u64) where v == 0 : throw Bad(v, msg::sender, true, -3, 0x0000000000000000000000000000000000000000000000000000000000000007, v) => []
+        agg(v: u64) where v == 0 : throw Agg(Pt { x: v, y: 1 }, m_xs, Kind::Large, "no", none) => []
+        sh(s: Shape) where false : throw Sh(s) => []
+        plain(v: u64) => [ if v > 3 => [ throw Plain ] ]
+        act(v: u64) => [ if v > 3 => [ throw TooBig(3, v) ] ]
+        num(v: u64) where false : throw 7 => []
+        add(v: u8) => []
+        addw(v: u8) where v > 0 : throw 1 => []
+        div(v: U256) => []
+    }
+    m_xs: Vec<u64> { in constructor() => array() }
+    m_small: u8 { in add(v) => m_small + v  in addw(v) => m_small + v }
+    m_q: U256 { in div(v) => 100 / v }
+}
+
+test "num" for Box {
+    call num(1)
+    expect throw 7
+}
+
+test "too big" for Box {
+    call bump(11)
+    expect throw TooBig(10, 11)
+}
+
+test "shape" for Box {
+    call sh(Shape::Line(9))
+    expect throw Sh(Shape::Line(9))
+}
+
+test "plain" for Box {
+    call plain(5)
+    expect throw Plain()
+}
+
+test "agg" for Box {
+    call agg(3)
+    expect throw Agg(Pt { x: 3, y: 1 }, array(), Kind::Large, "no", none)
+}
+
+test "init" for Gate {
+    call constructor(300)
+    expect throw TooMany(100, 300)
+}

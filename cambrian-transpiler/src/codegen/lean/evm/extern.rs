@@ -10,7 +10,8 @@ use super::super::core::types::{lower_type, LeanTypeCtx};
 /// Emit `Cambrian/Generated/Extern.lean` with opaque route signatures
 /// for every `extern entity` declaration.
 pub fn gen_extern_module(program: &Program, profile: super::super::LeanProfile) -> String {
-    if program.extern_entities.is_empty() {
+    // The default profile models extern routes through the host (P9-3).
+    if program.extern_entities.is_empty() || !profile.predictable {
         return String::new();
     }
     let mut out = String::new();

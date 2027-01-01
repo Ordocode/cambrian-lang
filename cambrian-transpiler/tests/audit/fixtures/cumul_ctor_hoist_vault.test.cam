@@ -1,0 +1,70 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// CI-D-004 follow-up: happy-path ctor calls share one pattern, so `setUp`
+// hoists the deploy; negative init calls must still revert with the platform code.
+test "boot state" for Vault {
+    let admin: address = 0x0000000000000000000000000000000000000000000000000000000000000a01
+    let treasury: address = 0x0000000000000000000000000000000000000000000000000000000000000a02
+
+    call constructor(admin, treasury, 100)
+    expect state { m_cap: 100 }
+}
+
+test "boot pred" for Vault {
+    let admin: address = 0x0000000000000000000000000000000000000000000000000000000000000a01
+    let treasury: address = 0x0000000000000000000000000000000000000000000000000000000000000a02
+
+    call constructor(admin, treasury, 100)
+    expect m_cap == 100
+}
+
+test "unauthorized deploy" for Vault {
+    let admin: address = 0x0000000000000000000000000000000000000000000000000000000000000a01
+    let treasury: address = 0x0000000000000000000000000000000000000000000000000000000000000a02
+    let attacker: address = 0x0000000000000000000000000000000000000000000000000000000000000bad
+
+    msg { sender: attacker }
+    call constructor(admin, treasury, 100)
+    expect throw platform::FactoryUnauthorized
+}
+
+test "unauthorized computed arg" for Vault {
+    let treasury: address = 0x0000000000000000000000000000000000000000000000000000000000000a02
+    let attacker: address = 0x0000000000000000000000000000000000000000000000000000000000000bad
+
+    msg { sender: attacker }
+    call constructor(Peer.address(), treasury, 1)
+    expect throw platform::FactoryUnauthorized
+}
+
+test "reinit" for Vault {
+    let admin: address = 0x0000000000000000000000000000000000000000000000000000000000000a01
+    let treasury: address = 0x0000000000000000000000000000000000000000000000000000000000000a02
+
+    call constructor(admin, treasury, 100)
+    msg { sender: admin }
+    call constructor(admin, treasury, 100)
+    expect throw platform::AlreadyInitialized
+}
+
+test "reinit after state" for Vault {
+    let admin: address = 0x0000000000000000000000000000000000000000000000000000000000000a01
+    let treasury: address = 0x0000000000000000000000000000000000000000000000000000000000000a02
+
+    call constructor(admin, treasury, 100)
+    expect state { m_cap: 100 }
+    msg { sender: admin }
+    call constructor(admin, treasury, 5)
+    expect state { m_cap: 100 }
+    expect throw platform::AlreadyInitialized
+}
+
+test "reinit deployed instance" for Vault {
+    let admin: address = 0x0000000000000000000000000000000000000000000000000000000000000a01
+    let treasury: address = 0x0000000000000000000000000000000000000000000000000000000000000a02
+
+    deploy v = Vault(admin, treasury, 5) with { m_id: 7 }
+    call constructor(admin, treasury, 5)
+    expect throw platform::AlreadyInitialized
+}

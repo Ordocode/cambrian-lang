@@ -1,0 +1,54 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// `^m_dest` in a transform that does not name the route argument (`in step()`,
+// `in mirror(_)`) reads the committed value, and a local rebinding a name the
+// sibling transform receives (`let bal = ..`) does not change what it reads.
+entity CaptureProbe {
+ routes {
+  #[factory_only] constructor()=>[]
+  view number()->u64=>[return(7)]
+  view other()->u64=>[return(11)]
+  view enabled()->bool=>[return(true)]
+  view disabled()->bool=>[return(false)]
+  step(input:u64) where true:throw 7 => [
+   fetch:[var bal=number() ~> CaptureProbe.address();var ok=enabled() ~> CaptureProbe.address();]
+   apply:[]
+   late:[var future=disabled() ~> CaptureProbe.address();]
+   finish:[]
+  ]
+  mirror(input:u64) where true:throw 7 => [
+   fetch:[var bal=other() ~> CaptureProbe.address();var ok=disabled() ~> CaptureProbe.address();]
+   apply:[]
+  ]
+  shadow(input:u64) where true:throw 7 => [
+   fetch:[var bal=number() ~> CaptureProbe.address();var ok=enabled() ~> CaptureProbe.address();]
+   apply:[]
+  ]
+ }
+ m_source:u64{
+  in step(input)=>apply:{if ok{bal}else{0}}
+  in mirror(input)=>apply:{if ok{bal}else{5}}
+  in shadow(input)=>apply:{if ok{bal}else{0}}
+ }
+ m_dest:u64{
+  in step(alias)=>apply:^m_source+alias
+  in mirror(alias)=>apply:^m_source+alias
+  in shadow(alias)=>apply:^m_source+alias
+ }
+ m_forward:u64{
+  in step()=>apply:^m_dest
+  in mirror(_)=>apply:^m_dest
+  in shadow(alias)=>apply:{let bal=bal-7;let alias=alias-3;^m_dest+bal+alias}
+ }
+ m_late:bool{in step()=>finish:future}
+ m_last:u64{in step()=>finish:^m_dest}
+}
+test "forwarded source captures" for CaptureProbe{
+ call step(3)
+ expect state{m_source:7,m_dest:10,m_forward:10,m_late:false,m_last:10}
+ call mirror(3)
+ expect state{m_source:5,m_dest:8,m_forward:8}
+ call shadow(3)
+ expect state{m_source:7,m_dest:10,m_forward:10}
+}

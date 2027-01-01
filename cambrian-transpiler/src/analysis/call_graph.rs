@@ -12,14 +12,30 @@ use super::walk::for_each_route_action;
 
 /// Names of same-entity routes that `route` invokes synchronously —
 /// via `call name(...)`, or a typed self `~>` / `var … ~>` send whose
-/// destination resolves to `<Self>.address(...)`.
+/// destination resolves to `<Self>.address(...)`, or a same-entity deployment.
 pub fn same_entity_callees(
     program: &Program,
     entity: &Entity,
     route: &Route,
 ) -> Vec<String> {
+    same_entity_callees_with(program, entity, route, true)
+}
+
+/// [`same_entity_callees`] with deployment edges optional: the Lean
+/// predictable profile lowers `deploy` without invoking the constructor.
+pub fn same_entity_callees_with(
+    program: &Program,
+    entity: &Entity,
+    route: &Route,
+    deploy_edges: bool,
+) -> Vec<String> {
     let mut deps: BTreeSet<String> = BTreeSet::new();
     for_each_route_action(&route.body, |action| match action {
+        RouteAction::Deploy { entity: target, .. } if deploy_edges && target == &entity.name => {
+            if let Some(init) = entity.routes.iter().find(|r| crate::ast::is_init_route(r)) {
+                deps.insert(init.name.clone());
+            }
+        }
         RouteAction::CallRoute { name, .. } => {
             if entity.routes.iter().any(|r| r.name == *name) {
                 deps.insert(name.clone());
@@ -46,14 +62,23 @@ pub fn same_entity_callees(
 }
 
 /// Other in-program entities whose routes this entity's routes call
-/// directly (typed cross-entity `~>` / `var … ~>`). Includes
+/// directly (typed cross-entity `~>` / `var … ~>` or deployment). Includes
 /// `DynamicTyped` dispatch targets since those still need `Other.Routes.*`
 /// in scope for Lean.
 pub fn cross_entity_route_dependencies(program: &Program, entity: &Entity) -> Vec<String> {
+    cross_entity_route_dependencies_with(program, entity, true)
+}
+
+/// [`cross_entity_route_dependencies`] with deployment edges optional.
+pub fn cross_entity_route_dependencies_with(
+    program: &Program,
+    entity: &Entity,
+    deploy_edges: bool,
+) -> Vec<String> {
     let mut deps = BTreeSet::new();
     for route in &entity.routes {
         for_each_route_action(&route.body, |action| {
-            if let Some(ent) = cross_entity_target(action, entity, route, program) {
+            if let Some(ent) = cross_entity_target(action, entity, route, program, deploy_edges) {
                 deps.insert(ent);
             }
         });
@@ -61,12 +86,22 @@ pub fn cross_entity_route_dependencies(program: &Program, entity: &Entity) -> Ve
     deps.into_iter().collect()
 }
 
-fn cross_entity_target(
+pub(super) fn cross_entity_target(
     action: &RouteAction,
     self_entity: &Entity,
     route: &Route,
     program: &Program,
+    deploy_edges: bool,
 ) -> Option<String> {
+    if let RouteAction::Deploy { entity, .. } = action {
+        if !deploy_edges {
+            return None;
+        }
+        return program.entities.iter()
+            .find(|e| e.name == *entity && e.name != self_entity.name
+                && e.routes.iter().any(crate::ast::is_init_route))
+            .map(|e| e.name.clone());
+    }
     let dest = match action {
         RouteAction::Send { dest, .. } | RouteAction::VarCall { dest, .. } => dest,
         _ => return None,

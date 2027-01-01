@@ -1,0 +1,11 @@
+# Copyright (C) 2025-2026 The Cambrian Authors
+# SPDX-License-Identifier: GPL-3.0-only
+
+name: land-audit-code
+target: lean
+deterministic_addresses: true
+sources: [Code.cam]
+output_dir: build-code
+lean:
+  numerics: nat
+  proof_helpers: false

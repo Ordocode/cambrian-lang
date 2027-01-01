@@ -119,7 +119,7 @@ fn evm_lean_universal_domain_parity() {
 fn registry_covers_emitted_codes_smoke() {
     // Touch rule_binding for a representative set; panics if unregistered.
     for code in [
-        "V1", "V34", "V40", "E01", "E07", "E12", "E23", "L1", "L8", "L13", "L16", "T1", "I7", "W1", "W7",
+        "V1", "V34", "V40", "E01", "E07", "E12", "L1", "L8", "L13", "L16", "T1", "I7", "W1", "W7",
     ] {
         let _ = rule_binding(code);
     }

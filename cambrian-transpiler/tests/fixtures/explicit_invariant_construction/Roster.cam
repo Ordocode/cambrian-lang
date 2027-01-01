@@ -1,0 +1,30 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+entity Roster {
+    routes {
+        #[factory_only]
+        constructor(a: address, b: address, limit: u8)
+            where a != b : throw 101 && limit > 0 : throw 102 => []
+        tick() where m_count < m_limit : throw 103 => []
+        view member(who: address) -> bool => [ return(m_roster[who]) ]
+        view count() -> u8 => [ return(m_count) ]
+    }
+    m_roster: HashMap<address, bool> {
+        in constructor(a, b, limit) => {}.insert(a, true).insert(b, true)
+    }
+    m_limit: u8 { in constructor(a, b, limit) => limit }
+    m_count: u8 {
+        in constructor(a, b, limit) => 0
+        in tick() => m_count + 1
+    }
+}
+
+invariant "explicit roster" #[runs(32)] #[depth(16)] for Roster {
+    construct(0x11, 0x22, 7)
+    deploy { 0x33 }
+    senders { 0x11, 0x22 }
+    action tick() { }
+    check m_roster[0x11] && m_roster[0x22]
+    check m_count <= 7
+}

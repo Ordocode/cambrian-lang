@@ -13,7 +13,9 @@ EVM. Demonstrates:
   `evm::` namespace for state-changing intrinsics.
 - `enum` + `match` state machines (`OpState`, `ProposalState`).
 - EVM `var` capture across phases (used in `Governor.castVote` to pull
-  the caller's voting power off the token contract before tallying)
+  the caller's voting power at the proposal's snapshot off the token
+  contract before tallying, and
+  in `Governor.queue` to read the timelock's minimum delay)
   plus per-phase `where` clauses for SSTORE-after-precondition ordering.
 - `hashOf(...)` for proposal/operation ids — lowers to
   `keccak256(abi.encode(...))` on EVM.
@@ -23,6 +25,10 @@ EVM. Demonstrates:
 The reference Solidity lives in `ref/`; the Cambrian translation lives
 in this directory. See [PLAN.md](PLAN.md) for the design and the
 OZ↔Cambrian recipe summary.
+
+OpenZeppelin Contracts is MIT-licensed. Its copyright and permission notice is
+in [ref/LICENSE](ref/LICENSE); it covers the vendored files and any part of
+them carried into the Cambrian sources.
 
 ## Layout
 
@@ -62,14 +68,44 @@ forge test -vv
 
 Lean build (optional): `examples/governor/project.lean.yaml`.
 
+## Checks
+
+A failed check reverts with its `throw` code:
+
+| Route | Code | Refused |
+|---|---|---|
+| `Governor.propose` | 600 | the same proposal a second time |
+| `Governor.castVote` | 100 | no voting power |
+| | 101 / 102 | proposal not Active / deadline passed |
+| | 103 / 104 | already voted / `support` not 0, 1 or 2 |
+| | 105 | still in the second of the snapshot |
+| `Governor.settle` | 500 / 501 | proposal not Active / deadline not passed |
+| `Governor.queue` | 200 / 201 | proposal not Succeeded / not the call that was voted on |
+| `Governor.execute` | 300 / 301 | proposal not Queued / not the call that was voted on |
+| `Governor.cancel` | 400 / 401 | not the admin / proposal not Active, Succeeded or Queued |
+| `TimelockController.schedule` | 1 / 2 / 9 | not the proposer / delay too short / id already used |
+| `TimelockController.execute` | 3 / 6 | not the executor / operation not Pending |
+| | 7 / 8 | not due yet / predecessor not Done |
+| `TimelockController.cancel` | 4 / 5 | not the canceller / operation not Pending |
+| `ERC20Votes.getPastVotes` | 3 | the timepoint is not over yet |
+
+Votes count as of the proposal's snapshot, the second in which it was made.
+`ERC20Votes` keeps a checkpoint for every change of voting power, so tokens
+moved or minted after the snapshot do not change anyone's vote.
+
 ## Out of scope (intentional simplifications vs OZ v5.0.2)
 
 These are documented per-entity in the `.cam` file headers and tracked
 in [PLAN.md](PLAN.md):
 
-- **Snapshot-free voting.** `ERC20Votes` does not keep historical
-  checkpoints; `Governor.castVote` reads the caller's *current*
-  `getVotes(...)`, not `getPastVotes(snapshot)`.
+- **Open `mint`.** Anyone can mint `ERC20Votes` before making a proposal, so
+  anyone can get voting power. **Restrict `mint` before any real use.**
+- **No voting delay and no proposal threshold.** Voting opens one second after
+  the proposal, and anyone can propose.
+- **No supply checkpoints.** There is no `getPastTotalSupply`; the fixed quorum
+  does not need it.
+- **Delegation by default.** Every address delegates to itself; in OZ an address
+  has no votes until it calls `delegate`.
 - **Single-target proposals / single-target ops.** No `address[]
   targets` arrays anywhere — the dynamic-array-arg gap is recorded as
   a future feature.
@@ -85,9 +121,11 @@ in [PLAN.md](PLAN.md):
 - **Settle is a manual route**, not a `view` projection of the
   computed proposal state — keeps the state machine member-driven.
 - **`Abstain` votes** roll into "neither for nor against".
-- **Constructor-time `var` capture** is not yet supported, so
-  `Governor.m_min_delay` is hard-coded to `0` instead of being read
-  from the timelock at deploy time.
+- **Cancelling in one place.** `Governor.cancel` does not cancel the timelock
+  operation of a queued proposal. The operation stays `Pending`, but
+  `Governor.execute` no longer runs it.
+- **`Cancelled` is terminal** in the timelock. OZ lets the same id be scheduled
+  again; here it needs a new `salt`.
 
 ## Status
 

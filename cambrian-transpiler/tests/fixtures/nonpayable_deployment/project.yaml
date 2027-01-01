@@ -1,0 +1,14 @@
+# Copyright (C) 2025-2026 The Cambrian Authors
+# SPDX-License-Identifier: GPL-3.0-only
+
+name: project
+target: evm
+deterministic_addresses: true
+output_dir: build/
+evm:
+  allow_constructor_payable: false
+foundry:
+  solc_version: "0.8.24"
+  via_ir: true
+sources:
+  - Deployment.cam

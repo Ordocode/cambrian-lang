@@ -14,10 +14,10 @@
 //!     hash of the bytecode + ABI surface emitted by the EVM target. -/
 //! def E.initCodeHash : BitVec 256 := <fnv1a_256 E.name>
 //!
-//! /-- Encode the identity tuple into the CREATE2 salt. Singletons
-//!     use the constant `0#256`; single-field identities zero-extend
-//!     their field; multi-field identities chain via a fold. -/
-//! def E.salt (id : E.Identity) : BitVec 256 := <encoder>
+//! /-- Preserve every identity field before hashing. -/
+//! def E.identityFields (id : E.Identity) : List Nat := <encoder>
+//! def E.salt (id : E.Identity) : BitVec 256 :=
+//!   Cambrian.identitySalt "E" (E.identityFields id)
 //!
 //! /-- Deterministic address of the `E` instance at `id`. -/
 //! def E.address (id : E.Identity) : Cambrian.Address :=
@@ -25,31 +25,48 @@
 //! ```
 //!
 //! **Abstract vs runtime (PM-025):** these FNV-derived constants and the
-//! opaque / FNV-mixed `create2Address` are an *injectivity* model for
+//! opaque `create2Address` are a deterministic abstract model for
 //! proofs — they are **not** numerically equal to EVM
 //! `CambrianFactory.predict*` (Keccak-256 CREATE2 with `salt = 0` and
 //! identity folded into init-code). The factory remains the runtime
 //! oracle; Lean addresses stay abstract.
 //!
-//! Crucially the per-entity `deployer` / `initCodeHash` constants are
-//! distinct across entities (FNV-1a hash of the entity name), so
-//! `create2Address`' injectivity axiom (see `Cambrian/Evm.lean`)
-//! gives `E.address id ≠ F.address id'` whenever `E ≠ F`. Same-entity
-//! injectivity falls out when the `salt` encoder is injective (true
-//! for singletons trivially, for single-field identities via
-//! zero-extension, and assumed for multi-field via the encoder).
+//! **No injectivity axiom.** The digest and the finite-width address space
+//! both permit collisions, so an injectivity axiom proves `False`. Entities
+//! with identity members instead get
+//!
+//! ```text
+//! def addressCollisionFree : Prop :=
+//!   ∀ id₁ id₂ : Identity, address id₁ = address id₂ → id₁ = id₂
+//! ```
+//!
+//! It is false whenever the entity's identities do not fit in 160 bits (any
+//! `Nat` / `U256` field, or fields wider than 160 bits together): an injective
+//! map into 2^160 addresses is impossible, so a theorem that assumes it says
+//! nothing. A proof that needs distinct instance addresses assumes that the
+//! specific addresses it compares are distinct. The predictable profile keeps its pinned emission (field
+//! encodings combined by XOR, no `identityFields` / `addressCollisionFree`),
+//! which `cambrian-predict` mirrors.
 //!
 //! This codegen is purely structural — it is invoked from
 //! [`lean_entity::gen_entity`] after `State` / `Identity` / `default`,
 //! so the address def lives in the same `namespace <Entity>` block.
 
-use crate::ast::{Entity, Member, Type};
+use super::super::core::types::lean_enum_ctor;
+use crate::analysis::identity_encoding::{identity_encoding, IdentityEncoding};
+use crate::ast::{Entity, Member, Program, Type};
 
 /// Emit the address-derivation definitions for a single entity into
 /// the provided buffer. Caller is responsible for namespace framing
 /// (we use bare `def State.X` style, matching the rest of
 /// `lean_entity.rs`'s emission convention).
-pub fn emit_address(out: &mut String, entity: &Entity, nat: bool) {
+pub fn emit_address(
+    out: &mut String,
+    program: &Program,
+    entity: &Entity,
+    nat: bool,
+    predictable: bool,
+) {
     let identity_members: Vec<&Member> = entity.members.iter().filter(|m| m.is_identity).collect();
 
     let deployer_hex = entity_deployer_addr(&entity.name);
@@ -67,81 +84,103 @@ pub fn emit_address(out: &mut String, entity: &Entity, nat: bool) {
         init = init_hex,
     ));
 
-    out.push_str("/-- Encode the identity tuple into the CREATE2 salt. -/\n");
-    out.push_str("def salt (id : Identity) : BitVec 256 :=\n");
-    if identity_members.is_empty() {
-        out.push_str("  0#256\n\n");
+    if predictable {
+        out.push_str("/-- Encode the identity tuple into the CREATE2 salt. -/\n");
+        out.push_str("def salt (id : Identity) : BitVec 256 :=\n");
+        out.push_str(&format!("  {}\n\n", predictable_salt_expr(&identity_members, nat)));
     } else {
-        out.push_str(&format!("  {}\n\n", salt_expr(&identity_members, nat),));
+        let fields: Vec<String> = identity_members
+            .iter()
+            .map(|member| identity_field_nat(program, entity, member, nat))
+            .collect();
+        out.push_str("/-- Ordered, lossless scalar identity fields before hashing. -/\n");
+        out.push_str(&format!(
+            "def identityFields (id : Identity) : List Nat :=\n  [{}]\n\n",
+            fields.join(", ")
+        ));
+        out.push_str("/-- Abstract identity digest; no collision-freedom law is asserted. -/\n");
+        out.push_str(&format!(
+            "def salt (id : Identity) : BitVec 256 :=\n  Cambrian.identitySalt \"{}\" (identityFields id)\n\n",
+            entity.name
+        ));
     }
 
     out.push_str(&format!(
         "/-- Deterministic address of the `{ename}` instance at `id`. -/\ndef address (id : Identity) : Cambrian.Address :=\n  Cambrian.create2Address deployer (salt id) initCodeHash\n\n",
         ename = entity.name,
     ));
-}
 
-/// Salt encoding helper. For singletons we use `0#256`; for
-/// single-field identities we zero-extend the field; for multi-field
-/// identities we left-shift + XOR each field's encoding into the
-/// running 256-bit accumulator (XOR-based combining keeps the
-/// implementation total and termination-clear; the encoder is *not*
-/// guaranteed injective for arbitrary multi-field cases, but each
-/// generated `<E>.address` still composes with the opaque
-/// `create2Address` so user proofs that need distinctness can be
-/// stated via `create2Address_injective` + a per-fixture salt-
-/// injectivity lemma in user code).
-fn salt_expr(identity_members: &[&Member], nat: bool) -> String {
-    let parts: Vec<String> = identity_members
-        .iter()
-        .map(|m| encode_field(&m.name, &m.ty, nat))
-        .collect();
-    if parts.len() == 1 {
-        parts.into_iter().next().unwrap()
-    } else {
-        parts.join(" ^^^ ")
+    if !identity_members.is_empty() && !predictable {
+        out.push_str(&format!(
+            "/-- Distinct `{ename}` identities get distinct addresses. False whenever\n    `{ename}`'s identities do not fit in 160 bits (pigeonhole), and then a\n    theorem that assumes it holds vacuously: do not assume it. A proof that\n    needs distinct addresses assumes that the ones it compares are distinct\n    (`address id₁ ≠ address id₂`). -/\ndef addressCollisionFree : Prop :=\n  ∀ id₁ id₂ : Identity, address id₁ = address id₂ → id₁ = id₂\n\n",
+            ename = entity.name,
+        ));
     }
 }
 
-/// Encode a single identity field into a `BitVec 256` expression
-/// (Lean source). Numeric types zero-extend via `Cambrian.castWidth`;
-/// `address` / `pubkey` zero-extend through the same helper.
-fn encode_field(name: &str, ty: &Type, nat: bool) -> String {
-    // Under `numerics: nat` unsigned identity members are `Nat` (inject via
-    // `BitVec.ofNat`); signed are `Int` (inject via `BitVec.ofInt` so the
-    // two's-complement bit pattern is preserved). `address` / `pubkey` stay
-    // fixed-width and widen through `castWidth` as before.
+/// Lossless `Nat` encoding of one identity field (default profile).
+fn identity_field_nat(program: &Program, entity: &Entity, member: &Member, nat: bool) -> String {
+    let encoding = identity_encoding(program, entity, &member.ty)
+        .expect("L17: unsupported identity must be rejected before Lean emission");
+    let value = format!("id.{}", member.name);
+    match encoding {
+        IdentityEncoding::Unsigned if nat => value,
+        IdentityEncoding::Natural => value,
+        IdentityEncoding::Signed if nat => {
+            format!("(match {value} with | .ofNat n => 2 * n | .negSucc n => 2 * n + 1)")
+        }
+        IdentityEncoding::Unsigned | IdentityEncoding::Signed | IdentityEncoding::Word => {
+            format!("{value}.toNat")
+        }
+        IdentityEncoding::Boolean => format!("(if {value} then 1 else 0)"),
+        IdentityEncoding::Enumeration(variants) => {
+            let arms = variants
+                .iter()
+                .enumerate()
+                .map(|(i, name)| format!("| .{} => {i}", lean_enum_ctor(name)))
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!("(match {value} with {arms})")
+        }
+    }
+}
+
+/// Predictable-profile salt, pinned by `cambrian-predict`: singletons use
+/// `0#256`, one field is encoded directly, several fields are XOR-combined.
+/// User-defined field types degrade to a `0#256` placeholder.
+fn predictable_salt_expr(identity_members: &[&Member], nat: bool) -> String {
+    if identity_members.is_empty() {
+        return "0#256".to_string();
+    }
+    identity_members
+        .iter()
+        .map(|m| predictable_encode_field(&m.name, &m.ty, nat))
+        .collect::<Vec<_>>()
+        .join(" ^^^ ")
+}
+
+fn predictable_encode_field(name: &str, ty: &Type, nat: bool) -> String {
     match ty {
         Type::Simple(t) => match t.as_str() {
-            "bool" => format!("(if id.{name} then 1#256 else 0#256)", name = name),
-            "i8" | "i16" | "i32" | "i64" | "i128" if nat => {
-                format!("(BitVec.ofInt 256 id.{name})", name = name)
-            }
+            "bool" => format!("(if id.{name} then 1#256 else 0#256)"),
+            "i8" | "i16" | "i32" | "i64" | "i128" if nat => format!("(BitVec.ofInt 256 id.{name})"),
             "u8" | "u16" | "u32" | "u64" | "u128" | "U256" | "uint256" if nat => {
-                format!("(BitVec.ofNat 256 id.{name})", name = name)
+                format!("(BitVec.ofNat 256 id.{name})")
             }
             "u8" | "u16" | "u32" | "u64" | "u128" | "i8" | "i16" | "i32" | "i64" | "i128"
-            | "address" => format!("Cambrian.castWidth 256 id.{name}", name = name),
-            "U256" | "uint256" => format!("id.{name}", name = name),
-            "pubkey" => format!("Cambrian.castWidth 256 id.{name}", name = name),
+            | "address" | "pubkey" => format!("Cambrian.castWidth 256 id.{name}"),
+            "U256" | "uint256" => format!("id.{name}"),
             _ => format!(
-                "0#256 /- TODO: encode identity field `{name}` of user-defined type `{t}` -/",
-                name = name,
-                t = t
+                "0#256 /- TODO: encode identity field `{name}` of user-defined type `{t}` -/"
             ),
         },
-        _ => format!(
-            "0#256 /- TODO: encode identity field `{name}` of non-primitive type -/",
-            name = name
-        ),
+        _ => format!("0#256 /- TODO: encode identity field `{name}` of non-primitive type -/"),
     }
 }
 
-/// FNV-1a 32-bit hash extended to a 160-bit "address constant" by
-/// repeating the 32-bit hash 5×. Deterministic, side-effect-free, and
-/// distinct across distinct entity names. Used for `<E>.deployer` so
-/// the abstract CREATE2 address-injectivity lemma works across
-/// entities.
+/// FNV-1a 32-bit hash mixed into a 128-bit constant, then widened to the
+/// 160-bit address type. Deterministic and side-effect-free, but not
+/// guaranteed distinct across entity names and not an EVM factory address.
 fn entity_deployer_addr(name: &str) -> u128 {
     // Pack the 32-bit hash into the low 32 bits and salt the upper
     // bits with a different seed to avoid collisions between
@@ -150,7 +189,7 @@ fn entity_deployer_addr(name: &str) -> u128 {
     // user proofs).
     let h = fnv1a_32(name.as_bytes()) as u128;
     let salted = (h ^ 0x_DEAD_BEEF_u128) & 0xFFFF_FFFF;
-    // Spread the 32-bit hash across 160 bits by repeating + offset.
+    // Spread the 32-bit hash across the 128-bit host accumulator.
     salted
         | ((salted ^ 0x_FACE_u128) << 32)
         | ((salted ^ 0xCAFE_u128) << 64)
@@ -219,10 +258,3 @@ fn format_init_hash(h: [u64; 4]) -> String {
     format!("{:064x}", InitHash(h))
 }
 
-// Bridge: rewrite `entity_init_code_hash` callers to format via the
-// helper above. We re-export the value as the hex string the format
-// in `emit_address` expects (otherwise `{init:064x}` on a `[u64; 4]`
-// fails to compile). Keep the original function for API clarity but
-// route the format through the wrapper.
-#[allow(dead_code)]
-fn _force_format_used(_: String) {}

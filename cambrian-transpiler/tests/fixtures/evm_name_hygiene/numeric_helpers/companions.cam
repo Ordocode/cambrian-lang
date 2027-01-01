@@ -1,0 +1,36 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Ported from cambrian-hardening `solidity-numeric-helper-hygiene/companions.cam`.
+// Land has no `int256` (signed types stop at `i128`) and refuses implicit
+// narrowing (Y01, C17), so the sign bridges take `i128` and the `implicit`
+// route is gone; every other source name is the branch's.
+type Small = u64
+
+pure fn _camI2U(value:i128)->U256 {31}
+pure fn _camU2I(value:U256)->i128 {37}
+pure fn _cam_sum_uint64(values:Vec<u64>)->u64 {29}
+
+library Scope {
+    pure fn keep(_toInt8:i64)->i64 {
+        let _toInt16=_toInt8;
+        _toInt16
+    }
+}
+
+entity NumericNames {
+    routes {
+        #[factory_only] constructor()=>[]
+        authored(value:U256)->u64=>[return(_toUint64(value))]
+        authoredI(value:i128)->U256=>[return(_camI2U(value))]
+        authoredU(value:U256)->i128=>[return(_camU2I(value))]
+        authoredSum(values:Vec<u64>)->u64=>[return(_cam_sum_uint64(values))]
+        narrow(value:U256)->Small=>[return(value as u64)]
+        add(value:U256,extra:u64)->u64=>[return((value as u64)+extra)]
+        unsignedResult(value:i64)->U256=>[return(value as U256)]
+        signedResult(value:U256)->i64=>[return(value as i64)]
+        parameter(_toUint16:u64)->u64=>[return(_toUint16)]
+        later(value:U256)->u64=>[let _toUint8=13;return((value as u64)+_toUint8)]
+    }
+    _toUint32:u64{}
+}

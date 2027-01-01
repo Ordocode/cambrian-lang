@@ -141,8 +141,9 @@ test "wired" for Vault {{
         sol.contains("deployToken(7") && sol.contains("100"),
         "identity seed and init-route args must reach factory.deployToken: {sol}"
     );
+    // Since P11b-6e-3b the harness prints the peer's address in place.
     assert!(
-        sol.contains("deployVault(t)") || sol.contains("deployVault( t)"),
+        sol.contains("deployVault(address(_peer_t))"),
         "peer address must reach factory.deployVault: {sol}"
     );
 }
@@ -225,9 +226,11 @@ test "used" for Vault {{
         ),
         true,
     );
+    // A referenced peer is read in place (P11b-6e-3b): its address reaches
+    // the factory, and no alias local is declared either way.
     assert!(
-        used.contains("address t = address(_peer_t);"),
-        "dropped a local that is referenced: {used}"
+        used.contains("deployVault(address(_peer_t))") && !used.contains("address t = "),
+        "the referenced peer must reach factory.deployVault: {used}"
     );
 }
 

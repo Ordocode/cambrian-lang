@@ -20,7 +20,7 @@ use super::family_runners;
 use super::tvm_constructs::collect_evm_compat;
 
 #[allow(dead_code)]
-pub const CODES: &[&str] = &["E09", "E16", "E22", "E28", "V33", "V62", "V63", "V36", "W10"];
+pub const CODES: &[&str] = &["E09", "E16", "E22", "E28", "V33", "V62", "V63", "V75", "V36", "W10"];
 
 fn collect(ctx: &ValidateCtx<'_>, diags: &mut Vec<Diagnostic>) {
     collect_evm_compat(ctx, diags);
@@ -40,6 +40,7 @@ family_runners! {
     run_v33 => "V33",
     run_v62 => "V62",
     run_v63 => "V63",
+    run_v75 => "V75",
     run_v36 => "V36",
     run_w10 => "W10",
 }

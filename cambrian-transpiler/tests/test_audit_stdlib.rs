@@ -1,7 +1,7 @@
 // Copyright (C) 2025-2026 The Cambrian Authors
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Public `stdlib/` contract gates — Foundry, ABI, vault mutants, token lake.
+//! Public `stdlib/` contract gates — math, Foundry, ABI, vault mutants, lake.
 //!
 //! Gated on `CAMBRIAN_TEST_STDLIB=1` (CI job `test-stdlib` / the public-tree
 //! mirror). Lake additionally needs `CAMBRIAN_TEST_LEAN_BUILD=1`. Without
@@ -11,11 +11,17 @@
 #[path = "audit/examples_common.rs"]
 mod examples_common;
 
+#[path = "harness/fixture_exec.rs"]
+mod fixture_exec;
+
+#[path = "harness/tools.rs"]
+mod tools;
+use tools::{has_forge, has_lake};
 use examples_common::{
     combined_output, run_timed_secs, transpile_project, transpile_project_with, workspace_root,
 };
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::time::Instant;
 
@@ -31,24 +37,8 @@ fn lean_build_enabled() -> bool {
     std::env::var_os("CAMBRIAN_TEST_LEAN_BUILD").is_some_and(|v| v == "1")
 }
 
-fn has_forge() -> bool {
-    Command::new("forge")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
-
 fn has_git() -> bool {
     Command::new("git")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
-
-fn has_lake() -> bool {
-    Command::new("lake")
         .arg("--version")
         .output()
         .map(|o| o.status.success())
@@ -121,26 +111,6 @@ fn parse_forge_passed_count(output: &str) -> Option<u32> {
     None
 }
 
-fn transpiler_bin(workspace: &Path) -> PathBuf {
-    let release = workspace.join("target/release/cambrian-transpiler");
-    let debug = workspace.join("target/debug/cambrian-transpiler");
-    match (release.is_file(), debug.is_file()) {
-        (true, true) => {
-            let rt = std::fs::metadata(&release)
-                .and_then(|m| m.modified())
-                .ok();
-            let dt = std::fs::metadata(&debug).and_then(|m| m.modified()).ok();
-            if rt >= dt {
-                release
-            } else {
-                debug
-            }
-        }
-        (true, false) => release,
-        _ => debug,
-    }
-}
-
 fn run_abi_check(project_rel: &str, strict: bool) -> Result<String, String> {
     let workspace = workspace_root();
     let mut cmd = Command::new("python3");
@@ -189,6 +159,44 @@ fn run_project_forge(project_rel: &str, build_rel: &str) -> Result<(u32, String)
     ))
 }
 
+/// Routes over the exact-product functions of `stdlib/math.cam`.
+const MATH_PROBE: &str = r#"import "./math.cam"
+
+entity MathProbe {
+    routes {
+        #[factory_only] constructor() => []
+        view down(a: U256, b: U256, c: U256) -> U256 => [ return(mul_div(a, b, c)) ]
+        view up(a: U256, b: U256, c: U256) -> U256 => [ return(mul_div_up(a, b, c)) ]
+    }
+}
+"#;
+
+/// `mul_div` and `mul_div_up` equal the exact 512-bit quotient, or panic.
+#[test]
+fn audit_stdlib_math_evm() {
+    if !stdlib_enabled() {
+        eprintln!("skip audit_stdlib_math_evm (set CAMBRIAN_TEST_STDLIB=1)");
+        return;
+    }
+    require_stdlib_tools(false);
+    let dir = std::env::temp_dir().join(format!("cambrian-stdlib-math-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create scratch");
+    std::fs::copy(workspace_root().join("stdlib/math.cam"), dir.join("math.cam")).expect("copy math.cam");
+    std::fs::write(dir.join("MathProbe.cam"), MATH_PROBE).expect("write probe");
+    std::fs::write(
+        dir.join("project.yaml"),
+        "name: stdlib-math\ntarget: evm\ndeterministic_addresses: true\noutput_dir: build/\n\
+         sources: [MathProbe.cam]\n",
+    )
+    .expect("write project.yaml");
+    fixture_exec::transpile(&dir, "project.yaml");
+    let build = dir.join("build");
+    fixture_exec::prepare_forge(&build, "stdlib_math", &["MulDiv.t.sol"]);
+    fixture_exec::assert_forge_passes(&build, &["-vv"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn audit_stdlib_token_evm() {
     if !stdlib_enabled() {
@@ -229,7 +237,7 @@ fn audit_stdlib_vault_evm() {
         .unwrap_or_else(|e| panic!("stdlib/vault abi-check --strict: {e}"));
 
     let workspace = workspace_root();
-    let bin = transpiler_bin(workspace);
+    let bin = Path::new(env!("CARGO_BIN_EXE_cambrian-transpiler"));
     assert!(
         bin.is_file(),
         "transpiler binary missing for mutation-check ({})",
@@ -240,7 +248,7 @@ fn audit_stdlib_vault_evm() {
             let mut cmd = Command::new("bash");
             cmd.arg(workspace.join("scripts/mutation-check.sh"))
                 .arg(workspace.join("stdlib/vault"))
-                .env("CAMBRIAN_TRANSPILER", &bin)
+                .env("CAMBRIAN_TRANSPILER", bin)
                 .current_dir(workspace);
             cmd
         },
@@ -285,6 +293,29 @@ fn audit_stdlib_token_lake() {
         "stdlib/token Lean ALIGNED — lake build OK; wall={}ms",
         start.elapsed().as_millis()
     );
+}
+
+#[test]
+fn audit_stdlib_vault_lake() {
+    if !stdlib_enabled() {
+        eprintln!("skip audit_stdlib_vault_lake (set CAMBRIAN_TEST_STDLIB=1)");
+        return;
+    }
+    if !lean_build_enabled() {
+        eprintln!("skip audit_stdlib_vault_lake (set CAMBRIAN_TEST_LEAN_BUILD=1)");
+        return;
+    }
+    assert!(
+        has_lake(),
+        "CAMBRIAN_TEST_LEAN_BUILD=1 requires `lake` on PATH"
+    );
+    transpile_project_with(
+        workspace_root(),
+        "stdlib/vault/project.lean.yaml",
+        &["--check-lean"],
+        LAKE_TIMEOUT_SECS,
+    )
+    .unwrap_or_else(|e| panic!("stdlib/vault lake: {e}"));
 }
 
 #[test]

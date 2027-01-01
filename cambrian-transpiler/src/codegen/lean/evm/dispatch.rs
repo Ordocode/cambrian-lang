@@ -27,192 +27,18 @@
 
 use std::collections::BTreeSet;
 
-use crate::ast::{Entity, Expr, Program, Route};
+use crate::ast::{Entity, ExprKind, Program, Route};
 
 use super::super::core::types::{lower_type, LeanTypeCtx};
-use super::super::expr::{bind_message_args_for_total_call, LeanExprCtx};
 use super::super::LeanProfile;
-use super::send::widen_send_value;
-use super::world::entity_field_name;
-
-/// Lower a `Send` / `VarCall` whose dest is an `Address<E>` ident for
-/// an in-program entity `E`. Emits an opaque-axiom call that:
-///
-///   1. writes back `s → w`,
-///   2. evaluates `Cambrian.Generated.Dispatch.<E>.<msg> w <dest> ctx args…`,
-///   3. re-reads `s := w.storage.<caller> inst`.
-///
-/// Axioms / wrappers return `Except ThrowCode (World × T)` (void:
-/// `Except ThrowCode World`). The caller is a fail surface; bind with
-/// `←`. Value transfer always fail-propagates (never `getD`).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn lower_dynamic_send(
-    bind_name: &str,
-    target_entity: &str,
-    target_route: Option<&Route>,
-    msg_name: &str,
-    args: &[Expr],
-    dest_ident: &str,
-    caller_entity: &Entity,
-    ctx: &LeanExprCtx<'_>,
-    caller_fail: bool,
-    send_value: Option<&Expr>,
-) -> String {
-    let bind_owned = super::super::core::types::lean_safe_bind(bind_name);
-    let bind_name = bind_owned.as_str();
-    let caller_field = entity_field_name(&caller_entity.name);
-
-    let writeback = format!(
-        "let w := Cambrian.Generated.World.with{} w inst s",
-        caller_entity.name,
-    );
-    let reread = format!("let s := w.storage.{} inst", caller_field);
-
-    let value_term = send_value
-        .map(|v| widen_send_value(v, ctx))
-        .unwrap_or_else(|| "0#256".to_string());
-    let dest_term = resolve_ident(dest_ident, caller_entity, ctx);
-
-    // When the dispatch carries `{ value: V }`, EVM actually moves ETH from the
-    // caller to the destination as part of the CALL. The opaque `Dispatch.*`
-    // axiom only models the callee's own state change, so we must debit the
-    // caller / credit the destination explicitly via `WorldState.transfer`
-    // before the dispatch — otherwise the Lean ledger diverges from EVM ground
-    // truth (T-X-005 / LEAN-H7).
-    let transfer = if send_value.is_some() {
-        let sender_term = format!("{}.address inst", caller_entity.name);
-        format!(
-            "let w ← (match Cambrian.WorldState.transfer w ({}) ({}) ({}) with\n\
-             | .ok w' => Except.ok w'\n\
-             | .error _ => throw (Cambrian.ThrowCode.ofNat 90))\n",
-            sender_term, dest_term, value_term,
-        )
-    } else {
-        String::new()
-    };
-
-    let call_core = bind_message_args_for_total_call(args, ctx, |terms| {
-        let arg_suffix = if terms.is_empty() {
-            String::new()
-        } else {
-            format!(" {}", terms.join(" "))
-        };
-        format!(
-            "Cambrian.Generated.Dispatch.{}.{} w {} {} ctx{}",
-            target_entity, msg_name, dest_term, value_term, arg_suffix,
-        )
-    });
-    let is_view = target_route.is_some_and(|r| r.return_type.is_some());
-    let bind_term = dispatch_bind_term(bind_name, &call_core, is_view, caller_fail);
-
-    format!("{}\n{}{}\n{}", writeback, transfer, bind_term, reread)
-}
-
-/// Resolve a Cambrian ident (member / route param / `let`) to the
-/// matching Lean term using the same priority order as
-/// [`crate::codegen::lean::expr::gen_ident`].
-fn resolve_ident(name: &str, entity: &Entity, ctx: &LeanExprCtx<'_>) -> String {
-    if ctx.lets.contains(name) || ctx.route_params.contains(name) {
-        return super::super::core::types::lean_safe_ident(name);
-    }
-    if let Some(member) = entity.members.iter().find(|m| m.name == name) {
-        if member.is_identity {
-            if let Some(inst) = &ctx.instance_var {
-                return format!("{}.{}", inst, name);
-            }
-        }
-        return format!("{}.{}", ctx.state_var, name);
-    }
-    if entity.constants.iter().any(|c| c.name == name) {
-        return format!("{}.{}", entity.name, name);
-    }
-    super::super::core::types::lean_safe_ident(name)
-}
-
-/// Lower a `Send` / `VarCall` whose dest is a plain `address` ident.
-/// Picks the first in-program route signature matching `msg_name` to
-/// determine the return type. Emits a call into
-/// `Cambrian.Generated.Dispatch.Untyped.<msg>` — the corresponding
-/// axiom is synthesised by [`gen_dispatch_module`] below.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn lower_dynamic_send_untyped(
-    bind_name: &str,
-    msg_name: &str,
-    args: &[Expr],
-    dest_ident: &str,
-    caller_entity: &Entity,
-    ctx: &LeanExprCtx<'_>,
-    caller_fail: bool,
-    send_value: Option<&Expr>,
-    program: &Program,
-) -> String {
-    let bind_owned = super::super::core::types::lean_safe_bind(bind_name);
-    let bind_name = bind_owned.as_str();
-    let caller_field = entity_field_name(&caller_entity.name);
-
-    let writeback = format!(
-        "let w := Cambrian.Generated.World.with{} w inst s",
-        caller_entity.name,
-    );
-    let reread = format!("let s := w.storage.{} inst", caller_field);
-
-    let value_term = send_value
-        .map(|v| widen_send_value(v, ctx))
-        .unwrap_or_else(|| "0#256".to_string());
-    let dest_term = resolve_ident(dest_ident, caller_entity, ctx);
-
-    let transfer = if send_value.is_some() {
-        let sender_term = format!("{}.address inst", caller_entity.name);
-        format!(
-            "let w ← (match Cambrian.WorldState.transfer w ({}) ({}) ({}) with\n\
-             | .ok w' => Except.ok w'\n\
-             | .error _ => throw (Cambrian.ThrowCode.ofNat 90))\n",
-            sender_term, dest_term, value_term,
-        )
-    } else {
-        String::new()
-    };
-
-    let call_core = bind_message_args_for_total_call(args, ctx, |terms| {
-        let arg_suffix = if terms.is_empty() {
-            String::new()
-        } else {
-            format!(" {}", terms.join(" "))
-        };
-        format!(
-            "Cambrian.Generated.Dispatch.Untyped.{} w {} {} ctx{}",
-            msg_name, dest_term, value_term, arg_suffix,
-        )
-    });
-    let is_view = first_matching_route(program, msg_name)
-        .is_some_and(|(_, r)| r.return_type.is_some());
-    let bind_term = dispatch_bind_term(bind_name, &call_core, is_view, caller_fail);
-
-    format!("{}\n{}{}\n{}", writeback, transfer, bind_term, reread)
-}
-
-fn dispatch_bind_term(bind_name: &str, call: &str, is_view: bool, caller_fail: bool) -> String {
-    match (is_view, caller_fail) {
-        (true, true) if bind_name == "_" => format!("let (w, _) ← {}", call),
-        (true, true) => format!("let (w, {}) ← {}", bind_name, call),
-        (false, true) if bind_name == "_" => format!("let w ← {}", call),
-        (false, true) => format!("let w ← {}\nlet {} : Unit := ()", call, bind_name),
-        (_, false) => format!(
-            "-- G-004: dynamic dispatch without caller fail surface\n\
-             let {} := __G004_dispatch_needs_fail_surface ({})",
-            if bind_name == "_" {
-                "w".to_string()
-            } else {
-                bind_name.to_string()
-            },
-            call
-        ),
-    }
-}
 
 /// Emit the per-program `Cambrian/Generated/Dispatch.lean` module
 /// wrapping in-program callee routes as `Except` (G-004 / PN-106 mirror).
 pub fn gen_dispatch_module(program: &Program, profile: LeanProfile) -> String {
+    // The default profile models dispatch through the host (P9-3).
+    if !profile.predictable {
+        return String::new();
+    }
     let (typed, untyped) = collect_dispatch_sites(program);
     if typed.is_empty() && untyped.is_empty() {
         return String::new();
@@ -345,7 +171,7 @@ fn dispatch_computable_fail(_program: &Program, _entity: &Entity, route: &Route)
         && route
             .where_clauses
             .iter()
-            .any(|w| matches!(w.condition, Expr::BoolLiteral(false)))
+            .any(|w| matches!(w.condition.kind, ExprKind::BoolLiteral(false)))
 }
 
 /// Walk every route of every entity to find dispatch sites:
@@ -363,15 +189,11 @@ fn collect_dispatch_sites(program: &Program) -> (BTreeSet<(String, String)>, BTr
     (typed, untyped)
 }
 
-/// True when `route` contains a typed or untyped dynamic-address send
-/// (`Address<E>` / plain `address` dest). Those sites go through
-/// `Dispatch.*` Except wrappers, so the caller is a fail surface (G-004).
-pub(crate) fn route_has_dynamic_dispatch(
-    program: &Program,
-    entity: &Entity,
-    route: &Route,
-) -> bool {
-    crate::analysis::route_has_dynamic_dispatch(program, entity, route)
+/// True when `Dispatch.lean` declares the typed wrapper `<entity>.<route>`.
+pub(crate) fn has_typed_dispatch_wrapper(program: &Program, entity: &str, route: &str) -> bool {
+    collect_dispatch_sites(program)
+        .0
+        .contains(&(entity.to_string(), route.to_string()))
 }
 
 fn walk_route(
@@ -455,6 +277,10 @@ fn walk_action(
             for a in else_actions {
                 walk_action(a, entity, route, program, typed, untyped);
             }
+        }
+        RouteAction::OnRevert { action: inner, throw } => {
+            walk_action(inner, entity, route, program, typed, untyped);
+            walk_action(throw, entity, route, program, typed, untyped);
         }
         RouteAction::Rescue { action: inner, .. } => {
             walk_action(inner, entity, route, program, typed, untyped);

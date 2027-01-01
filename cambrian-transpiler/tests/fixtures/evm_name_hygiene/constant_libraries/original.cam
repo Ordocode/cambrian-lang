@@ -1,0 +1,20 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+library __cam_const_Token {
+    const MARKER: u64 = 29
+}
+entity Token {
+    const VALUE: u64 = 7
+    routes {
+        #[factory_only]
+        constructor() => []
+    }
+}
+entity Reader {
+    routes {
+        #[factory_only]
+        constructor() => []
+        view read() -> u64 => [ return(Token.VALUE) ]
+    }
+}

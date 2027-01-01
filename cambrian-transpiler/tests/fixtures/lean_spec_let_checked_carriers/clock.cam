@@ -1,0 +1,14 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+entity ClockProbe {
+ routes {
+  #[factory_only] constructor()=>[]
+  view echo_word(value:U256)->U256=>[return(value)]
+ }
+}
+test "checked clock binder" for ClockProbe {
+ let observed=sys::now
+ call echo_word(observed)
+ expect return observed
+}

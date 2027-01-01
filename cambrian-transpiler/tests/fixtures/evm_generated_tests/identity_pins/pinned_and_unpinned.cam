@@ -1,0 +1,22 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// `with { identity: v }` deploys the subject with the pinned identity.
+entity Named {
+ identity m_tag:u64
+ routes {
+  #[factory_only] constructor()=>[]
+  bump()=>[]
+ }
+ m_count:u64 {
+  in bump() => m_count + 1
+ }
+}
+test "pinned" for Named with {m_tag:7} {
+ call bump()
+ expect state {m_count:1, m_tag:7}
+}
+test "unpinned" for Named {
+ call bump()
+ expect state {m_count:1, m_tag:0}
+}

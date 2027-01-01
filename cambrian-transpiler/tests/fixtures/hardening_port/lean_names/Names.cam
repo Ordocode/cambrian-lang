@@ -1,0 +1,209 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Lean name hygiene (default profile): source names that are Lean keywords,
+// that only differ by case, that Lean declares itself, or that the generated
+// specification binds. Every entity here must build under lake.
+
+// Keywords as fields, parameters, lets and a library name; `until_` next to `until`.
+library repeat {
+    pure fn until(unless: U256) -> U256 { unless }
+}
+pure fn keywordLibrary(value: U256) -> U256 { repeat::until(value) }
+record KeywordResult { until: U256, until_: U256, unless: U256 }
+
+pure fn keywordValue(until: U256, until_: U256, unless: U256) -> KeywordResult {
+    let repeat = until + until_;
+    let finally = repeat + unless;
+    KeywordResult { until: until, until_: repeat, unless: finally }
+}
+
+pure fn localKeywordValue(value: U256) -> U256 {
+    let until = value;
+    let unless = until;
+    let repeat = unless;
+    let finally = repeat;
+    finally
+}
+
+entity KeywordProbe {
+    routes { view read(value: U256) -> U256 => [ return(localKeywordValue(value)) ] }
+}
+
+// Enum variants differing only by case, a Lean companion name and a keyword.
+enum Payload { Foo(u64), foo(u64), Rec, Match }
+pure fn make(n:u64,upper:bool)->Payload {
+ if upper {Payload::Foo(n)} else {Payload::foo(n)}
+}
+pure fn score(value:Payload)->u64 {
+ match value {
+  Payload::Foo(n)=>n,
+  Payload::foo(n)=>n+100 as u64,
+  Payload::Rec=>0 as u64,
+  Payload::Match=>1 as u64
+ }
+}
+entity Data {
+ enum LocalPayload { Up(u64), up(u64) }
+ routes {
+  view upper(n:u64)->u64=>[return(score(make(n,true)))]
+  view lower(n:u64)->u64=>[return(score(make(n,false)))]
+  view initial()->Payload=>[return(m_payload)]
+  view local(n:u64)->u64=>[let result=match LocalPayload::up(n) {
+   LocalPayload::Up(value)=>value,
+   LocalPayload::up(value)=>value+1000 as u64
+  };return(result)]
+ }
+ m_payload:Payload {}
+}
+test "data enum" for Data {
+ call upper(7) expect return 7
+ call lower(7) expect return 107
+ call initial() expect return(Payload::Foo(0))
+ call local(9) expect return 1009
+}
+
+// Program-scope names Lean declares at the root; a program alias inside an
+// entity with a local type of the same name.
+
+enum Ordering { Low, High }
+record Stream { amount: u64, order: Ordering }
+type StoredStream = Stream
+pure fn amountOf(s: Stream) -> u64 {
+    match s.order { Ordering::Low => s.amount, Ordering::High => s.amount + 1 }
+}
+pure fn sample() -> Stream { Stream { amount: 7, order: Ordering::High } }
+entity Payroll {
+    record Stream { enabled: bool }
+    routes { #[factory_only] constructor() => []
+        view read() -> u64 => [return(amountOf(m_streams[0]))]
+    }
+    m_streams: HashMap<u64, StoredStream> { in constructor() => {} }
+}
+
+// Action parameters named like the generated binders.
+entity ActionWords {
+    routes { seal(exists: u64) => [] }
+    m_value: u64 { in seal(exists) => exists }
+}
+invariant "source action words" for ActionWords {
+    action seal(exists: u64) {}
+    check m_value >= 0
+}
+invariant "source action trace" for ActionWords {
+    action seal(exists: u64) { assume trace::length < 10 }
+    check trace::count(seal) <= trace::length
+    check trace::lastWas(seal) || trace::length == 0
+}
+entity ActionContext {
+    routes { store(s: U256, w: U256, inst: U256) => [] }
+    m_first: U256 { in store(s, _, _) => s }
+    m_second: U256 { in store(_, w, _) => w }
+    m_third: U256 { in store(_, _, inst) => inst }
+}
+invariant "source context parameters" for ActionContext {
+    action store(s: U256, w: U256, inst: U256) {}
+    check m_first >= 0
+}
+entity ActionSender {
+    routes { store(sender_idx: U256) => [] }
+    m_value: U256 { in store(sender_idx) => sender_idx }
+}
+invariant "source sender parameter" for ActionSender {
+    senders { 0x1, 0x2 }
+    action store(sender_idx: U256) {}
+    check m_value >= 0
+}
+
+entity ActionSenderMulti {
+    routes { store(sender_idx: U256) => [] }
+    m_value: U256 { in store(sender_idx) => sender_idx }
+}
+entity ActionOther {
+    routes { noop() => [] }
+    m_dummy: U256 {}
+}
+invariant "source sender system" for { left: ActionSenderMulti, right: ActionOther } {
+    senders { 0x1, 0x2 }
+    action left.store(sender_idx: U256) {}
+    action right.noop() {}
+    check left.m_value >= 0
+}
+
+entity Holder {
+    routes { store(inst_left: U256) => [] }
+    m_value: U256 { in store(inst_left) => inst_left }
+}
+entity Other {
+    routes { noop() => [] }
+    m_value: U256 {}
+}
+invariant "instance capture" for { left: Holder, right: Other } {
+    action left.store(inst_left: U256) {}
+    action right.noop() {}
+    check left.m_value >= 0
+}
+
+// Action parameters and track bindings named like the trace accumulator / helpers.
+record SourceData { len: U256 }
+entity TraceArgument {
+    routes { store(acc: SourceData) => [] }
+    m_value: U256 { in store(acc) => acc.len }
+}
+invariant "trace versus source" for TraceArgument {
+    action store(acc: SourceData) { assume trace::length < 10 }
+    check trace::length >= 0
+}
+entity TraceTrack {
+    routes { noop() => [] }
+    m_value: U256 {}
+}
+invariant "tracked source" for TraceTrack {
+    track { let acc = 99 as U256 }
+    action noop() {}
+    check acc == 99
+    check trace::length >= 0
+}
+entity TrackedValue { routes { noop() => [] } m_dummy: U256 {} }
+invariant "global and lexical" for TrackedValue {
+    track {
+        let accInit = 99 as U256
+        let finalAcc = 101 as U256
+        let runTrace = 103 as U256
+        let traceValid = 107 as U256
+    }
+    action noop() { assume trace::length < 10 }
+    check accInit == 99 && finalAcc == 101 && runTrace == 103 && traceValid == 107
+    check trace::length >= 0
+}
+
+// Multi-instance actions whose constructors spell alike.
+entity First {
+    routes { b_c(value: U256) => [] }
+    m_value: U256 { in b_c(value) => value }
+}
+entity Second {
+    routes { c(value: U256) => [] }
+    m_value: U256 { in c(value) => value }
+}
+invariant "distinct actions" for { a: First, a_b: Second } {
+    action a.b_c(value: U256) {}
+    action a_b.c(value: U256) {}
+    check a.m_value >= 0
+    check a_b.m_value >= 0
+}
+
+entity CaseFirst {
+    routes { b_c(value: U256) => [] }
+    m_value: U256 { in b_c(value) => value }
+}
+entity CaseSecond {
+    routes { b_c(value: U256) => [] }
+    m_value: U256 { in b_c(value) => value }
+}
+invariant "case actions" for { Left: CaseFirst, left: CaseSecond } {
+    action Left.b_c(value: U256) {}
+    action left.b_c(value: U256) {}
+    check Left.m_value >= 0
+    check left.m_value >= 0
+}

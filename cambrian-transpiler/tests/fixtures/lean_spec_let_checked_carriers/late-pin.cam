@@ -1,0 +1,16 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+entity Probe {
+ routes {
+  #[factory_only] constructor()=>[]
+  noop()=>[]
+  view echo_word(value:U256)->U256=>[return(value)]
+ }
+ m_word:U256{}
+}
+test "late pin" for Probe with{m_word:amount} {
+ let amount=258
+ call noop()
+ expect m_word==amount
+}

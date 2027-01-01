@@ -123,12 +123,12 @@ fn spec_peer_route_entities(program: &Program, entity: &Entity) -> HashSet<Strin
 
 fn push_spec_imports(out: &mut String, program: &Program, entity: &Entity) {
     out.push_str("import Cambrian.Prelude\n");
-    out.push_str(&format!("import Cambrian.Generated.{}\n", entity.name));
+    out.push_str(&format!("import Cambrian.Generated.{}\n", super::super::entity_module(&entity.name)));
     out.push_str("import Cambrian.Generated.World\n");
     if !entity.routes.is_empty() {
         out.push_str(&format!(
             "import Cambrian.Generated.{}Routes\n",
-            entity.name
+            super::super::entity_module(&entity.name)
         ));
     }
     let peer_entities = spec_peer_route_entities(program, entity);
@@ -137,7 +137,7 @@ fn push_spec_imports(out: &mut String, program: &Program, entity: &Entity) {
             continue;
         }
         if !other.routes.is_empty() && peer_entities.contains(&other.name) {
-            out.push_str(&format!("import Cambrian.Generated.{}Routes\n", other.name));
+            out.push_str(&format!("import Cambrian.Generated.{}Routes\n", super::super::entity_module(&other.name)));
         }
     }
 }
@@ -151,6 +151,7 @@ pub fn gen_spec_module(
     profile: super::super::LeanProfile,
 ) -> Option<SpecModule> {
     let mut diags: Vec<SpecDiag> = Vec::new();
+    super::spec_frame::install(program);
 
     let tests = gen_tests_block(program, entity, &mut diags, profile);
     let properties = gen_property_block(program, entity, &mut diags, profile);
@@ -180,7 +181,7 @@ pub fn gen_spec_module(
     if predictable {
         out.push_str(&format!(
             "import Cambrian.Generated.{}Statements\n",
-            entity.name
+            super::super::entity_module(&entity.name)
         ));
     }
     out.push_str("\nset_option linter.unusedVariables false\n");
@@ -323,12 +324,19 @@ Cambrian.MsgCtx.default, Cambrian.BlockEnv.default, {ent}.State.default",
 /// Proofs attach at theorem level (`\n:= by …`) so nested `match` goals are
 /// not glued into an empty `by`-block (SMAFD LG-007b class B).  When
 /// [`SpecStatementShape::needs_sorry_stub`] holds, ship `sorry` only (class A).
+///
+/// `pure_fns` are the user functions the statement can evaluate
+/// ([`crate::analysis::pure_order::spec_pure_fns`]); the ladder unfolds them.
+/// Left opaque, a guard such as `sender == norm(sender)` makes contextual
+/// `simp` rewrite `sender` to `norm sender` without end, and `first` does not
+/// recover from the `maxRecDepth` error, so the build would fail.
 pub(crate) fn emit_proof_tail(
     shape: &super::spec_steps::SpecStatementShape,
     entity: &Entity,
     predictable: bool,
     proof_helpers: bool,
     slug: &str,
+    pure_fns: &[&str],
 ) -> String {
     if !proof_helpers {
         return ":= by sorry\n".to_string();
@@ -336,7 +344,10 @@ pub(crate) fn emit_proof_tail(
     if shape.needs_sorry_stub() {
         return ":= by sorry\n".to_string();
     }
-    let base = reflection_simp_base(entity);
+    let mut base = reflection_simp_base(entity);
+    for f in pure_fns {
+        base.push_str(&format!(", Cambrian.Generated.Pure.{f}"));
+    }
     let unfold = if predictable {
         format!("{}.statement, ", slug)
     } else {
@@ -379,6 +390,9 @@ pub(crate) fn slugify(name: &str) -> String {
         .unwrap_or(false)
     {
         out.insert(0, '_');
+    }
+    if super::super::core::types::lean_decl_ident(&out) != out {
+        out.push('_');
     }
     out
 }
@@ -431,7 +445,7 @@ mod tests {
             has_branching_map_rewrite: false,
         };
         let entity = test_entity("Counter");
-        let tail = emit_proof_tail(&shape, &entity, false, true, "slug");
+        let tail = emit_proof_tail(&shape, &entity, false, true, "slug", &[]);
         assert!(tail.contains("first"));
         assert!(tail.contains("maxHeartbeats"));
     }
@@ -446,7 +460,7 @@ mod tests {
         };
         let entity = test_entity("Counter");
         assert_eq!(
-            emit_proof_tail(&shape, &entity, false, true, "slug"),
+            emit_proof_tail(&shape, &entity, false, true, "slug", &[]),
             ":= by sorry\n",
         );
     }

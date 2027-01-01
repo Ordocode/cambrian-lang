@@ -1,0 +1,66 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// The rule of ValuePins.cam in a system of two instances and in a timed trace
+// (ProofsSystemPins.lean). Apart from ValuePins.cam because Foundry applies
+// `#[fail_on_revert]` to a whole project, and a fuzzed `advanceTime` can
+// overflow the clock.
+entity Vault {
+    routes {
+        #[factory_only] constructor() => []
+        accept pay() => []
+        poke() => []
+    }
+    m_seed: U256 { in constructor() => msg::value }
+    m_total: U256 {
+        in constructor() => 0
+        in pay() => m_total + msg::value
+    }
+    m_pays: U256 {
+        in constructor() => 0
+        in pay() => m_pays + 1
+    }
+    m_pokes: U256 {
+        in constructor() => 0
+        in poke() => m_pokes + 1
+    }
+}
+
+entity Meter {
+    routes {
+        #[factory_only] constructor() => []
+        accept feed() => []
+        tick() => []
+    }
+    m_fed: U256 {
+        in constructor() => 0
+        in feed() => m_fed + msg::value
+    }
+    m_feeds: U256 {
+        in constructor() => 0
+        in feed() => m_feeds + 1
+    }
+    m_ticks: U256 {
+        in constructor() => 0
+        in tick() => m_ticks + 1
+    }
+}
+
+invariant "every payable action of a system" for { vault: Vault, meter: Meter } {
+    ctx { msg::value: 3 }
+    action vault.pay() { assume msg::value == 3 }
+    action vault.poke() { assume msg::value == 0 }
+    action meter.feed() { }
+    action meter.tick() { }
+    check vault.m_total == 3 * vault.m_pays
+    check meter.m_fed == 3 * meter.m_feeds
+}
+
+#[with_time]
+invariant "one value per trace" for Vault {
+    ctx { msg::value: * }
+    senders { 0x1000000000000000000000000000000000000001 }
+    action pay() { }
+    action poke() { skip if msg::value > 0 }
+    check m_total == msg::value * m_pays
+}

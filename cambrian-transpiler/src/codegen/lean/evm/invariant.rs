@@ -32,15 +32,12 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::ast::{
-    ContextSpec, Entity, Expr, ForallSpec, ForallTarget, FuzzDecl, InvariantDecl, Param, Program,
-    Route, TestStep, Type,
-};
+use crate::ast::{ContextSpec, Entity, Expr, ExprKind, ForallSpec, ForallTarget, InvariantDecl, Param, Program, Route, TestStep, Type};
 use crate::codegen::evm_test_codegen::{InitRouteArg, InitRouteFill, resolve_init_route_args};
 use crate::codegen::invariant_harness;
 
 use super::super::core::emitter::{doc_comment, line_comment, push_deriving, push_indent};
-use super::super::core::types::{default_for_type, lower_type, LeanTypeCtx};
+use super::super::core::types::{default_for_type, lean_decl_ident, lower_type, LeanTypeCtx};
 use super::super::expr::{gen_expr, LeanExprCtx};
 use super::super::route::{route_fail_mode, route_is_view};
 use super::invariant_shape::InvariantProofShape;
@@ -82,6 +79,7 @@ pub(crate) fn gen_invariants_block(
     diags: &mut Vec<SpecDiag>,
     profile: super::super::LeanProfile,
 ) -> Option<SpecBlock> {
+    let _hygiene = super::super::core::types::SpecHygiene::begin();
     // Single-entity invariants targeting this entity, plus multi-entity
     // ones that *mention* this entity (so we still emit the skip
     // comment in the appropriate per-entity file).
@@ -165,6 +163,11 @@ fn gen_single_entity_invariant(
     profile: super::super::LeanProfile,
 ) -> SpecItem {
     let slug = slugify(&inv.name);
+    let _frame = super::spec_frame::ActiveGuard::begin(format!("invariant \"{}\"", inv.name));
+    let _addresses = super::spec_addresses::StatementGuard::begin(
+        !profile.predictable,
+        super::spec_frame::active_address_literals(&entity.name),
+    );
     // `out` accumulates the invariant model machinery (namespace open, senders,
     // `Action`, `step`, `runTrace`, …). Under legacy it *is* the whole block;
     // under predictable profile (B1) it becomes the `<E>Statements.lean` model, capped with
@@ -210,6 +213,10 @@ fn gen_single_entity_invariant(
         })
         .filter(|a| !inv.exclude_selectors.iter().any(|s| s == &a.ast.route))
         .collect();
+    set_inv_host(
+        actions.iter().any(|a| super::host::needs_host(program, &entity.name, &a.route.name))
+            || init_route(entity).is_some_and(|r| super::host::needs_host(program, &entity.name, &r.name)),
+    );
 
     let proof_shape =
         InvariantProofShape::from_route_names(actions.iter().map(|a| a.route.name.clone()));
@@ -294,7 +301,7 @@ fn gen_single_entity_invariant(
 
     // Trace-aware machinery — emitted only when `assume` / `trace::*`
     // are actually used, so unused invariants stay byte-identical.
-    let trace = scan_trace_usage(inv, &actions);
+    let trace = scan_trace_usage(inv, &actions, any_throwing, profile);
     let needs_acc = trace.needs_acc();
     if trace.shape.uses_last {
         emit_last_action(&actions, with_time, &mut out, profile);
@@ -304,11 +311,15 @@ fn gen_single_entity_invariant(
         emit_acc_update(
             &actions,
             &trace.shape,
+            trace.by_outcome,
             with_time,
             has_senders,
             &mut out,
             profile,
         );
+    }
+    if trace.by_outcome && trace.may_skip {
+        emit_step_skipped(program, entity, inv, &actions, with_time, has_senders, &mut out, profile);
     }
 
     // step + runTrace.
@@ -319,9 +330,44 @@ fn gen_single_entity_invariant(
         with_time,
         any_throwing,
         has_senders,
+        trace_sends_value(inv, profile),
         &mut out,
         profile,
     );
+
+    // What a reverted action leaves behind, where that is not `w₀`.
+    let moves_time = |body: &[TestStep]| body.iter().any(|s| matches!(s, TestStep::AdvanceTime { .. }));
+    let reverts_later = !profile.predictable && any_throwing && !inv.fail_on_revert;
+    let undone = if reverts_later && actions.iter().any(|a| moves_time(&a.ast.body)) {
+        let derived: HashSet<String> = inv.derived.iter().map(|q| q.name.clone()).collect();
+        let arms: Vec<RevertedArm> = actions
+            .iter()
+            .map(|a| {
+                let params: HashSet<String> = a.route.params.iter().map(|p| p.name.clone()).collect();
+                let ectx = LeanExprCtx::for_spec_with_derived(
+                    program,
+                    entity,
+                    spec_state_var(entity),
+                    params,
+                    HashSet::new(),
+                    derived.clone(),
+                    profile,
+                )
+                .with_world("w", "inst");
+                RevertedArm {
+                    variant: lean_decl_ident(&a.route.name),
+                    route: a.route,
+                    times: action_times(&a.ast.body, &ectx, profile),
+                    drops_value: drops_value(trace_sends_value(inv, profile), entity, a.route),
+                }
+            })
+            .collect();
+        let binders = format!("(w : Cambrian.Generated.World) (inst : {}.Identity) (ctx : Cambrian.MsgCtx)", entity.name);
+        emit_step_reverted(&binders, &arms, with_time, has_senders, &mut out);
+        "(stepReverted w₀ inst ctx a)"
+    } else {
+        "w₀"
+    };
 
     // stepValid + traceValid (exclude semantics for `assume`).
     if trace.has_assume {
@@ -340,13 +386,15 @@ fn gen_single_entity_invariant(
             entity,
             with_time,
             any_throwing,
-            needs_acc,
+            inv.fail_on_revert,
+            undone,
+            &trace,
             &mut out,
             profile,
         );
     }
     if trace.checks_use_trace {
-        emit_final_acc(&mut out, profile);
+        emit_final_acc(entity, &trace, with_time, any_throwing, inv.fail_on_revert, undone, &mut out, profile);
     }
 
     emit_run_trace(
@@ -354,6 +402,7 @@ fn gen_single_entity_invariant(
         with_time,
         any_throwing,
         inv.fail_on_revert,
+        undone,
         &mut out,
         profile,
     );
@@ -420,9 +469,259 @@ struct MultiResolvedAction<'a> {
     instance: String,
     target: &'a Entity,
     route: &'a Route,
-    #[allow(dead_code)]
-    ast: &'a crate::ast::InvariantAction,
+    body: &'a [TestStep],
 }
+
+/// `w` after one block of `d` seconds: the timestamp moves by `d` and the
+/// block number by one, as Foundry's `vm.warp` + `vm.roll` (default profile).
+fn advance_block_term(d: &str) -> String {
+    format!("Cambrian.WorldState.advanceTime {{ w with block := {{ w.block with number := w.block.number + 1 }} }} {d}")
+}
+
+/// An action body's `advanceTime`s and `skip if`s in source order, as Foundry
+/// runs the body. `pre` are the `let w := …` lines before the first `skip if`.
+/// Each group is a run of `skip if`s with no time step between them (their
+/// negated conditions, which all see the same world) and the time lines after
+/// it, up to the next group. The frozen predictable profile moves no time, so
+/// its `skip if`s form one group.
+#[derive(Default)]
+struct ActionFlow {
+    pre: Vec<String>,
+    groups: Vec<(Vec<String>, Vec<String>)>,
+}
+
+fn action_flow(body: &[TestStep], ectx: &LeanExprCtx<'_>, profile: super::super::LeanProfile) -> ActionFlow {
+    let mut flow = ActionFlow::default();
+    for step in body {
+        match step {
+            TestStep::SkipIf { cond } => {
+                let c = format!("!({})", gen_expr(cond, ectx));
+                match flow.groups.last_mut() {
+                    Some((conds, lets)) if lets.is_empty() => conds.push(c),
+                    _ => flow.groups.push((vec![c], Vec::new())),
+                }
+            }
+            TestStep::AdvanceTime { secs } if !profile.predictable => {
+                let line = format!("let w := {}\n", advance_block_term(&advance_secs(secs, ectx, profile)));
+                match flow.groups.last_mut() {
+                    Some((_, lets)) => lets.push(line),
+                    None => flow.pre.push(line),
+                }
+            }
+            _ => {}
+        }
+    }
+    flow
+}
+
+/// A step of an action body that decides what becomes of the action, in source
+/// order (default profile). Foundry runs the body from the top, so each one sees
+/// the time moved above it, and nothing below a `skip if` that holds runs.
+enum BodyStep {
+    /// `advanceTime`: the new world.
+    Time(String),
+    /// `skip if`: the action ends here, taken but not run.
+    Skip(String),
+    /// `assume`, or a `bound` that reads the state: the action is rejected
+    /// unless it holds. A `bound` between constants is a sampling hint, and the
+    /// statement covers the parameter's whole range.
+    Require(String),
+}
+
+fn body_steps(
+    body: &[TestStep],
+    ectx: &LeanExprCtx<'_>,
+    reads_state: &dyn Fn(&Expr) -> bool,
+    profile: super::super::LeanProfile,
+) -> Vec<BodyStep> {
+    body.iter()
+        .filter_map(|step| match step {
+            TestStep::Assume { cond } => Some(BodyStep::Require(format!("({})", gen_expr(cond, ectx)))),
+            TestStep::SkipIf { cond } => Some(BodyStep::Skip(gen_expr(cond, ectx))),
+            TestStep::AdvanceTime { secs } => Some(BodyStep::Time(advance_block_term(&advance_secs(secs, ectx, profile)))),
+            TestStep::Bound { var, lo, hi, inclusive } if reads_state(lo) || reads_state(hi) => {
+                let bound = BoundClause {
+                    var: var.clone(),
+                    lo: lo.clone(),
+                    hi: hi.clone(),
+                    inclusive: *inclusive,
+                    state_dependent: true,
+                };
+                Some(BodyStep::Require(format!("decide {}", bound_guard(&bound, ectx, profile))))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether the body, run from the top, rejects nothing (`stepValid`).
+fn body_accepts(steps: &[BodyStep]) -> String {
+    let Some(last) = steps.iter().rposition(|s| matches!(s, BodyStep::Require(_))) else {
+        return "true".to_string();
+    };
+    let mut conds = Vec::new();
+    for (i, step) in steps[..=last].iter().enumerate() {
+        match step {
+            BodyStep::Require(c) => conds.push(c.clone()),
+            BodyStep::Time(w) => {
+                conds.push(format!("(let w := {w}; {})", body_accepts(&steps[i + 1..=last])));
+                break;
+            }
+            BodyStep::Skip(c) => {
+                conds.push(format!("(if {c} then true else {})", body_accepts(&steps[i + 1..=last])));
+                break;
+            }
+        }
+    }
+    conds.join(" && ")
+}
+
+/// Whether the body ends at one of its `skip if`s (`stepSkipped`).
+fn body_skips(steps: &[BodyStep]) -> String {
+    let Some(last) = steps.iter().rposition(|s| matches!(s, BodyStep::Skip(_))) else {
+        return "false".to_string();
+    };
+    for (i, step) in steps[..=last].iter().enumerate() {
+        let rest = || body_skips(&steps[i + 1..=last]);
+        match step {
+            BodyStep::Require(_) => {}
+            BodyStep::Time(w) => return format!("(let w := {w}; {})", rest()),
+            BodyStep::Skip(c) => return format!("(if {c} then true else {})", rest()),
+        }
+    }
+    unreachable!("the slice ends with a `skip if`")
+}
+
+/// The worlds an action body's `advanceTime`s make, in order. The body's
+/// `skip if`s are left out: past them, none of them held.
+fn action_times(body: &[TestStep], ectx: &LeanExprCtx<'_>, profile: super::super::LeanProfile) -> Vec<String> {
+    body.iter()
+        .filter_map(|s| match s {
+            TestStep::AdvanceTime { secs } => Some(advance_block_term(&advance_secs(secs, ectx, profile))),
+            _ => None,
+        })
+        .collect()
+}
+
+/// One action of `stepReverted`.
+struct RevertedArm<'a> {
+    variant: String,
+    route: &'a Route,
+    times: Vec<String>,
+    drops_value: bool,
+}
+
+/// `def stepReverted`: what an action leaves behind when its call reverts and
+/// the trace goes on. The route changed nothing, but the body had already moved
+/// the time (on Foundry the handler catches the revert, so its `vm.warp`s stay).
+fn emit_step_reverted(binders: &str, arms: &[RevertedArm<'_>], with_time: bool, has_senders: bool, out: &mut String) {
+    doc_comment(out, 0, "The world after an action whose call reverted: only the time its body moved.");
+    out.push_str("@[cambrian_route_simp] ");
+    out.push_str(&hx(&format!("def stepReverted {binders} : Action → Cambrian.Generated.World\n")));
+    for arm in arms {
+        out.push_str(&format!("  | .{}", arm.variant));
+        for p in &arm.route.params {
+            out.push_str(&format!(" {}", action_binder(&p.name)));
+        }
+        if has_senders {
+            out.push_str(" sender_idx");
+        }
+        out.push_str(" =>\n");
+        if !arm.times.is_empty() {
+            if has_senders {
+                push_indent(out, 2);
+                out.push_str("let ctx := { ctx with sender := senders.getD (sender_idx % senders.length) default, origin := senders.getD (sender_idx % senders.length) default }\n");
+            }
+            if arm.drops_value {
+                push_indent(out, 2);
+                out.push_str(NO_VALUE);
+            }
+        }
+        for w in &arm.times {
+            out.push_str(&format!("    let w := {w}\n"));
+        }
+        out.push_str("    w\n");
+    }
+    if with_time {
+        out.push_str("  | .advanceTime _ => w\n");
+    }
+    out.push('\n');
+}
+
+/// The seconds of an `advanceTime` as a word.
+fn advance_secs(secs: &Expr, ectx: &LeanExprCtx<'_>, profile: super::super::LeanProfile) -> String {
+    let t = gen_expr(secs, ectx);
+    if profile.nat_numerics { format!("(BitVec.ofNat 256 ({t}))") } else { format!("({t})") }
+}
+
+/// Emit an action arm from its [`ActionFlow`]: the time lines in order, each
+/// `skip if` group as an `if … then` whose `else` keeps the world reached so
+/// far, the call innermost. `run_conds` (the frozen predictable profile's
+/// state-dependent bounds) join the last group. With at most one group this is the flat `if … then … else` form.
+fn emit_action_flow(
+    body: &mut String,
+    flow: ActionFlow,
+    run_conds: Vec<String>,
+    indent: usize,
+    emit_call: &mut dyn FnMut(&mut String, usize),
+    emit_noop: &dyn Fn(&mut String),
+) {
+    for line in &flow.pre {
+        push_indent(body, indent);
+        body.push_str(line);
+    }
+    let mut groups = flow.groups;
+    if !run_conds.is_empty() {
+        match groups.last_mut() {
+            Some((conds, _)) => conds.extend(run_conds),
+            None => groups.push((run_conds, Vec::new())),
+        }
+    }
+    emit_flow_levels(body, &groups, indent, emit_call, emit_noop);
+}
+
+fn emit_flow_levels(
+    body: &mut String,
+    groups: &[(Vec<String>, Vec<String>)],
+    indent: usize,
+    emit_call: &mut dyn FnMut(&mut String, usize),
+    emit_noop: &dyn Fn(&mut String),
+) {
+    let Some(((conds, lets), rest)) = groups.split_first() else {
+        push_indent(body, indent);
+        emit_call(body, indent);
+        return;
+    };
+    push_indent(body, indent);
+    body.push_str(&format!("if {} then\n", conds.join(" ∧ ")));
+    for line in lets {
+        push_indent(body, indent + 1);
+        body.push_str(line);
+    }
+    emit_flow_levels(body, rest, indent + 1, emit_call, emit_noop);
+    if !body.ends_with('\n') {
+        body.push('\n');
+    }
+    push_indent(body, indent);
+    body.push_str("else ");
+    emit_noop(body);
+    body.push('\n');
+}
+
+/// Whether the messages of `inv`'s trace may carry a value: its
+/// `ctx { msg::value }` pin, sent by every action on a route that accepts one.
+/// The frozen predictable profile sends it to every route.
+fn trace_sends_value(inv: &InvariantDecl, profile: super::super::LeanProfile) -> bool {
+    !profile.predictable && crate::platform_throw::context_may_send_value(&inv.context)
+}
+
+/// Whether an action on `route` leaves the trace's message value out.
+fn drops_value(sends_value: bool, entity: &Entity, route: &Route) -> bool {
+    sends_value && crate::platform_throw::entry_rejects_value(entity, route)
+}
+
+/// The message of an action that drops the trace's value.
+const NO_VALUE: &str = "let ctx := { ctx with value := 0#256 }\n";
 
 fn multi_action_variant(instance: &str, route: &str) -> String {
     format!(
@@ -432,12 +731,51 @@ fn multi_action_variant(instance: &str, route: &str) -> String {
     )
 }
 
+/// The `Action` constructor names of a multi-instance invariant, in action
+/// order. `a.b_c` and `a_b.c` both spell `a_b_c`; on the default profile a
+/// later action whose spelling is taken gets the first free numeric suffix
+/// (as its Foundry wrapper does), and a Lean keyword is quoted. The frozen
+/// predictable profile keeps the plain spelling.
+fn multi_action_variants(actions: &[MultiResolvedAction<'_>]) -> Vec<String> {
+    multi_action_ctor_names(actions.iter().map(|a| multi_action_variant(&a.instance, &a.route.name)))
+}
+
+/// [`multi_action_variants`] from the plain `<role>_<route>` spellings.
+pub(crate) fn multi_action_ctor_names(base: impl Iterator<Item = String>) -> Vec<String> {
+    let base: Vec<String> = base.collect();
+    if crate::codegen::lean::use_predictable_profile() {
+        return base;
+    }
+    let mut taken: HashSet<String> = base.iter().cloned().collect();
+    let mut claimed: HashSet<&str> = HashSet::new();
+    base.iter()
+        .map(|b| {
+            let name = if claimed.insert(b.as_str()) {
+                b.clone()
+            } else {
+                let mut k = 1;
+                while taken.contains(&format!("{b}_{k}")) {
+                    k += 1;
+                }
+                format!("{b}_{k}")
+            };
+            taken.insert(name.clone());
+            lean_decl_ident(&name)
+        })
+        .collect()
+}
+
 fn gen_multi_entity_invariant(
     program: &Program,
     inv: &InvariantDecl,
     diags: &mut Vec<SpecDiag>,
     profile: super::super::LeanProfile,
 ) -> SpecItem {
+    let _frame = super::spec_frame::ActiveGuard::begin(format!("invariant \"{}\"", inv.name));
+    let _addresses = super::spec_addresses::StatementGuard::begin(
+        !profile.predictable,
+        super::spec_frame::active_address_literals(inv.instances.first().map_or("", |i| i.entity.as_str())),
+    );
     let owner_name = inv
         .instances
         .first()
@@ -490,7 +828,7 @@ fn gen_multi_entity_invariant(
                     instance: a.instance.clone(),
                     target,
                     route: r,
-                    ast: a,
+                    body: &a.body,
                 })
         })
         .filter(|a| {
@@ -499,6 +837,7 @@ fn gen_multi_entity_invariant(
                 .any(|s| s == &multi_action_variant(&a.instance, &a.route.name))
         })
         .collect();
+    set_inv_host(actions.iter().any(|a| super::host::needs_host(program, &a.target.name, &a.route.name)));
 
     let proof_shape =
         InvariantProofShape::from_route_names(actions.iter().map(|a| a.route.name.clone()));
@@ -545,14 +884,45 @@ fn gen_multi_entity_invariant(
     emit_multi_action_inductive(program, &actions, &mut out, with_time, has_senders, profile);
     emit_multi_step(
         program,
+        owner,
+        &qualified_instances,
         &actions,
         &inv.instances,
         with_time,
         any_throwing,
         has_senders,
+        trace_sends_value(inv, profile),
         &mut out,
         profile,
     );
+    // What a reverted action leaves behind, where that is not `w₀`.
+    let moves_time = |body: &[TestStep]| body.iter().any(|s| matches!(s, TestStep::AdvanceTime { .. }));
+    let reverts_later = !profile.predictable && any_throwing && !inv.fail_on_revert;
+    let undone = if reverts_later && actions.iter().any(|a| moves_time(a.body)) {
+        let arms: Vec<RevertedArm> = actions
+            .iter()
+            .zip(multi_action_variants(&actions))
+            .map(|(a, variant)| {
+                let params: HashSet<String> = a.route.params.iter().map(|p| p.name.clone()).collect();
+                let ectx = multi_spec_ctx(program, owner, &qualified_instances, params, HashSet::new(), profile);
+                RevertedArm {
+                    variant,
+                    route: a.route,
+                    times: action_times(a.body, &ectx, profile),
+                    drops_value: drops_value(trace_sends_value(inv, profile), a.target, a.route),
+                }
+            })
+            .collect();
+        let binders = format!(
+            "(w : Cambrian.Generated.World) (ctx : Cambrian.MsgCtx){}",
+            multi_inst_sig(&inv.instances)
+        );
+        emit_step_reverted(&binders, &arms, with_time, has_senders, &mut out);
+        let insts = multi_inst_args(&inv.instances);
+        &(if insts.is_empty() { "(stepReverted w₀ ctx a)".to_string() } else { format!("(stepReverted w₀ ctx {insts} a)") })
+    } else {
+        "w₀"
+    };
     // Upstream (4982b9d): `emit_multi_run_trace` gained `fail_on_revert` for the
     // T-X-007 / LEAN-H9 continue-past-revert semantics. Our B1 split relocated
     // the scaffolding tactic + theorem out of this linear position — legacy
@@ -564,9 +934,14 @@ fn gen_multi_entity_invariant(
         with_time,
         any_throwing,
         inv.fail_on_revert,
+        undone,
         &mut out,
         profile,
     );
+    if multi_has_assume(&actions, &inv.instances, profile) {
+        emit_multi_step_valid(program, owner, &qualified_instances, &actions, &inv.instances, with_time, has_senders, trace_sends_value(inv, profile), &mut out, profile);
+        emit_multi_trace_valid(&inv.instances, with_time, any_throwing, inv.fail_on_revert, undone, &mut out);
+    }
 
     let ty = build_multi_invariant_theorem(
         program,
@@ -612,6 +987,115 @@ fn gen_multi_entity_invariant(
     }
 }
 
+/// Whether a multi-entity invariant restricts its traces with `assume`
+/// (default profile; the frozen predictable profile keeps dropping it).
+fn multi_has_assume(actions: &[MultiResolvedAction<'_>], instances: &[crate::ast::InvariantInstance], profile: super::super::LeanProfile) -> bool {
+    !profile.predictable
+        && actions.iter().any(|a| {
+            a.body.iter().any(|s| match s {
+                TestStep::Assume { .. } => true,
+                TestStep::Bound { lo, hi, .. } => multi_reads_state(a, instances, lo) || multi_reads_state(a, instances, hi),
+                _ => false,
+            })
+        })
+}
+
+/// Whether `e`, an end of a `bound` of `a`, reads a member of the target or any
+/// instance of the invariant.
+fn multi_reads_state(a: &MultiResolvedAction<'_>, instances: &[crate::ast::InvariantInstance], e: &Expr) -> bool {
+    expr_references_member_or_derived(e, a.target)
+        || instances.iter().any(|i| crate::ast::expr_mentions_ident(e, &i.name))
+}
+
+/// `def stepValid` of a multi-entity invariant (land audit D): each action's
+/// `assume`s and state-dependent `bound`s, as the single-entity `stepValid`.
+#[allow(clippy::too_many_arguments)]
+fn emit_multi_step_valid(
+    program: &Program,
+    owner: &Entity,
+    qualified_instances: &HashMap<String, (String, String)>,
+    actions: &[MultiResolvedAction<'_>],
+    instances: &[crate::ast::InvariantInstance],
+    with_time: bool,
+    has_senders: bool,
+    sends_value: bool,
+    out: &mut String,
+    profile: super::super::LeanProfile,
+) {
+    out.push_str(&hx(&format!(
+        "def stepValid (w : Cambrian.Generated.World) (ctx : Cambrian.MsgCtx){} : Action → Bool\n",
+        multi_inst_sig(instances),
+    )));
+    for (a, variant) in actions.iter().zip(multi_action_variants(actions)) {
+        let params: HashSet<String> = a.route.params.iter().map(|p| p.name.clone()).collect();
+        let ectx = multi_spec_ctx(program, owner, qualified_instances, params, HashSet::new(), profile);
+        let accepts = body_accepts(&body_steps(a.body, &ectx, &|e| multi_reads_state(a, instances, e), profile));
+        push_indent(out, 1);
+        out.push_str(&format!("| .{}", variant));
+        for p in &a.route.params {
+            out.push_str(&format!(" {}", action_binder(&p.name)));
+        }
+        if has_senders {
+            out.push_str(" sender_idx");
+        }
+        out.push_str(" =>\n");
+        if has_senders {
+            push_indent(out, 2);
+            out.push_str("let ctx := { ctx with sender := senders.getD (sender_idx % senders.length) default, origin := senders.getD (sender_idx % senders.length) default }\n");
+        }
+        if accepts != "true" && drops_value(sends_value, a.target, a.route) {
+            push_indent(out, 2);
+            out.push_str(NO_VALUE);
+        }
+        push_indent(out, 2);
+        out.push_str(&accepts);
+        out.push('\n');
+    }
+    if with_time {
+        push_indent(out, 1);
+        out.push_str("| .advanceTime _ =>\n");
+        push_indent(out, 2);
+        out.push_str("true\n");
+    }
+    out.push('\n');
+}
+
+/// `def traceValid` of a multi-entity invariant: `stepValid` at every
+/// step of the trace, as the single-entity `traceValid`.
+fn emit_multi_trace_valid(
+    instances: &[crate::ast::InvariantInstance],
+    with_time: bool,
+    any_throwing: bool,
+    fail_on_revert: bool,
+    undone: &str,
+    out: &mut String,
+) {
+    let insts = multi_inst_args(instances);
+    let pass = if insts.is_empty() { String::new() } else { format!(" {insts}") };
+    let mut t = format!(
+        "def traceValid (w₀ : Cambrian.Generated.World) (ctx : Cambrian.MsgCtx){} : List Action → Bool\n",
+        multi_inst_sig(instances),
+    );
+    t.push_str("  | []        => true\n");
+    let sv = format!("stepValid w₀ ctx{pass} a");
+    let step = format!("step w₀ ctx{pass} a");
+    // `runTrace` goes on after a revert unless `fail_on_revert` ends it there.
+    let reverted = if fail_on_revert { "true".to_string() } else { format!("traceValid {undone} ctx{pass} rest") };
+    match (with_time, any_throwing) {
+        (false, false) => t.push_str(&format!("  | a :: rest => {sv} && traceValid ({step}) ctx{pass} rest\n\n")),
+        (false, true) => t.push_str(&format!(
+            "  | a :: rest => {sv} &&\n    (match {step} with\n      | .error _ => {reverted}\n      | .ok w'   => traceValid w' ctx{pass} rest)\n\n"
+        )),
+        (true, false) => t.push_str(&format!(
+            "  | a :: rest => {sv} &&\n    (let p := {step}; traceValid p.fst p.snd{pass} rest)\n\n"
+        )),
+        (true, true) => t.push_str(&format!(
+            "  | a :: rest => {sv} &&\n    (match {step} with\n      | .error _ => {reverted}\n      | .ok p    => traceValid p.fst p.snd{pass} rest)\n\n"
+        )),
+    }
+    out.push_str(&hx(&t));
+}
+
 fn multi_spec_ctx<'a>(
     program: &'a Program,
     owner: &'a Entity,
@@ -635,7 +1119,7 @@ fn emit_multi_action_inductive(
     profile: super::super::LeanProfile,
 ) {
     out.push_str("inductive Action where\n");
-    for a in actions {
+    for (a, variant) in actions.iter().zip(multi_action_variants(actions)) {
         let type_ctx = LeanTypeCtx::for_entity(
             program,
             &a.target.name,
@@ -645,12 +1129,9 @@ fn emit_multi_action_inductive(
             profile,
         );
         push_indent(out, 1);
-        out.push_str(&format!(
-            "| {}",
-            multi_action_variant(&a.instance, &a.route.name)
-        ));
+        out.push_str(&format!("| {}", variant));
         for p in &a.route.params {
-            out.push_str(&format!(" ({} : {})", p.name, lower_type(&p.ty, &type_ctx)));
+            out.push_str(&format!(" ({} : {})", action_binder(&p.name), lower_type(&p.ty, &type_ctx)));
         }
         if has_senders {
             out.push_str(" (sender_idx : Nat)");
@@ -662,9 +1143,21 @@ fn emit_multi_action_inductive(
     }
     if with_time {
         push_indent(out, 1);
-        out.push_str("| advanceTime (delta : BitVec 64)\n");
+        out.push_str("| advanceTime (delta : Cambrian.U256)\n");
     }
     push_deriving(out, profile.predictable, &["Repr"]);
+}
+
+/// An action parameter as a binder of the generated specification (kept
+/// apart from `w` / `inst_<role>` / `sender_idx` / … by `lean_safe_ident`
+/// under the spec hygiene scope). The frozen predictable profile keeps the
+/// source spelling.
+fn action_binder(name: &str) -> String {
+    if crate::codegen::lean::use_predictable_profile() {
+        name.to_string()
+    } else {
+        super::super::core::types::lean_safe_ident(name)
+    }
 }
 
 fn multi_inst_sig(instances: &[crate::ast::InvariantInstance]) -> String {
@@ -685,11 +1178,14 @@ fn multi_inst_args(instances: &[crate::ast::InvariantInstance]) -> String {
 
 fn emit_multi_step(
     program: &Program,
+    owner: &Entity,
+    qualified_instances: &HashMap<String, (String, String)>,
     actions: &[MultiResolvedAction<'_>],
     instances: &[crate::ast::InvariantInstance],
     with_time: bool,
     any_throwing: bool,
     has_senders: bool,
+    sends_value: bool,
     out: &mut String,
     profile: super::super::LeanProfile,
 ) {
@@ -709,7 +1205,7 @@ fn emit_multi_step(
     // Legacy keeps the byte-identical fun-match.
     let predictable = profile.predictable;
 
-    out.push_str("def step (w : Cambrian.Generated.World) (ctx : Cambrian.MsgCtx)");
+    out.push_str(&hx("def step (w : Cambrian.Generated.World) (ctx : Cambrian.MsgCtx)"));
     out.push_str(&multi_inst_sig(instances));
     out.push_str(" :\n");
     push_indent(out, 2);
@@ -723,8 +1219,7 @@ fn emit_multi_step(
         out.push_str(&format!("Action → {}\n", wrapped));
     }
 
-    for a in actions {
-        let variant = multi_action_variant(&a.instance, &a.route.name);
+    for (a, variant) in actions.iter().zip(multi_action_variants(actions)) {
         let inst_var = format!("inst_{}", a.instance);
 
         // Arm body: optional sender update + the (fail-mode-shaped) route call.
@@ -734,18 +1229,23 @@ fn emit_multi_step(
         if has_senders {
             push_indent(&mut body, 2);
             body.push_str(
-                "let ctx := { ctx with sender := senders.getD (sender_idx % senders.length) default }\n",
+                "let ctx := { ctx with sender := senders.getD (sender_idx % senders.length) default, origin := senders.getD (sender_idx % senders.length) default }\n",
             );
         }
-        push_indent(&mut body, 2);
-        if route_is_init(a.route) {
-            emit_step_noop(with_time, any_throwing, &mut body);
-        } else {
+        let trace_ctx = emit_drop_value(drops_value(sends_value, a.target, a.route), with_time, &mut body);
+        let params: HashSet<String> = a.route.params.iter().map(|p| p.name.clone()).collect();
+        let mctx = multi_spec_ctx(program, owner, qualified_instances, params, HashSet::new(), profile);
+        let flow = if predictable { ActionFlow::default() } else { action_flow(a.body, &mctx, profile) };
+                let mut emit_call = |body: &mut String, call_indent: usize| {
+            if route_is_init(a.route) {
+                emit_step_noop(with_time, any_throwing, trace_ctx, body);
+                return;
+            }
             let route_args: String = a
                 .route
                 .params
                 .iter()
-                .map(|p| p.name.clone())
+                .map(|p| action_binder(&p.name))
                 .collect::<Vec<_>>()
                 .join(" ");
             let arg_suffix = if route_args.is_empty() {
@@ -754,19 +1254,25 @@ fn emit_multi_step(
                 format!(" {}", route_args)
             };
             let call = format!(
-                "{}.Routes.{} w {} ctx{}",
-                a.target.name, a.route.name, inst_var, arg_suffix,
+                "{}.Routes.{} {}w {} ctx{}",
+                a.target.name,
+                a.route.name,
+                super::host::host_arg(program, &a.target.name, &a.route.name),
+                inst_var,
+                arg_suffix,
             );
             let route_fail = route_fail_mode(program, a.target, a.route);
             // L10 (15a7bc8): the send/var-call elision note must land inside the arm
             // `body` (shared by both profiles, dispatch-wrapped below), mirroring
             // single-entity `emit_step_call` — NOT the dispatch stream `out`.
-            if route_has_send_effect(a.route) {
+            // L10 is retired on the default profile (P9-3); the frozen predictable
+            // profile keeps its note.
+            if route_has_send_effect(a.route) && crate::codegen::lean::use_predictable_profile() {
                 body.push_str(&format!(
                     "-- L10: invariant step for '{}' elides send / var-call interleavings (atomic WorldState → WorldState)\n",
                     a.route.name,
                 ));
-                push_indent(&mut body, 2);
+                push_indent(body, call_indent);
             }
             body.push_str(&format_step_result(
                 &call,
@@ -775,8 +1281,11 @@ fn emit_multi_step(
                 route_fail,
                 route_is_view(a.route),
                 predictable,
+                trace_ctx,
             ));
-        }
+        };
+        let emit_noop = |body: &mut String| emit_step_noop(with_time, any_throwing, trace_ctx, body);
+        emit_action_flow(&mut body, flow, Vec::new(), 2, &mut emit_call, &emit_noop);
 
         if predictable {
             // One `Action.casesOn` minor premise (nullary ctor ⇒ plain term,
@@ -786,7 +1295,7 @@ fn emit_multi_step(
             push_indent(out, 1);
             out.push_str(&format!("| .{}", variant));
             for p in &a.route.params {
-                out.push_str(&format!(" {}", p.name));
+                out.push_str(&format!(" {}", action_binder(&p.name)));
             }
             if has_senders {
                 out.push_str(" sender_idx");
@@ -808,13 +1317,15 @@ fn emit_multi_step(
                 out.push_str("(w, { ctx with timestamp := ctx.timestamp + delta }))\n");
             }
         } else {
+            // Time moves the World's block, the clock routes read (P9).
             push_indent(out, 1);
             out.push_str("| .advanceTime delta =>\n");
             push_indent(out, 2);
+            let w = advance_block_term("delta");
             if any_throwing {
-                out.push_str(".ok (w, { ctx with timestamp := ctx.timestamp + delta })\n");
+                out.push_str(&format!(".ok ({w}, ctx)\n"));
             } else {
-                out.push_str("(w, { ctx with timestamp := ctx.timestamp + delta })\n");
+                out.push_str(&format!("({w}, ctx)\n"));
             }
         }
     }
@@ -826,6 +1337,7 @@ fn emit_multi_run_trace(
     with_time: bool,
     any_throwing: bool,
     fail_on_revert: bool,
+    undone: &str,
     out: &mut String,
     profile: super::super::LeanProfile,
 ) {
@@ -890,6 +1402,7 @@ fn emit_multi_run_trace(
         return;
     }
 
+    let start = out.len();
     out.push_str("def runTrace (w₀ : Cambrian.Generated.World) (ctx : Cambrian.MsgCtx)");
     out.push_str(&multi_inst_sig(instances));
     out.push_str(" :\n");
@@ -923,7 +1436,7 @@ fn emit_multi_run_trace(
             if fail_on_revert {
                 out.push_str("| .error e => .error e\n");
             } else {
-                out.push_str(&format!("| .error _ => runTrace w₀ ctx{}rest\n", inst_pass));
+                out.push_str(&format!("| .error _ => runTrace {undone} ctx{}rest\n", inst_pass));
             }
             push_indent(out, 2);
             out.push_str(&format!(
@@ -950,7 +1463,7 @@ fn emit_multi_run_trace(
             if fail_on_revert {
                 out.push_str("| .error e => .error e\n");
             } else {
-                out.push_str(&format!("| .error _ => runTrace w₀ ctx{}rest\n", inst_pass));
+                out.push_str(&format!("| .error _ => runTrace {undone} ctx{}rest\n", inst_pass));
             }
             push_indent(out, 2);
             out.push_str(&format!(
@@ -959,6 +1472,9 @@ fn emit_multi_run_trace(
             ));
         }
     }
+    let tail = hx(&out[start..]);
+    out.truncate(start);
+    out.push_str(&tail);
 }
 
 /// Build the multi-entity invariant theorem's *type* (no header, no proof
@@ -976,8 +1492,8 @@ fn build_multi_invariant_theorem(
     qualified_instances: &HashMap<String, (String, String)>,
     profile: super::super::LeanProfile,
 ) -> String {
-    let _ = actions;
     let predictable = profile.predictable;
+    super::host::begin_statement();
     let mut ty = String::new();
     let out = &mut ty;
     let slug = slugify(&inv.name);
@@ -1058,15 +1574,12 @@ fn build_multi_invariant_theorem(
             .filter(|other| other.name != inst.name)
             .map(|other| (other.name.as_str(), other.entity.as_str()))
             .collect();
+        let inst_var = format!("inst_{}", inst.name);
+        let inst_line = format_init_instance_named(ent, eff, &inst_var, &init_ctx, &siblings);
         push_indent(out, 1);
-        out.push_str(&format_init_instance_named(
-            ent,
-            eff,
-            &format!("inst_{}", inst.name),
-            &init_ctx,
-            &siblings,
-        ));
+        out.push_str(&inst_line);
         out.push('\n');
+        out.push_str(&super::spec_addresses::premises(&ent.name, &inst_var, &inst_line, 1));
     }
     push_indent(out, 1);
     // World assembly may still reference sys fields for balance/block overlays
@@ -1090,11 +1603,17 @@ fn build_multi_invariant_theorem(
     }
 
     let inst_a = multi_inst_args(&inv.instances);
-    let run_trace_call = if inst_a.is_empty() {
+    if multi_has_assume(actions, &inv.instances, profile) {
+        // `assume` exclude semantics, as the single-entity statement.
+        let pass = if inst_a.is_empty() { String::new() } else { format!(" {inst_a}") };
+        push_indent(out, 1);
+        out.push_str(&hx(&format!("traceValid w ctx{pass} trace = true →\n")));
+    }
+    let run_trace_call = hx(&if inst_a.is_empty() {
         "runTrace w ctx trace".to_string()
     } else {
         format!("runTrace w ctx {} trace", inst_a)
-    };
+    });
     if any_throwing {
         // Executable shape (Option A): compute the world so only `trace` is
         // sampled. `okImplies` = permissive (default); `okAnd` when
@@ -1129,7 +1648,10 @@ fn build_multi_invariant_theorem(
         push_indent(out, 1);
         out.push_str(&checks_text);
     }
-    ty
+    if inv_host() {
+        super::host::mark_used();
+    }
+    format!("{}{ty}", super::host::statement_binder("  "))
 }
 
 /// Resolve an instance's `*` forall spec into quantifier declarations and
@@ -1174,7 +1696,7 @@ fn resolve_forall_init(
     for (f, ty) in &fields {
         let var = format!("{}{}", var_prefix, f);
         quant.push((var.clone(), lower_type(ty, type_ctx)));
-        pins.push((f.clone(), Expr::Ident(var.clone())));
+        pins.push((f.clone(), Expr::new(ExprKind::Ident(var.clone()))));
         vars.insert(var.clone());
     }
     (quant, pins, vars)
@@ -1248,7 +1770,7 @@ fn type_ctx_for<'a>(
 /// sibling-pin bug (`identity_ctor_args_sol` rendering `tok` instead of
 /// `address(_tok)`).
 fn sibling_pin_term(e: &Expr, siblings: &[(&str, &str)]) -> Option<String> {
-    let Expr::Ident(n) = e else { return None };
+    let ExprKind::Ident(n) = &e.kind else { return None };
     siblings
         .iter()
         .find(|(name, _)| name == n)
@@ -1267,8 +1789,8 @@ fn instance_decl_order(instances: &[crate::ast::InvariantInstance]) -> Vec<usize
         .map(|inst| {
             inst.init
                 .iter()
-                .filter_map(|(_, e)| match e {
-                    Expr::Ident(n) => names.iter().position(|s| s == n),
+                .filter_map(|(_, e)| match &e.kind {
+                    ExprKind::Ident(n) => names.iter().position(|s| s == n),
                     _ => None,
                 })
                 .collect()
@@ -1484,9 +2006,27 @@ struct BoundClause {
     inclusive: bool,
     /// `true` when `lo`/`hi` reference entity members or use `derived`/
     /// `track` symbols — i.e. they cannot be resolved to a literal at
-    /// `Action`-construction time. Forces the bound into the `step`
-    /// arm as a skip-if-violated guard.
+    /// `Action`-construction time. The bound then restricts the traces
+    /// (`stepValid`); the predictable profile keeps it in the `step` arm as a
+    /// skip-if-violated guard.
     state_dependent: bool,
+}
+
+/// A state-dependent `bound`: its parameter is inside the range.
+fn bound_guard(b: &BoundClause, ctx: &LeanExprCtx<'_>, profile: super::super::LeanProfile) -> String {
+    let cmp = if b.inclusive { "≤" } else { "<" };
+    let var = action_binder(&b.var);
+    if profile.nat_numerics {
+        // Numerics are already `Nat` / `Int`; literals take the
+        // variable's type, so no width can leak in (T3-B9).
+        let lo = gen_expr(&b.lo, ctx);
+        let hi = gen_expr(&b.hi, ctx);
+        format!("({} ≤ {} ∧ {} {} {})", lo, var, var, cmp, hi)
+    } else {
+        let lo = render_bound_endpoint(&b.lo, ctx);
+        let hi = render_bound_endpoint(&b.hi, ctx);
+        format!("({} ≤ {}.toNat ∧ {}.toNat {} {})", lo, var, var, cmp, hi)
+    }
 }
 
 fn collect_bounds(action: &crate::ast::InvariantAction, entity: &Entity) -> Vec<BoundClause> {
@@ -1517,23 +2057,23 @@ fn collect_bounds(action: &crate::ast::InvariantAction, entity: &Entity) -> Vec<
 /// member or a "derived" identifier (which we approximate by any
 /// non-literal `Ident`) marks the bound as state-dependent.
 fn expr_references_member_or_derived(expr: &Expr, entity: &Entity) -> bool {
-    match expr {
-        Expr::IntLiteral(_)
+    match &expr.kind {
+        ExprKind::IntLiteral(_)
        
        
-        | Expr::BoolLiteral(_)
-        | Expr::StringLiteral(_)
-        | Expr::BytesLiteral(_) => false,
-        Expr::Ident(name) => entity.members.iter().any(|m| &m.name == name),
-        Expr::TemporalRef(_) => true,
-        Expr::BinOp(l, _, r) => {
+        | ExprKind::BoolLiteral(_)
+        | ExprKind::StringLiteral(_)
+        | ExprKind::BytesLiteral(_) => false,
+        ExprKind::Ident(name) => entity.members.iter().any(|m| &m.name == name),
+        ExprKind::TemporalRef(_) => true,
+        ExprKind::BinOp(l, _, r) => {
             expr_references_member_or_derived(l, entity)
                 || expr_references_member_or_derived(r, entity)
         }
-        Expr::UnaryOp(_, e) | Expr::Cast(e, _) | Expr::FieldAccess(e, _) => {
+        ExprKind::UnaryOp(_, e) | ExprKind::Cast(e, _) | ExprKind::FieldAccess(e, _) => {
             expr_references_member_or_derived(e, entity)
         }
-        Expr::FnCall(_, args) => args
+        ExprKind::FnCall(_, args) => args
             .iter()
             .any(|a| expr_references_member_or_derived(a, entity)),
         // Anything else is conservatively flagged.
@@ -1569,12 +2109,18 @@ impl AccShape {
 
 /// Result of scanning an invariant for trace-aware usage.
 struct TraceUsage {
-    /// Any surviving action declares an `assume` step.
+    /// Any surviving action declares an `assume` step (default profile: or a
+    /// state-dependent `bound`), so the statement covers valid traces only.
     has_assume: bool,
     /// Union of trace accessors over `assume` + `check` expressions.
     shape: AccShape,
     /// At least one `check` expression references a `trace::` accessor.
     checks_use_trace: bool,
+    /// An action may be skipped, or revert and let the trace go on: the
+    /// accumulator depends on what became of the step, not only on the action.
+    by_outcome: bool,
+    /// Some action has a `skip if`.
+    may_skip: bool,
 }
 
 impl TraceUsage {
@@ -1582,78 +2128,82 @@ impl TraceUsage {
     fn needs_acc(&self) -> bool {
         !self.shape.is_empty()
     }
+    /// Whether a step that did not revert ran its route, at world `w₀`.
+    fn ran(&self) -> &'static str {
+        if self.may_skip { "(!stepSkipped w₀ inst ctx a)" } else { "true" }
+    }
 }
 
 fn collect_trace_in_expr(expr: &Expr, shape: &mut AccShape) {
-    match expr {
-        Expr::TraceField(field) => {
+    match &expr.kind {
+        ExprKind::TraceField(field) => {
             if field == "length" {
                 shape.uses_length = true;
             }
         }
-        Expr::TraceCall { name, route } => match name.as_str() {
+        ExprKind::TraceCall { name, route } => match name.as_str() {
             "count" => shape.add_count(route),
             "lastWas" => shape.uses_last = true,
             _ => {}
         },
-        Expr::BinOp(l, _, r) | Expr::Index(l, r) | Expr::Range(l, r) => {
+        ExprKind::BinOp(l, _, r) | ExprKind::Index(l, r) | ExprKind::Range(l, r) => {
             collect_trace_in_expr(l, shape);
             collect_trace_in_expr(r, shape);
         }
-        Expr::UnaryOp(_, e) | Expr::FieldAccess(e, _) | Expr::Cast(e, _) | Expr::Some(e) => {
+        ExprKind::UnaryOp(_, e) | ExprKind::FieldAccess(e, _) | ExprKind::Cast(e, _) | ExprKind::Some(e) => {
             collect_trace_in_expr(e, shape)
         }
-        Expr::FnCall(_, args)
-        | Expr::ArrayLit(args)
-        | Expr::Tuple(args)
-        | Expr::EnumVariantWithData(_, _, args)
-        | Expr::MacroRef(_, args)
-        | Expr::NamespacedCall { args, .. } => {
+        ExprKind::FnCall(_, args)
+        | ExprKind::ArrayLit(args)
+        | ExprKind::Tuple(args)
+        | ExprKind::EnumVariantWithData(_, _, args)
+        | ExprKind::MacroRef(_, args)
+        | ExprKind::NamespacedCall { args, .. } => {
             for a in args {
                 collect_trace_in_expr(a, shape);
             }
         }
-        Expr::MethodCall(recv, _, args) => {
+        ExprKind::MethodCall(recv, _, args) => {
             collect_trace_in_expr(recv, shape);
             for a in args {
                 collect_trace_in_expr(a, shape);
             }
         }
-        Expr::If(c, t, e) => {
+        ExprKind::If(c, t, e) => {
             collect_trace_in_expr(c, shape);
             collect_trace_in_expr(t, shape);
             if let Some(e) = e {
                 collect_trace_in_expr(e, shape);
             }
         }
-        Expr::Let(_, v, b) => {
+        ExprKind::Let(_, v, b) => {
             collect_trace_in_expr(v, shape);
             collect_trace_in_expr(b, shape);
         }
-        Expr::Block(items) => {
+        ExprKind::Block(items) => {
             for it in items {
                 collect_trace_in_expr(it, shape);
             }
         }
-        Expr::Match(s, arms) => {
+        ExprKind::Match(s, arms) => {
             collect_trace_in_expr(s, shape);
             for arm in arms {
                 collect_trace_in_expr(&arm.body, shape);
             }
         }
-        Expr::RecordConstruct(_, fields) => {
+        ExprKind::RecordConstruct(_, fields) => {
             for (_, v) in fields {
                 collect_trace_in_expr(v, shape);
             }
         }
-        Expr::RecordUpdate(b, fields) => {
+        ExprKind::RecordUpdate(b, fields) => {
             collect_trace_in_expr(b, shape);
             for (_, v) in fields {
                 collect_trace_in_expr(v, shape);
             }
         }
-        Expr::Closure(_, b) => collect_trace_in_expr(b, shape),
-        Expr::For(_, it, b) => {
+        ExprKind::Closure(_, b) => collect_trace_in_expr(b, shape),
+        ExprKind::For(_, it, b) => {
             collect_trace_in_expr(it, shape);
             collect_trace_in_expr(b, shape);
         }
@@ -1663,8 +2213,13 @@ fn collect_trace_in_expr(expr: &Expr, shape: &mut AccShape) {
 
 /// Scan the surviving actions' `assume` conditions and the invariant's
 /// `check` expressions for trace-aware usage.
-fn scan_trace_usage(inv: &InvariantDecl, actions: &[ResolvedAction<'_>]) -> TraceUsage {
-    let mut has_assume = false;
+fn scan_trace_usage(
+    inv: &InvariantDecl,
+    actions: &[ResolvedAction<'_>],
+    any_throwing: bool,
+    profile: super::super::LeanProfile,
+) -> TraceUsage {
+    let mut has_assume = !profile.predictable && actions.iter().any(|a| a.bounds.iter().any(|b| b.state_dependent));
     let mut shape = AccShape::default();
     for a in actions {
         for step in &a.ast.body {
@@ -1683,8 +2238,11 @@ fn scan_trace_usage(inv: &InvariantDecl, actions: &[ResolvedAction<'_>]) -> Trac
         }
         collect_trace_in_expr(c, &mut shape);
     }
+    let may_skip = actions.iter().any(|a| a.ast.body.iter().any(|s| matches!(s, TestStep::SkipIf { .. })));
     TraceUsage {
         has_assume,
+        by_outcome: !profile.predictable && !shape.is_empty() && (may_skip || (any_throwing && !inv.fail_on_revert)),
+        may_skip,
         shape,
         checks_use_trace,
     }
@@ -1703,7 +2261,7 @@ fn emit_last_action(
     out.push_str("| none\n");
     for a in actions {
         push_indent(out, 1);
-        out.push_str(&format!("| {}\n", a.route.name));
+        out.push_str(&format!("| {}\n", lean_decl_ident(&a.route.name)));
     }
     if with_time {
         push_indent(out, 1);
@@ -1772,7 +2330,7 @@ fn acc_update_delta(route: &str, shape: &AccShape) -> String {
         updates.push(format!("count_{} := acc.count_{} + 1", route, route));
     }
     if shape.uses_last {
-        updates.push(format!("last := LastAction.{}", route));
+        updates.push(format!("last := LastAction.{}", lean_decl_ident(route)));
     }
     if updates.is_empty() {
         "acc".to_string()
@@ -1790,6 +2348,7 @@ fn acc_update_delta(route: &str, shape: &AccShape) -> String {
 fn emit_acc_update(
     actions: &[ResolvedAction<'_>],
     shape: &AccShape,
+    by_outcome: bool,
     with_time: bool,
     has_senders: bool,
     out: &mut String,
@@ -1830,17 +2389,36 @@ fn emit_acc_update(
         return;
     }
 
-    out.push_str("def accUpdate (acc : TraceAcc) : Action → TraceAcc\n");
+    if by_outcome {
+        doc_comment(
+            out,
+            0,
+            "`ran`: the route was called and did not revert. A step that was skipped or reverted counts in the length only.",
+        );
+        out.push_str("def accUpdate (acc : TraceAcc) (ran : Bool) : Action → TraceAcc\n");
+    } else {
+        out.push_str("def accUpdate (acc : TraceAcc) : Action → TraceAcc\n");
+    }
     for a in actions {
         push_indent(out, 1);
-        out.push_str(&format!("| .{}", a.route.name));
+        out.push_str(&format!("| .{}", lean_decl_ident(&a.route.name)));
         for _ in &a.route.params {
             out.push_str(" _");
         }
         if has_senders {
             out.push_str(" _");
         }
-        out.push_str(&format!(" => {}\n", acc_update_delta(&a.route.name, shape)));
+        let ran = acc_update_delta(&a.route.name, shape);
+        if !by_outcome {
+            out.push_str(&format!(" => {ran}\n"));
+        } else {
+            let taken = if shape.uses_length { "{ acc with len := acc.len + 1 }" } else { "acc" };
+            if ran == taken {
+                out.push_str(&format!(" => {ran}\n"));
+            } else {
+                out.push_str(&format!(" => if ran then {ran} else {taken}\n"));
+            }
+        }
     }
     if with_time {
         push_indent(out, 1);
@@ -1868,7 +2446,44 @@ fn emit_acc_update(
 /// `finalAcc.brecOn`/`.match_N`/well-founded machinery is minted — the same
 /// matcher-free rewrite `emit_run_trace` applies to `runTrace`. Legacy keeps
 /// the byte-identical structural recursion.
-fn emit_final_acc(out: &mut String, profile: super::super::LeanProfile) {
+fn emit_final_acc(
+    entity: &Entity,
+    trace: &TraceUsage,
+    with_time: bool,
+    any_throwing: bool,
+    fail_on_revert: bool,
+    undone: &str,
+    out: &mut String,
+    profile: super::super::LeanProfile,
+) {
+    if trace.by_outcome {
+        let ran = trace.ran();
+        let next = |w: &str, ctx: &str, ran: &str| format!("finalAcc {w} inst {ctx} (accUpdate acc {ran} a) rest");
+        let mut t = format!(
+            "def finalAcc (w₀ : Cambrian.Generated.World) (inst : {}.Identity) (ctx : Cambrian.MsgCtx) (acc : TraceAcc) : List Action → TraceAcc\n  \
+             | []        => acc\n",
+            entity.name,
+        );
+        match (with_time, any_throwing) {
+            (false, false) => t.push_str(&format!("  | a :: rest => {}\n\n", next("(step w₀ inst ctx a)", "ctx", ran))),
+            (true, false) => {
+                t.push_str(&format!("  | a :: rest => let p := step w₀ inst ctx a; {}\n\n", next("p.fst", "p.snd", ran)))
+            }
+            (_, true) => {
+                let reverted = if fail_on_revert { "acc".to_string() } else { next(undone, "ctx", "false") };
+                let ok = if with_time {
+                    format!("| .ok p    => {}", next("p.fst", "p.snd", ran))
+                } else {
+                    format!("| .ok w'   => {}", next("w'", "ctx", ran))
+                };
+                t.push_str(&format!(
+                    "  | a :: rest => match step w₀ inst ctx a with\n    | .error _ => {reverted}\n    {ok}\n\n"
+                ));
+            }
+        }
+        out.push_str(&hx(&t));
+        return;
+    }
     if profile.predictable {
         out.push_str("def finalAcc (acc : TraceAcc) : List Action → TraceAcc :=\n");
         push_indent(out, 1);
@@ -1882,9 +2497,73 @@ fn emit_final_acc(out: &mut String, profile: super::super::LeanProfile) {
     out.push_str("| a :: rest => finalAcc (accUpdate acc a) rest\n\n");
 }
 
-/// `def stepValid` — the per-action well-formedness predicate built from
-/// each action's `assume` conditions (exclude semantics). Actions with
-/// no `assume` are trivially valid.
+/// `def stepSkipped`: the action ends at one of its `skip if`s, so its route is
+/// not called.
+#[allow(clippy::too_many_arguments)]
+fn emit_step_skipped(
+    program: &Program,
+    entity: &Entity,
+    inv: &InvariantDecl,
+    actions: &[ResolvedAction<'_>],
+    with_time: bool,
+    has_senders: bool,
+    out: &mut String,
+    profile: super::super::LeanProfile,
+) {
+    let sends_value = trace_sends_value(inv, profile);
+    let derived: HashSet<String> = inv.derived.iter().map(|q| q.name.clone()).collect();
+    out.push_str(&hx(&format!(
+        "def stepSkipped (w : Cambrian.Generated.World) (inst : {}.Identity) (ctx : Cambrian.MsgCtx) : Action → Bool\n",
+        entity.name,
+    )));
+    for a in actions {
+        let params: HashSet<String> = a.route.params.iter().map(|p| p.name.clone()).collect();
+        let ectx = LeanExprCtx::for_spec_with_derived(
+            program,
+            entity,
+            spec_state_var(entity),
+            params,
+            HashSet::new(),
+            derived.clone(),
+            profile,
+        )
+        .with_world("w", "inst");
+        // An `assume` rejects the trace, it does not skip; it may also read
+        // `trace::*`, which this definition has no accumulator for.
+        let body: Vec<TestStep> =
+            a.ast.body.iter().filter(|s| !matches!(s, TestStep::Assume { .. })).cloned().collect();
+        let skips = body_skips(&body_steps(&body, &ectx, &|_| false, profile));
+        push_indent(out, 1);
+        out.push_str(&format!("| .{}", lean_decl_ident(&a.route.name)));
+        for p in &a.route.params {
+            out.push_str(&format!(" {}", action_binder(&p.name)));
+        }
+        if has_senders {
+            out.push_str(" sender_idx");
+        }
+        out.push_str(" =>\n");
+        if skips != "false" {
+            if has_senders {
+                push_indent(out, 2);
+                out.push_str("let ctx := { ctx with sender := senders.getD (sender_idx % senders.length) default, origin := senders.getD (sender_idx % senders.length) default }\n");
+            }
+            if drops_value(sends_value, entity, a.route) {
+                push_indent(out, 2);
+                out.push_str(NO_VALUE);
+            }
+        }
+        push_indent(out, 2);
+        out.push_str(&format!("{skips}\n"));
+    }
+    if with_time {
+        out.push_str("  | .advanceTime _ => false\n");
+    }
+    out.push('\n');
+}
+
+/// `def stepValid` — the per-action well-formedness predicate: the action's
+/// body, run from the top, rejects nothing ([`body_accepts`]). Actions with
+/// no `assume` and no state-dependent `bound` are trivially valid.
 fn emit_step_valid(
     program: &Program,
     entity: &Entity,
@@ -1896,11 +2575,12 @@ fn emit_step_valid(
     out: &mut String,
     profile: super::super::LeanProfile,
 ) {
+    let sends_value = trace_sends_value(inv, profile);
     let derived_names: HashSet<String> = inv.derived.iter().map(|q| q.name.clone()).collect();
-    out.push_str(&format!(
+    out.push_str(&hx(&format!(
         "def stepValid (w : Cambrian.Generated.World) (inst : {}.Identity) (ctx : Cambrian.MsgCtx)",
         entity.name,
-    ));
+    )));
     if needs_acc {
         out.push_str(" (acc : TraceAcc)");
     }
@@ -1921,7 +2601,7 @@ fn emit_step_valid(
         let mut body = String::new();
         if has_senders {
             body.push_str(
-                "let ctx := { ctx with sender := senders.getD (sender_idx % senders.length) default }\n",
+                "let ctx := { ctx with sender := senders.getD (sender_idx % senders.length) default, origin := senders.getD (sender_idx % senders.length) default }\n",
             );
         }
         let params: HashSet<String> = a.route.params.iter().map(|p| p.name.clone()).collect();
@@ -1938,20 +2618,24 @@ fn emit_step_valid(
         if needs_acc {
             ectx = ectx.with_trace_acc("acc");
         }
-        let conds: Vec<String> = a
-            .ast
-            .body
-            .iter()
-            .filter_map(|s| match s {
-                TestStep::Assume { cond } => Some(format!("({})", gen_expr(cond, &ectx))),
-                _ => None,
-            })
-            .collect();
-        if conds.is_empty() {
-            body.push_str("true");
-        } else {
-            body.push_str(&conds.join(" && "));
+        let mut steps = body_steps(&a.ast.body, &ectx, &|e| expr_references_member_or_derived(e, entity), profile);
+        if predictable {
+            // Frozen: the `assume`s alone, whatever stands between them.
+            steps = a
+                .ast
+                .body
+                .iter()
+                .filter_map(|s| match s {
+                    TestStep::Assume { cond } => Some(BodyStep::Require(format!("({})", gen_expr(cond, &ectx)))),
+                    _ => None,
+                })
+                .collect();
         }
+        let accepts = body_accepts(&steps);
+        if accepts != "true" && drops_value(sends_value, entity, a.route) {
+            body.push_str(NO_VALUE);
+        }
+        body.push_str(&accepts);
         body
     };
 
@@ -1961,9 +2645,9 @@ fn emit_step_valid(
             push_cases_arm(out, &a.route.params, has_senders, &body);
         } else {
             push_indent(out, 1);
-            out.push_str(&format!("| .{}", a.route.name));
+            out.push_str(&format!("| .{}", lean_decl_ident(&a.route.name)));
             for p in &a.route.params {
-                out.push_str(&format!(" {}", p.name));
+                out.push_str(&format!(" {}", action_binder(&p.name)));
             }
             if has_senders {
                 out.push_str(" sender_idx");
@@ -2094,10 +2778,14 @@ fn emit_trace_valid(
     entity: &Entity,
     with_time: bool,
     any_throwing: bool,
-    needs_acc: bool,
+    fail_on_revert: bool,
+    undone: &str,
+    trace: &TraceUsage,
     out: &mut String,
     profile: super::super::LeanProfile,
 ) {
+    let needs_acc = trace.needs_acc();
+    let start = out.len();
     out.push_str(&format!(
         "def traceValid (w₀ : Cambrian.Generated.World) (inst : {}.Identity) (ctx : Cambrian.MsgCtx)",
         entity.name,
@@ -2134,7 +2822,18 @@ fn emit_trace_valid(
     push_indent(out, 1);
 
     let acc_arg = if needs_acc { " acc" } else { "" };
-    let acc_upd = if needs_acc { " (accUpdate acc a)" } else { "" };
+    let acc_after = |ran: &str| match (needs_acc, trace.by_outcome) {
+        (false, _) => String::new(),
+        (true, false) => " (accUpdate acc a)".to_string(),
+        (true, true) => format!(" (accUpdate acc {ran} a)"),
+    };
+    let acc_upd = acc_after(trace.ran());
+    // `runTrace` goes on after a revert unless `fail_on_revert` ends it there.
+    let reverted = if fail_on_revert {
+        "true".to_string()
+    } else {
+        format!("traceValid {undone} inst ctx{} rest", acc_after("false"))
+    };
     let sv = format!("stepValid w₀ inst ctx{} a", acc_arg);
     match (with_time, any_throwing) {
         (false, false) => {
@@ -2148,7 +2847,7 @@ fn emit_trace_valid(
             push_indent(out, 2);
             out.push_str("(match step w₀ inst ctx a with\n");
             push_indent(out, 3);
-            out.push_str("| .error _ => true\n");
+            out.push_str(&format!("| .error _ => {reverted}\n"));
             push_indent(out, 3);
             out.push_str(&format!(
                 "| .ok w'   => traceValid w' inst ctx{} rest)\n\n",
@@ -2168,7 +2867,7 @@ fn emit_trace_valid(
             push_indent(out, 2);
             out.push_str("(match step w₀ inst ctx a with\n");
             push_indent(out, 3);
-            out.push_str("| .error _ => true\n");
+            out.push_str(&format!("| .error _ => {reverted}\n"));
             push_indent(out, 3);
             out.push_str(&format!(
                 "| .ok p    => traceValid p.fst inst p.snd{} rest)\n\n",
@@ -2176,6 +2875,9 @@ fn emit_trace_valid(
             ));
         }
     }
+    let tail = hx(&out[start..]);
+    out.truncate(start);
+    out.push_str(&tail);
 }
 
 // ---------------------------------------------------------------------------
@@ -2202,9 +2904,9 @@ fn emit_action_inductive(
     out.push_str("inductive Action where\n");
     for a in actions {
         push_indent(out, 1);
-        out.push_str(&format!("| {}", a.route.name));
+        out.push_str(&format!("| {}", lean_decl_ident(&a.route.name)));
         for p in &a.route.params {
-            out.push_str(&format!(" ({} : {})", p.name, lower_type(&p.ty, &type_ctx)));
+            out.push_str(&format!(" ({} : {})", action_binder(&p.name), lower_type(&p.ty, &type_ctx)));
         }
         if has_senders {
             out.push_str(" (sender_idx : Nat)");
@@ -2212,12 +2914,12 @@ fn emit_action_inductive(
         // Sampling `bound`s are technical fuzzing hints, not logical
         // preconditions; they are dropped from the Lean Action so the
         // theorem quantifies over the full parameter range. State-dependent
-        // bounds still survive as runtime guards inside `step`.
+        // bounds restrict the traces (`stepValid`).
         out.push('\n');
     }
     if with_time {
         push_indent(out, 1);
-        out.push_str("| advanceTime (delta : BitVec 64)\n");
+        out.push_str("| advanceTime (delta : Cambrian.U256)\n");
     }
     push_deriving(out, type_ctx.use_predictable_profile, &["Repr"]);
 }
@@ -2227,14 +2929,19 @@ fn emit_action_inductive(
 /// when comparing against a `BitVec.toNat`-derived value.
 fn is_numeric_literal(e: &Expr) -> bool {
     matches!(
-        e,
-        Expr::IntLiteral(_),
+        &e.kind,
+        ExprKind::IntLiteral(_),
     )
 }
 
 /// Emit `<expr>.toNat` for a non-literal expression and the bare
 /// rendering for a literal (since literals lower to `Nat` directly).
 fn render_bound_endpoint(e: &Expr, ctx: &LeanExprCtx<'_>) -> String {
+    // The guard compares `Nat`s: a literal is its decimal value, whatever
+    // type its checked form carries.
+    if let ExprKind::IntLiteral(v) = &e.kind {
+        return v.to_display_decimal();
+    }
     let s = gen_expr(e, ctx);
     if is_numeric_literal(e) {
         s
@@ -2343,6 +3050,7 @@ fn emit_step(
     with_time: bool,
     any_throwing: bool,
     has_senders: bool,
+    sends_value: bool,
     out: &mut String,
     profile: super::super::LeanProfile,
 ) {
@@ -2368,10 +3076,10 @@ fn emit_step(
     // fun-match.
     let predictable = profile.predictable;
 
-    out.push_str(&format!(
+    out.push_str(&hx(&format!(
         "def step (w : Cambrian.Generated.World) (inst : {}.Identity) (ctx : Cambrian.MsgCtx) :\n",
         entity.name,
-    ));
+    )));
     push_indent(out, 2);
     if predictable {
         out.push_str(&format!("Action → {} :=\n", wrapped_result));
@@ -2398,59 +3106,26 @@ fn emit_step(
         if has_senders {
             push_indent(&mut body, 2);
             body.push_str(
-                "let ctx := { ctx with sender := senders.getD (sender_idx % senders.length) default }\n",
+                "let ctx := { ctx with sender := senders.getD (sender_idx % senders.length) default, origin := senders.getD (sender_idx % senders.length) default }\n",
             );
         }
+        let trace_ctx = emit_drop_value(drops_value(sends_value, entity, a.route), with_time, &mut body);
 
         // State-dependent guards.
         let state_bounds: Vec<&BoundClause> =
             a.bounds.iter().filter(|b| b.state_dependent).collect();
-        let skip_if_conds: Vec<String> = a
-            .ast
-            .body
-            .iter()
-            .filter_map(|step| match step {
-                TestStep::SkipIf { cond } => {
-                    Some(gen_expr(cond, &spec_ctx_for_step(program, entity, profile)))
-                }
-                _ => None,
-            })
-            .collect();
-        let needs_guard = !state_bounds.is_empty() || !skip_if_conds.is_empty();
-
-        if needs_guard {
-            push_indent(&mut body, 2);
-            body.push_str("if ");
-            // Skip-if conditions are inverted: the action runs when NONE of them are true.
-            let mut conds: Vec<String> = Vec::new();
-            for c in &skip_if_conds {
-                conds.push(format!("!({})", c));
-            }
-            for b in &state_bounds {
-                let ctx = spec_ctx_for_step(program, entity, profile);
-                let lo = render_bound_endpoint(&b.lo, &ctx);
-                let hi = render_bound_endpoint(&b.hi, &ctx);
-                let cmp = if b.inclusive { "≤" } else { "<" };
-                conds.push(format!(
-                    "({} ≤ {}.toNat ∧ {}.toNat {} {})",
-                    lo, b.var, b.var, cmp, hi,
-                ));
-            }
-            // B8: arm body is built into `body` (dispatch-wrapped later); the
-            // guarded call sits at indent 3. Upstream (15a7bc8) added the
-            // `indent` arg so `emit_step_call` re-indents its L10 note correctly.
-            body.push_str(&conds.join(" ∧ "));
-            body.push_str(" then\n");
-            push_indent(&mut body, 3);
-            emit_step_call(program, entity, a, with_time, any_throwing, 3, &mut body);
-            push_indent(&mut body, 2);
-            body.push_str("else ");
-            emit_step_noop(with_time, any_throwing, &mut body);
-            body.push('\n');
-        } else {
-            push_indent(&mut body, 2);
-            emit_step_call(program, entity, a, with_time, any_throwing, 2, &mut body);
-        }
+        let ectx = spec_ctx_for_step(program, entity, profile);
+        let flow = action_flow(&a.ast.body, &ectx, profile);
+        let bounds: Vec<String> =
+            state_bounds.iter().filter(|_| predictable).map(|b| bound_guard(b, &ectx, profile)).collect();
+        // B8: arm body is built into `body` (dispatch-wrapped later). Upstream
+        // (15a7bc8) added the `indent` arg so `emit_step_call` re-indents its L10
+        // note correctly.
+        let mut emit_call = |body: &mut String, indent: usize| {
+            emit_step_call(program, entity, a, with_time, any_throwing, trace_ctx, indent, body)
+        };
+        let emit_noop = |body: &mut String| emit_step_noop(with_time, any_throwing, trace_ctx, body);
+        emit_action_flow(&mut body, flow, bounds, 2, &mut emit_call, &emit_noop);
 
         if predictable {
             // One `Action.casesOn` minor premise (nullary ctor ⇒ plain term,
@@ -2458,9 +3133,9 @@ fn emit_step(
             push_cases_arm(out, &a.route.params, has_senders, &body);
         } else {
             push_indent(out, 1);
-            out.push_str(&format!("| .{}", a.route.name));
+            out.push_str(&format!("| .{}", lean_decl_ident(&a.route.name)));
             for p in &a.route.params {
-                out.push_str(&format!(" {}", p.name));
+                out.push_str(&format!(" {}", action_binder(&p.name)));
             }
             if has_senders {
                 out.push_str(" sender_idx");
@@ -2486,13 +3161,15 @@ fn emit_step(
                 out.push_str("(w, { ctx with timestamp := ctx.timestamp + delta }))\n");
             }
         } else {
+            // Time moves the World's block, the clock routes read (P9).
             push_indent(out, 1);
             out.push_str("| .advanceTime delta =>\n");
             push_indent(out, 2);
+            let w = advance_block_term("delta");
             if any_throwing {
-                out.push_str(".ok (w, { ctx with timestamp := ctx.timestamp + delta })\n");
+                out.push_str(&format!(".ok ({w}, ctx)\n"));
             } else {
-                out.push_str("(w, { ctx with timestamp := ctx.timestamp + delta })\n");
+                out.push_str(&format!("({w}, ctx)\n"));
             }
         }
     }
@@ -2530,6 +3207,7 @@ fn format_step_result(
     route_fail: bool,
     is_view: bool,
     predictable: bool,
+    trace_ctx: &str,
 ) -> String {
     let world = if is_view {
         format!("({}).fst", call)
@@ -2546,7 +3224,7 @@ fn format_step_result(
             }
         }
         (false, true, false) => format!(".ok ({})\n", world),
-        (true, false, _) => format!("({}, ctx)\n", world),
+        (true, false, _) => format!("({}, {trace_ctx})\n", world),
         // L7 (§53): the LAST inline `match` of the invariant model. It is
         // reachable by `#[with_time]` over a route with a `where … : throw N`
         // guard, and mints `step.match_1` into the digest zone — silently.
@@ -2560,7 +3238,7 @@ fn format_step_result(
                     format!("({}).map (fun p => (p.fst, ctx))\n", call)
                 } else {
                     format!(
-                        "match {} with | .error e => .error e | .ok p => .ok (p.fst, ctx)\n",
+                        "match {} with | .error e => .error e | .ok p => .ok (p.fst, {trace_ctx})\n",
                         call,
                     )
                 }
@@ -2568,12 +3246,12 @@ fn format_step_result(
                 format!("({}).map (fun w' => (w', ctx))\n", call)
             } else {
                 format!(
-                    "match {} with | .error e => .error e | .ok w' => .ok (w', ctx)\n",
+                    "match {} with | .error e => .error e | .ok w' => .ok (w', {trace_ctx})\n",
                     call,
                 )
             }
         }
-        (true, true, false) => format!(".ok ({}, ctx)\n", world),
+        (true, true, false) => format!(".ok ({}, {trace_ctx})\n", world),
     }
 }
 
@@ -2597,18 +3275,19 @@ fn emit_step_call(
     a: &ResolvedAction<'_>,
     with_time: bool,
     any_throwing: bool,
+    trace_ctx: &str,
     indent: usize,
     out: &mut String,
 ) {
     if route_is_init(a.route) {
-        emit_step_noop(with_time, any_throwing, out);
+        emit_step_noop(with_time, any_throwing, trace_ctx, out);
         return;
     }
     let route_args: String = a
         .route
         .params
         .iter()
-        .map(|p| p.name.clone())
+        .map(|p| action_binder(&p.name))
         .collect::<Vec<_>>()
         .join(" ");
     let arg_suffix = if route_args.is_empty() {
@@ -2617,12 +3296,15 @@ fn emit_step_call(
         format!(" {}", route_args)
     };
     let call = format!(
-        "{}.Routes.{} w inst ctx{}",
-        entity.name, a.route.name, arg_suffix,
+        "{}.Routes.{} {}w inst ctx{}",
+        entity.name,
+        a.route.name,
+        super::host::host_arg(program, &entity.name, &a.route.name),
+        arg_suffix,
     );
     let route_fail = route_fail_mode(program, entity, a.route);
 
-    if route_has_send_effect(a.route) {
+    if route_has_send_effect(a.route) && crate::codegen::lean::use_predictable_profile() {
         // L10: atomic invariant step elides sub-call interleavings.
         // Caller already wrote `indent` spaces for the first line.
         out.push_str(&format!(
@@ -2639,6 +3321,7 @@ fn emit_step_call(
         route_fail,
         route_is_view(a.route),
         crate::codegen::lean::use_predictable_profile(),
+        trace_ctx,
     ));
 }
 
@@ -2652,12 +3335,28 @@ fn route_has_send_effect(route: &Route) -> bool {
         .any(|a| matches!(a, RouteAction::Send { .. } | RouteAction::VarCall { .. }))
 }
 
-fn emit_step_noop(with_time: bool, any_throwing: bool, out: &mut String) {
+/// In an action arm that drops the trace's value, sends the call without one.
+/// Returns the context the arm hands to the next action: under `#[with_time]`
+/// `step` returns it, and it keeps the trace's value.
+fn emit_drop_value(drops: bool, with_time: bool, body: &mut String) -> &'static str {
+    if !drops {
+        return "ctx";
+    }
+    if with_time {
+        push_indent(body, 2);
+        body.push_str("let ctx_trace := ctx\n");
+    }
+    push_indent(body, 2);
+    body.push_str(NO_VALUE);
+    if with_time { "ctx_trace" } else { "ctx" }
+}
+
+fn emit_step_noop(with_time: bool, any_throwing: bool, trace_ctx: &str, out: &mut String) {
     match (with_time, any_throwing) {
         (false, false) => out.push('w'),
         (false, true) => out.push_str(".ok w"),
-        (true, false) => out.push_str("(w, ctx)"),
-        (true, true) => out.push_str(".ok (w, ctx)"),
+        (true, false) => out.push_str(&format!("(w, {trace_ctx})")),
+        (true, true) => out.push_str(&format!(".ok (w, {trace_ctx})")),
     }
 }
 
@@ -2670,6 +3369,7 @@ fn emit_run_trace(
     with_time: bool,
     any_throwing: bool,
     fail_on_revert: bool,
+    undone: &str,
     out: &mut String,
     profile: super::super::LeanProfile,
 ) {
@@ -2745,6 +3445,7 @@ fn emit_run_trace(
         return;
     }
 
+    let start = out.len();
     out.push_str(&format!(
         "def runTrace (w₀ : Cambrian.Generated.World) (inst : {}.Identity) (ctx : Cambrian.MsgCtx) :\n",
         entity.name,
@@ -2770,7 +3471,7 @@ fn emit_run_trace(
             if fail_on_revert {
                 out.push_str("| .error e => .error e\n");
             } else {
-                out.push_str("| .error _ => runTrace w₀ inst ctx rest\n");
+                out.push_str(&format!("| .error _ => runTrace {undone} inst ctx rest\n"));
             }
             push_indent(out, 2);
             out.push_str("| .ok w'   => runTrace w' inst ctx rest\n\n");
@@ -2790,12 +3491,15 @@ fn emit_run_trace(
             if fail_on_revert {
                 out.push_str("| .error e => .error e\n");
             } else {
-                out.push_str("| .error _ => runTrace w₀ inst ctx rest\n");
+                out.push_str(&format!("| .error _ => runTrace {undone} inst ctx rest\n"));
             }
             push_indent(out, 2);
             out.push_str("| .ok p    => runTrace p.fst inst p.snd rest\n\n");
         }
     }
+    let tail = hx(&out[start..]);
+    out.truncate(start);
+    out.push_str(&tail);
 }
 
 // ---------------------------------------------------------------------------
@@ -2814,7 +3518,6 @@ fn build_invariant_theorem(
     diags: &mut Vec<SpecDiag>,
     profile: super::super::LeanProfile,
 ) -> InvTheorem {
-    let predictable = profile.predictable;
     let slug = slugify(&inv.name);
     let mut lead_comment = String::new();
     if inv.fail_on_revert && !any_throwing {
@@ -2827,6 +3530,7 @@ fn build_invariant_theorem(
     // The theorem *type* is assembled into `ty`; the caller wraps it as
     // `theorem <slug> :\n<ty> := by …` (legacy) or `abbrev <slug>.statement :
     // Prop :=\n<ty>` + `theorem <slug> : <slug>.statement := by …` (predictable).
+    super::host::begin_statement();
     let mut ty = String::new();
     let out = &mut ty;
     let _ = &slug;
@@ -2904,33 +3608,86 @@ fn build_invariant_theorem(
     out.push_str(&ctx_line);
 
     // inst + initial world.
+    let inst_line = format_init_instance(entity, &effective_init, &init_ctx);
     push_indent(out, 1);
-    out.push_str(&format_init_instance(entity, &effective_init, &init_ctx));
+    out.push_str(&inst_line);
     out.push('\n');
-    push_indent(out, 1);
-    out.push_str(&format_init_world(entity, &effective_init, &init_ctx));
-    out.push('\n');
+    out.push_str(&super::spec_addresses::premises(&entity.name, "inst", &inst_line, 1));
     let init_pin_names: std::collections::HashSet<String> =
         effective_init.iter().map(|(n, _)| n.clone()).collect();
-    if let Some(bootstrap) = format_invariant_constructor_bootstrap(
+    let ctor_bootstrap = format_invariant_constructor_bootstrap(
         entity,
         inv,
         &effective_init,
         &init_pin_names,
         &init_ctx,
-    ) {
-        for line in bootstrap.lines() {
+    );
+    // As Foundry's `setUp`: the constructor runs on fresh storage and the
+    // `init { … }` pins are written over what it left (`leftover_init_state`,
+    // `gen_mapping_pin_init`, `gen_forall_state_init`). The predictable
+    // profile is frozen (R1): it keeps pinning before the constructor.
+    let pins_after_ctor = if ctor_bootstrap.is_some() && !init_ctx.type_ctx.use_predictable_profile {
+        format_pins_over_world(entity, &effective_init, &init_ctx)
+    } else {
+        None
+    };
+    push_indent(out, 1);
+    if pins_after_ctor.is_some() {
+        out.push_str(&format_init_world(entity, &[], &init_ctx));
+    } else {
+        out.push_str(&format_init_world(entity, &effective_init, &init_ctx));
+    }
+    out.push('\n');
+    if let Some(bootstrap) = &ctor_bootstrap {
+        for line in bootstrap.prelude.lines().filter(|l| !l.is_empty()) {
             push_indent(out, 1);
             out.push_str(line);
             out.push('\n');
         }
+        if let Some(assign) = &bootstrap.total_assign {
+            push_indent(out, 1);
+            out.push_str(assign);
+            out.push('\n');
+        }
+    }
+    // LEAN-SEM-03a: a fail-mode ctor bootstrap returns `RouteResult World`.
+    // The deploy must succeed (a reverting Foundry `setUp` fails the suite),
+    // so `.error` is false under `okAnd`, never vacuously true. Explicit
+    // construction asserts valid setup in every profile.
+    let fail_ctor = ctor_bootstrap.as_ref().and_then(|b| b.fail_mode_ctor_call.as_deref()).map(|call| {
+        let wrapper = if inv.fail_on_revert
+            || inv.constructor_args().is_some()
+            || !crate::codegen::lean::use_predictable_profile()
+        {
+            "Cambrian.RouteResult.okAnd"
+        } else {
+            "Cambrian.RouteResult.okImplies"
+        };
+        format!("{wrapper} ({call}) (fun w =>\n")
+    });
+    // Off the frozen predictable profile, everything after the deploy (pins,
+    // `ctx`, `track`, `traceValid`) reads the constructed world, as Foundry's
+    // `setUp` writes them after `initialize`: a fail-mode deploy opens its
+    // `okAnd` here and the rest goes inside.
+    let early_fail_ctor = fail_ctor.as_ref().filter(|_| !init_ctx.type_ctx.use_predictable_profile);
+    let ind = if let Some(open) = early_fail_ctor {
+        push_indent(out, 1);
+        out.push_str(open);
+        2
+    } else {
+        1
+    };
+    if let Some(pins) = &pins_after_ctor {
+        push_indent(out, ind);
+        out.push_str(pins);
+        out.push('\n');
     }
     if let Some(bl) = &block_line {
-        push_indent(out, 1);
+        push_indent(out, ind);
         out.push_str(bl);
     }
     if let Some(bl) = &balance_line {
-        push_indent(out, 1);
+        push_indent(out, ind);
         out.push_str(bl);
     }
 
@@ -2946,7 +3703,7 @@ fn build_invariant_theorem(
             profile,
         )
         .with_world("w", "inst");
-        push_indent(out, 1);
+        push_indent(out, ind);
         out.push_str(&format!(
             "let {} := {}\n",
             super::super::core::types::lean_safe_ident(&b.name),
@@ -2958,11 +3715,11 @@ fn build_invariant_theorem(
     // traces. Emitted only when some action declares an `assume`.
     if trace.has_assume {
         let acc_arg = if trace.needs_acc() { " accInit" } else { "" };
-        push_indent(out, 1);
-        out.push_str(&format!(
+        push_indent(out, ind);
+        out.push_str(&hx(&format!(
             "traceValid w inst ctx{} trace = true →\n",
             acc_arg,
-        ));
+        )));
     }
 
     let mut checks_text = render_checks(&inv.checks, &check_ctx);
@@ -2978,50 +3735,47 @@ fn build_invariant_theorem(
     }
     if trace.checks_use_trace {
         // Bind the post-trace accumulator for `trace::*` references in
-        // `check` expressions. `finalAcc` only folds over the trace.
+        // `check` expressions.
+        if trace.by_outcome {
+            // It follows the worlds of the trace from the initial `w`, which
+            // the conclusion below rebinds to the final one.
+            push_indent(out, ind);
+            out.push_str(&hx("let acc := finalAcc w inst ctx accInit trace\n"));
+        }
+    }
+    if trace.checks_use_trace && !trace.by_outcome {
+        // `finalAcc` only folds over the trace.
         checks_text = format!("let acc := finalAcc accInit trace;\n {}", checks_text);
     }
 
-    if any_throwing {
-        // Executable shape (Option A): *compute* the final world instead of
-        // quantifying over it. Default policy (`okImplies`) accepts a revert;
-        // `#[fail_on_revert]` uses `okAnd` (`.error => False`). Both profiles
-        // emit the Core helper — no raw `| .error _ => True` match (PN-104).
-        let wrapper = if inv.fail_on_revert {
-            "Cambrian.RouteResult.okAnd"
-        } else {
-            "Cambrian.RouteResult.okImplies"
-        };
-        let _ = predictable;
-        push_indent(out, 1);
-        out.push_str(&format!("{wrapper} (runTrace w inst ctx trace) (fun "));
-        if with_time {
-            // L7 (§53): the `let` body MUST NOT start at a column strictly
-            // greater than the `let` keyword's — Lean would then glue it on
-            // as an APPLICATION argument of the `let` value (`p.fst <checks>`)
-            // and reject the closing paren with `expected ';' or line break`.
-            out.push_str("p =>\n");
+    let run_trace = hx("runTrace w inst ctx trace");
+    let run_trace = run_trace.as_str();
+    if let Some(open) = &fail_ctor {
+        if early_fail_ctor.is_none() {
             push_indent(out, 1);
-            out.push_str("   (let w := p.fst\n");
-            push_indent(out, 1);
-            out.push_str(&format!("    {}))", checks_text));
-        } else {
-            out.push_str("w =>\n");
-            push_indent(out, 1);
-            out.push_str(&format!("   {})", checks_text));
+            out.push_str(open);
         }
-    } else if with_time {
+        emit_invariant_trace_conclusion(
+            out,
+            inv,
+            any_throwing,
+            with_time,
+            &checks_text,
+            run_trace,
+            2,
+        );
         push_indent(out, 1);
-        out.push_str("let p := runTrace w inst ctx trace\n");
-        push_indent(out, 1);
-        out.push_str("let w := p.fst\n");
-        push_indent(out, 1);
-        out.push_str(&checks_text);
+        out.push_str(")\n");
     } else {
-        push_indent(out, 1);
-        out.push_str("let w := runTrace w inst ctx trace\n");
-        push_indent(out, 1);
-        out.push_str(&checks_text);
+        emit_invariant_trace_conclusion(
+            out,
+            inv,
+            any_throwing,
+            with_time,
+            &checks_text,
+            run_trace,
+            1,
+        );
     }
 
     // No `_revert_ok` companion: the permissive `.error _ => True` /
@@ -3030,11 +3784,15 @@ fn build_invariant_theorem(
     // vacuously redundant.
 
     let _ = diags;
+    if inv_host() {
+        super::host::mark_used();
+    }
+    let ty = format!("{}{ty}", super::host::statement_binder("  "));
     InvTheorem { lead_comment, ty }
 }
 
 fn render_checks(checks: &[Expr], ctx: &LeanExprCtx<'_>) -> String {
-    let pieces: Vec<String> = checks.iter().map(|c| gen_expr(c, ctx)).collect();
+    let pieces: Vec<String> = checks.iter().map(|c| super::spec_frame::prop_term(c, ctx)).collect();
     super::spec_steps::conjoin_props(&pieces)
 }
 
@@ -3068,74 +3826,74 @@ fn action_param_names_in_checks(
 }
 
 fn collect_expr_idents(expr: &Expr, out: &mut HashSet<String>) {
-    match expr {
-        Expr::Ident(n) => {
+    match &expr.kind {
+        ExprKind::Ident(n) => {
             out.insert(n.clone());
         }
-        Expr::BinOp(l, _, r) | Expr::Index(l, r) | Expr::Range(l, r) => {
+        ExprKind::BinOp(l, _, r) | ExprKind::Index(l, r) | ExprKind::Range(l, r) => {
             collect_expr_idents(l, out);
             collect_expr_idents(r, out);
         }
-        Expr::UnaryOp(_, e)
-        | Expr::Cast(e, _)
-        | Expr::FieldAccess(e, _)
-        | Expr::Some(e)
-        | Expr::Encode { value: e, .. } => collect_expr_idents(e, out),
-        Expr::FnCall(_, args)
-        | Expr::MacroRef(_, args)
-        | Expr::Tuple(args)
-        | Expr::ArrayLit(args)
-        | Expr::EnumVariantWithData(_, _, args)
-        | Expr::Block(args) => {
+        ExprKind::UnaryOp(_, e)
+        | ExprKind::Cast(e, _)
+        | ExprKind::FieldAccess(e, _)
+        | ExprKind::Some(e)
+        | ExprKind::Encode { value: e, .. } => collect_expr_idents(e, out),
+        ExprKind::FnCall(_, args)
+        | ExprKind::MacroRef(_, args)
+        | ExprKind::Tuple(args)
+        | ExprKind::ArrayLit(args)
+        | ExprKind::EnumVariantWithData(_, _, args)
+        | ExprKind::Block(args) => {
             for a in args {
                 collect_expr_idents(a, out);
             }
         }
-        Expr::MethodCall(recv, _, args) => {
+        ExprKind::MethodCall(recv, _, args) => {
             collect_expr_idents(recv, out);
             for a in args {
                 collect_expr_idents(a, out);
             }
         }
-        Expr::If(c, t, e) => {
+        ExprKind::If(c, t, e) => {
             collect_expr_idents(c, out);
             collect_expr_idents(t, out);
             if let Some(el) = e {
                 collect_expr_idents(el, out);
             }
         }
-        Expr::Let(_, v, b) => {
+        ExprKind::Let(_, v, b) => {
             collect_expr_idents(v, out);
             collect_expr_idents(b, out);
         }
-        Expr::RecordConstruct(_, fields) => {
+        ExprKind::RecordConstruct(_, fields) => {
             for (_, e) in fields {
                 collect_expr_idents(e, out);
             }
         }
-        Expr::RecordUpdate(base, fields) => {
+        ExprKind::RecordUpdate(base, fields) => {
             collect_expr_idents(base, out);
             for (_, e) in fields {
                 collect_expr_idents(e, out);
             }
         }
-        Expr::Closure(_, b) => collect_expr_idents(b, out),
-        Expr::For(_, iter, b) => {
+        ExprKind::Closure(_, b) => collect_expr_idents(b, out),
+        ExprKind::For(_, iter, b) => {
             collect_expr_idents(iter, out);
             collect_expr_idents(b, out);
         }
-        Expr::Match(scrut, arms) => {
+        ExprKind::Match(scrut, arms) => {
             collect_expr_idents(scrut, out);
             for arm in arms {
                 collect_expr_idents(&arm.body, out);
             }
         }
-        Expr::NamespacedCall { args, .. } => {
+        ExprKind::NamespacedCall { args, .. } => {
             for a in args {
                 collect_expr_idents(a, out);
             }
         }
-        Expr::AddressOf {
+        ExprKind::AddressOf {
             args, with_params, ..
         } => {
             for a in args {
@@ -3145,20 +3903,20 @@ fn collect_expr_idents(expr: &Expr, out: &mut HashSet<String>) {
                 collect_expr_idents(e, out);
             }
         }
-        Expr::IntLiteral(_)
+        ExprKind::IntLiteral(_)
        
        
-        | Expr::StringLiteral(_)
-        | Expr::BytesLiteral(_)
-        | Expr::BoolLiteral(_)
-        | Expr::EmptyCollection
-        | Expr::TemporalRef(_)
-        | Expr::MsgField(_)
-        | Expr::SysField(_)
-        | Expr::TraceField(_)
-        | Expr::TraceCall { .. }
-        | Expr::EnumVariant(_, _)
-        | Expr::None => {}
+        | ExprKind::StringLiteral(_)
+        | ExprKind::BytesLiteral(_)
+        | ExprKind::BoolLiteral(_)
+        | ExprKind::EmptyCollection
+        | ExprKind::TemporalRef(_)
+        | ExprKind::MsgField(_)
+        | ExprKind::SysField(_)
+        | ExprKind::TraceField(_)
+        | ExprKind::TraceCall { .. }
+        | ExprKind::EnumVariant(_, _)
+        | ExprKind::None => {}
     }
 }
 
@@ -3174,10 +3932,10 @@ fn wrap_checks_over_trace(
 ) -> String {
     let mut arms = String::new();
     for a in actions {
-        let mut pat = format!(".{}", a.route.name);
+        let mut pat = format!(".{}", lean_decl_ident(&a.route.name));
         for p in &a.route.params {
             pat.push(' ');
-            pat.push_str(&p.name);
+            pat.push_str(&action_binder(&p.name));
         }
         if has_senders {
             pat.push_str(" sender_idx");
@@ -3234,6 +3992,18 @@ fn invariant_needs_constructor_bootstrap(
     })
 }
 
+/// Lean's stand-in for Foundry's `address(_handler)` in an invariant
+/// deploy: `0xc0ffee`, or the next address up that no address literal of the
+/// entity's scenarios names (so it is never one of the `senders`).
+fn harness_address(entity: &str) -> String {
+    let literals = super::spec_frame::active_address_literals(entity);
+    let mut v = cambrian_core::U256::from(0xc0ffee_u64);
+    while literals.contains(&v) {
+        v = v + cambrian_core::U256::from(1_u64);
+    }
+    crate::analysis::scenario_addresses::decimal(&v)
+}
+
 /// Lower one init-route argument for Lean invariant ctor bootstrap (parity with
 /// `render_init_route_arg_sol` / `render_init_route_arg_rust`).
 fn render_init_route_arg_lean(
@@ -3249,44 +4019,102 @@ fn render_init_route_arg_lean(
             .first()
             .map(|s| gen_expr(s, ctx))
             .unwrap_or_else(|| default_for_type(ty, &ctx.type_ctx)),
-        // Foundry uses `address(_handler)`; Lean has no handler contract — W13 seeds
-        // `ctx.sender` from `senders[0]` immediately before the bootstrap call.
-        InitRouteArg::Handler => "ctx.sender".to_string(),
+        // Foundry passes `address(_handler)`: the harness contract, which is
+        // never one of the fuzzed senders. Lean has no handler contract, so it
+        // stands in a fixed address that no literal of the scenario names.
+        InitRouteArg::Handler if ctx.type_ctx.use_predictable_profile => "ctx.sender".to_string(),
+        InitRouteArg::Handler => format!("({} : Cambrian.Address)", harness_address(&ctx.entity.name)),
         InitRouteArg::SiblingInstance(_) => default_for_type(ty, &ctx.type_ctx),
         InitRouteArg::Default => default_for_type(ty, &ctx.type_ctx),
     }
 }
 
-/// Seed `ctx.sender` from the first `senders { … }` literal, then run the
-/// init/constructor route so member transforms (e.g. mint into `m_balances`)
-/// are reflected before `trace := []` checks.
+/// Ctor fragments for invariant constructor bootstrap (PL-F-INV-02).
+struct InvariantCtorBootstrap {
+    /// Predictable profile only: the frozen `senders[0]` rebinding of `ctx`.
+    prelude: String,
+    /// Total init route: `let w := <ctor>` after `format_init_world`.
+    total_assign: Option<String>,
+    /// Fail-mode init route: ctor call nested under outer `okAnd` (LEAN-SEM-03a).
+    fail_mode_ctor_call: Option<String>,
+}
+
+/// Emit the `runTrace` conclusion of a single-entity invariant theorem.
+fn emit_invariant_trace_conclusion(
+    out: &mut String,
+    inv: &InvariantDecl,
+    any_throwing: bool,
+    with_time: bool,
+    checks_text: &str,
+    run_trace_call: &str,
+    indent: usize,
+) {
+    if any_throwing {
+        let wrapper = if inv.fail_on_revert {
+            "Cambrian.RouteResult.okAnd"
+        } else {
+            "Cambrian.RouteResult.okImplies"
+        };
+        push_indent(out, indent);
+        out.push_str(&format!("{wrapper} ({run_trace_call}) (fun "));
+        if with_time {
+            out.push_str("p =>\n");
+            push_indent(out, indent + 1);
+            out.push_str("   (let w := p.fst\n");
+            push_indent(out, indent + 1);
+            out.push_str(&format!("    {}))", checks_text));
+        } else {
+            out.push_str("w =>\n");
+            push_indent(out, indent + 1);
+            out.push_str(&format!("   {})", checks_text));
+        }
+    } else if with_time {
+        push_indent(out, indent);
+        out.push_str(&format!("let p := {}\n", run_trace_call));
+        push_indent(out, indent);
+        out.push_str("let w := p.fst\n");
+        push_indent(out, indent);
+        out.push_str(checks_text);
+    } else {
+        push_indent(out, indent);
+        out.push_str(&format!("let w := {}\n", run_trace_call));
+        push_indent(out, indent);
+        out.push_str(checks_text);
+    }
+}
+
+/// Run the init/constructor route as the factory (or the `deploy { … }`
+/// address) so member transforms (e.g. mint into `m_balances`) are reflected
+/// before `trace := []` checks. Unmatched address arguments get the harness
+/// address, as Foundry passes `address(_handler)`.
 fn format_invariant_constructor_bootstrap(
     entity: &Entity,
     inv: &InvariantDecl,
     effective_init: &[(String, Expr)],
     init_pins: &std::collections::HashSet<String>,
     ctx: &LeanExprCtx<'_>,
-) -> Option<String> {
-    if !invariant_needs_constructor_bootstrap(entity, init_pins) {
+) -> Option<InvariantCtorBootstrap> {
+    if inv.constructor_args().is_none() && !invariant_needs_constructor_bootstrap(entity, init_pins) {
         return None;
     }
     let route = init_route(entity)?;
-    let mut out = String::new();
+    let explicit_deploy = invariant_harness::has_explicit_deploy(inv);
+    // The predictable profile is frozen (R1) and the predictor mirrors its
+    // bootstrap: it keeps running the constructor as `senders[0]`.
+    let predictable = ctx.type_ctx.use_predictable_profile;
     let ctx_has_sender = inv
         .context
         .entries
         .iter()
         .any(|e| e.namespace == "msg" && e.field == "sender");
-    let explicit_deploy = invariant_harness::has_explicit_deploy(inv);
-    if !ctx_has_sender && !explicit_deploy {
-        let sender = invariant_harness::effective_deploy(inv)?;
-        out.push_str(&format!(
-            "let ctx := {{ ctx with sender := {} }}\n",
-            gen_expr(sender, ctx),
-        ));
+    let mut prelude = String::new();
+    if predictable && !ctx_has_sender && !explicit_deploy {
+        let sender = gen_expr(invariant_harness::effective_deploy(inv)?, ctx);
+        prelude.push_str(&format!("let ctx := {{ ctx with sender := {sender}, origin := {sender} }}\n"));
     }
     let fill = InitRouteFill {
         entity,
+        explicit_args: inv.constructor_args(),
         init_state: effective_init,
         deploy: &inv.deploy,
         senders: &inv.senders,
@@ -3304,30 +4132,49 @@ fn format_invariant_constructor_bootstrap(
     } else {
         format!(" {}", arg_strs.join(" "))
     };
-    let ctx_arg = if explicit_deploy && !ctx_has_sender {
-        let sender = invariant_harness::effective_deploy(inv)?;
-        format!("{{ ctx with sender := {} }}", gen_expr(sender, ctx))
+    // The constructor's sender: the `deploy { … }` address, else the factory
+    // (`<E>.deployer`), as on EVM where the factory calls `initialize`. Never
+    // a fuzzed sender, which would hand it what the constructor gives its
+    // caller, nor `ctx { msg::sender: … }`, which is the trace's context.
+    let sender = if explicit_deploy {
+        gen_expr(invariant_harness::effective_deploy(inv)?, ctx)
     } else {
+        format!("{}.deployer", entity.name)
+    };
+    let ctx_arg = if predictable && (ctx_has_sender || !explicit_deploy) {
         "ctx".to_string()
+    } else if !predictable && crate::platform_throw::context_may_send_value(&inv.context) {
+        // `setUp` deploys without a value: the pin is the trace's.
+        format!("{{ ctx with sender := {sender}, origin := {sender}, value := 0#256 }}")
+    } else {
+        format!("{{ ctx with sender := {sender}, origin := {sender} }}")
     };
     let ctor_call = format!(
-        "{}.Routes.{} w inst {}{}",
+        "{}.Routes.{} {}w inst {}{}",
         entity.name,
         route.name,
+        super::host::spec_host_arg(ctx.type_ctx.program, &entity.name, &route.name),
         ctx_arg,
         args,
     );
     // PL-F-INV-02 bootstrap: total init routes return `World`; fail-mode
     // routes return `RouteResult World`. After `format_init_world` pins
     // `w : World`, a bare fail-mode call is ill-typed (SMAFD LG-F07 / RHT).
-    // Do not `match .ok` on total routes — Lean expects `World` as the match
-    // result type and resolves `.ok` to `WorldState.ok` (lake error).
+    // LEAN-SEM-03a: a fail-mode ctor failure falsifies the statement via the
+    // outer `okAnd`, not `exceptGetD` masking the pre-bootstrap world.
     if route_fail_mode(ctx.type_ctx.program, entity, route) {
-        out.push_str(&format!("let w := Cambrian.exceptGetD ({ctor_call}) w\n"));
+        Some(InvariantCtorBootstrap {
+            prelude,
+            total_assign: None,
+            fail_mode_ctor_call: Some(ctor_call),
+        })
     } else {
-        out.push_str(&format!("let w := {ctor_call}\n"));
+        Some(InvariantCtorBootstrap {
+            prelude,
+            total_assign: Some(format!("let w := {ctor_call}")),
+            fail_mode_ctor_call: None,
+        })
     }
-    Some(out)
 }
 
 /// Render a `let w : Cambrian.Generated.World := …` binding. Folds
@@ -3348,7 +4195,7 @@ fn format_init_world(entity: &Entity, init: &[(String, Expr)], ctx: &LeanExprCtx
     } else {
         let updates: Vec<String> = non_id_inits
             .iter()
-            .map(|(name, expr)| format!("{} := {}", name, gen_expr(expr, ctx)))
+            .map(|(name, expr)| super::spec_prefix::pin_fields(entity, name, expr, ctx))
             .collect();
         format!(
             "({{ {}.State.default with {} }})",
@@ -3363,6 +4210,26 @@ fn format_init_world(entity: &Entity, init: &[(String, Expr)], ctx: &LeanExprCtx
     )
 }
 
+/// `let w := …` writing the non-identity `init { … }` pins over the instance's
+/// state in `w`, after the constructor bootstrap. A map pin replaces the map,
+/// as Foundry's seeding does. `None` when nothing but identity is pinned.
+fn format_pins_over_world(entity: &Entity, init: &[(String, Expr)], ctx: &LeanExprCtx<'_>) -> Option<String> {
+    let updates: Vec<String> = init
+        .iter()
+        .filter(|(n, _)| !entity.members.iter().any(|m| m.is_identity && &m.name == n))
+        .map(|(name, expr)| super::spec_prefix::pin_fields(entity, name, expr, ctx))
+        .collect();
+    if updates.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "let w := Cambrian.Generated.World.with{} w inst ({{ {} with {} }})",
+        entity.name,
+        spec_state_var(entity),
+        updates.join(", "),
+    ))
+}
+
 /// The Lean-side expression that projects the active instance's
 /// `<E>.State` out of the world. Identical across `lean_test`,
 /// `lean_fuzz`, and `lean_invariant` so members lower against a
@@ -3374,5 +4241,58 @@ fn spec_state_var(entity: &Entity) -> String {
     )
 }
 
-#[allow(dead_code)]
-fn _silence_unused(_: &Param, _: &FuzzDecl) {}
+thread_local! {
+    /// Whether the invariant being emitted reaches a call outside the program,
+    /// so its `step` / `runTrace` / `stepValid` / `traceValid` take the host
+    /// (P9-3).
+    static INV_HOST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Starts an invariant: its machinery takes the host when `on`.
+fn set_inv_host(on: bool) {
+    INV_HOST.with(|h| h.set(on));
+}
+
+fn inv_host() -> bool {
+    INV_HOST.with(|h| h.get())
+}
+
+/// Threads the host through one of this module's own fragments (never a user
+/// expression): `def step (…` becomes `def step (host : Host) (…`, and a use
+/// `step w …` becomes `step host w …`, for the names below.
+fn hx(fragment: &str) -> String {
+    if !inv_host() {
+        return fragment.to_string();
+    }
+    const NAMES: [&str; 7] = ["runTrace", "traceValid", "stepValid", "stepSkipped", "stepReverted", "finalAcc", "step"];
+    let ident = |c: char| c.is_alphanumeric() || c == '_' || c == '.' || c == '\'' || c == '₀';
+    let mut out = String::with_capacity(fragment.len() + 16);
+    let mut i = 0;
+    let bytes = fragment;
+    while i < bytes.len() {
+        let rest = &bytes[i..];
+        let prev = bytes[..i].chars().next_back();
+        let hit = NAMES.iter().find(|n| {
+            rest.starts_with(**n)
+                && rest[n.len()..].starts_with(' ')
+                && !prev.is_some_and(ident)
+        });
+        match hit {
+            Some(n) => {
+                out.push_str(n);
+                if bytes[..i].ends_with("def ") {
+                    out.push_str(&format!(" (host : {})", super::host::HOST_TY));
+                } else {
+                    out.push_str(" host");
+                }
+                i += n.len();
+            }
+            None => {
+                let c = rest.chars().next().expect("non-empty");
+                out.push(c);
+                i += c.len_utf8();
+            }
+        }
+    }
+    out
+}

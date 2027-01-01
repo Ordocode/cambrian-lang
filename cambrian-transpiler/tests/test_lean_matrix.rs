@@ -97,7 +97,7 @@ fn cells() -> Vec<Cell> {
             "",
             "fThrowFor(items: Vec<u64>) => [ for x in items => [ if x > 0 => [ throw 7 ] ] ]",
         ),
-        expect: Expect::Faithful(&[".foldlM", "Cambrian.ThrowCode.ofNat 7"]),
+        expect: Expect::Faithful(&["for x in items do", "Cambrian.ThrowCode.ofNat 7"]),
     });
 
     // ---- ThrowCustom × if -------------------------------------------------
@@ -107,9 +107,8 @@ fn cells() -> Vec<Cell> {
             "    error TooSmall(x: u64);",
             "fThrowCustom(n: u64) => [ if n > 0 => [ throw TooSmall(n) ] ]",
         ),
-        // Stable, non-zero name-derived code + the `-- TooSmall` annotation,
-        // never the `ofNat 0` placeholder.
-        expect: Expect::Faithful(&["-- TooSmall"]),
+        // The declared error with its argument, never the `ofNat 0` placeholder.
+        expect: Expect::Faithful(&["Cambrian.ThrowCode.custom \"TooSmall\""]),
     });
 
     // ---- Emit × {top, if, for} (world-threaded) --------------------------
@@ -160,7 +159,7 @@ fn cells() -> Vec<Cell> {
     v.push(Cell {
         name: "return/top",
         program: program("", "fRet(n: u64) -> u64 => [ return(n) ]"),
-        expect: Expect::Faithful(&["(s, n)"]),
+        expect: Expect::Faithful(&["return (w, n)"]),
     });
     v.push(Cell {
         name: "return/if",
@@ -168,8 +167,7 @@ fn cells() -> Vec<Cell> {
             "",
             "fRetIf(n: u64) -> u64 => [ if n > 0 => [ return(n) ] else [ return(0) ] ]",
         ),
-        // The conditional-return must be lifted into a value-producing term.
-        expect: Expect::Faithful(&["if (n > ((0 : BitVec 64))) then (n) else ((0 : BitVec 64))"]),
+        expect: Expect::Faithful(&["if (n > (0 : BitVec 64)) then", "return (w, n)", "return (w, (0 : BitVec 64))"]),
     });
 
     // ---- Intentionally unsupported: gosh effect --------------------------
@@ -217,12 +215,19 @@ fn transpile(name: &str, program: &str) -> (PathBuf, String) {
     let cam = dir.join("input.cam");
     std::fs::write(&cam, program).expect("write cam");
     let out = dir.join("out");
+    // The oracles pin the BitVec lowering; single-file mode is `nat`.
+    let yaml = dir.join("project.yaml");
+    std::fs::write(
+        &yaml,
+        format!(
+            "name: cell\nsources: [input.cam]\noutput_dir: {}\ntarget: lean\nlean:\n  numerics: overflow-wrap\n",
+            out.display()
+        ),
+    )
+    .expect("write project.yaml");
     let result = Command::new(transpiler_bin())
-        .arg(&cam)
-        .arg("-o")
-        .arg(&out)
-        .arg("--target")
-        .arg("lean")
+        .arg("--project")
+        .arg(&yaml)
         .output()
         .expect("invoke transpiler");
     assert!(

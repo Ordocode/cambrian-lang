@@ -1,0 +1,59 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// C1 on Lean: the `evaluation_order.cam` probes with the failing operands
+// written in the route, so the Lean route printer lowers them. `1 / d` panics
+// 0x12 at `d = 0` and `(255 as u8) + e` panics 0x11 at `e > 0`, so a call
+// with both failing shows which operand ran first.
+
+record StrictPair { first: U256, second: U256 }
+enum StrictPayload { Pair(U256, U256) }
+
+entity StrictProbe {
+    routes {
+        #[factory_only]
+        constructor() => []
+        binary(d: U256, e: u8) -> U256 => [ return(1 / d + ((255 as u8) + e) as U256) ]
+        record_fields(d: U256, e: u8) -> U256 => [
+            let p = StrictPair { first: 1 / d, second: ((255 as u8) + e) as U256 };
+            return(p.first + p.second)
+        ]
+        tuple_slots(d: U256, e: u8) -> U256 => [
+            let (a, b) = (1 / d, ((255 as u8) + e) as U256);
+            return(a + b)
+        ]
+        payload(d: U256, e: u8) -> U256 => [
+            let v = StrictPayload::Pair(1 / d, ((255 as u8) + e) as U256);
+            let total = match v { StrictPayload::Pair(a, b) => a + b };
+            return(total)
+        ]
+        math(d: U256, e: u8) -> U256 => [ return(std::math::max(1 / d, ((255 as u8) + e) as U256)) ]
+        lazy_and(flag: bool, e: u8) -> bool => [ return(!(flag && ((255 as u8) + e) > 0)) ]
+        lazy_or(flag: bool, e: u8) -> bool => [ return(flag || ((255 as u8) + e) > 0) ]
+    }
+}
+
+entity IterationProbe {
+    routes {
+        #[factory_only]
+        constructor() => []
+        take_empty(xs: Vec<U256>, d: U256) -> U256 => [
+            return(xs.iter().take(1 / d).fold(0 as U256, |acc, x| acc + x))
+        ]
+        take_zero(d: U256) -> U256 => [
+            return(array(1 as U256).iter().map(|x| x + 1 / d).take(0).fold(0 as U256, |acc, x| acc + x))
+        ]
+        take_twice() -> U256 => [
+            return(array(1 as U256, 2 as U256, 3 as U256, 4 as U256).iter().take(3).take(2).fold(0 as U256, |acc, x| acc + x))
+        ]
+        take_filtered() -> U256 => [
+            return(array(1 as U256, 2 as U256, 3 as U256, 4 as U256).iter().take(2).filter(|x| x > 1).take(1).fold(0 as U256, |acc, x| acc + x))
+        ]
+        take_before_init(d: U256, e: u8) -> U256 => [
+            return(array(1 as U256).iter().take(1 / d).fold(((255 as u8) + e) as U256, |acc, x| acc + x))
+        ]
+        element_order(start: U256) -> U256 => [
+            return(array(1 as U256, 0 as U256).iter().map(|x| 1 / x).fold(start, |acc, y| acc + y))
+        ]
+    }
+}

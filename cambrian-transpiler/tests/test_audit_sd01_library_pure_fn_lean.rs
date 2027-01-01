@@ -3,6 +3,9 @@
 
 //! SD-01 — library-scoped `pure fn` must emit to `Cambrian.Generated.Pure` on Lean.
 
+#[path = "harness/tools.rs"]
+mod tools;
+use tools::has_lake;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -20,19 +23,8 @@ fn unique_out_dir() -> PathBuf {
 }
 
 fn transpiler_bin() -> PathBuf {
-    let mut path = std::env::current_exe().expect("current_exe");
-    path.pop();
-    path.pop();
-    path.push("cambrian-transpiler");
-    path
-}
-
-fn has_lake() -> bool {
-    Command::new("lake")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    // The test executable's own path is no guide: cargo 1.100 moved it.
+    PathBuf::from(env!("CARGO_BIN_EXE_cambrian-transpiler"))
 }
 
 const FIXTURE: &str = r#"
@@ -97,9 +89,11 @@ fn sd01_library_pure_fn_values_fold_lean_build() {
         pure.contains("def TokenSpec_sum_values"),
         "library pure fn must emit qualified symbol:\n{pure}"
     );
+    // P11b-6f: a map parameter's values are its keys' values, in the map's own
+    // key order (same form as `test_audit_sd01_pure_fn_values_fold_lean`).
     assert!(
-        pure.contains("AddressMap.values"),
-        "library body must lower values chain:\n{pure}"
+        pure.contains("((Cambrian.AddressMap.keys m).map (fun __k => (Cambrian.AddressMap.lookup m __k |>.get!)))"),
+        "library body must lower values chain via the map's keys:\n{pure}"
     );
 
     let routes = fs::read_to_string(out_dir.join("Cambrian/Generated/MapHostRoutes.lean"))

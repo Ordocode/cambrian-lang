@@ -61,7 +61,7 @@ fn lean_p4c_keys_evm_emits_ghost_keys_and_sync() {
         routes
     );
     assert!(
-        routes.contains("let ks := s.m_balances_keys"),
+        routes.contains("let ks := s₀.m_balances_keys"),
         "listKeys must lower keys().collect() to ghost list (P4c):\n{}",
         routes
     );
@@ -163,7 +163,77 @@ entity Nested {
         "nested let-bound HashMap methods must lower in fail-mode:\n{members}"
     );
     assert!(
-        members.contains("AddressMap.contains") && members.contains("AddressMap.insert"),
+        members.contains("AddressMap.keyExists") && members.contains("AddressMap.insert"),
         "inner.exists / inner.update must use AddressMap:\n{members}"
+    );
+}
+
+const KEYS_OPS_CAM: &str = r#"
+entity A {
+  routes {
+    init constructor(k: u64) => []
+    go(a: u64, b: u64) => []
+    bump(a: u64) => []
+    total() -> u64 => [ return(m.keys().fold(0, |acc, k| acc + m[k])) ]
+  }
+  m: HashMap<u64, u64> {
+    in constructor(k) => {}.insert(k, 1)
+    in go(a, b) => m.insert(a, 1).remove(b)
+    in bump(a) => { let j = a + 1; m.insert(j, 2) }
+  }
+}
+"#;
+
+#[test]
+fn lean_ghost_keys_follow_every_operation_of_a_transform() {
+    let routes = routes_file(KEYS_OPS_CAM, "A");
+    for line in [
+        "m_keys := (Cambrian.AddressMap.pushKeyIfNew [] k) }",
+        "m_keys := (Cambrian.AddressMap.removeKey (Cambrian.AddressMap.pushKeyIfNew s.m_keys a) b) }",
+        "m_keys := (let j := (a + 1)",
+    ] {
+        assert!(routes.contains(line), "missing `{line}`:\n{routes}");
+    }
+}
+
+/// P11b-6f: a route whose transforms fail (`overflow-panic` arithmetic) binds
+/// them in a `do` block; a map that keeps a key list must update it there too,
+/// or a later `m.keys()` fold misses the new key (it returned 0 for two puts).
+#[test]
+fn lean_monadic_transforms_update_the_key_list() {
+    let dir = std::env::temp_dir().join(format!("cam-lean-monadic-keys-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("k.cam"),
+        r#"
+entity K {
+    routes {
+        #[factory_only] constructor() => []
+        put(k: u64, v: u64) => []
+        view total() -> u64 => [ return(m.keys().fold(0 as u64, |acc, x| acc + m[x])) ]
+    }
+    m: HashMap<u64, u64> { in constructor() => {} in put(k, v) => m.insert(k, v) }
+    m_n: u64 { in constructor() => 0 in put(k, v) => m_n + v }
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("project.yaml"),
+        "name: k\ntarget: lean\noutput_dir: out\nsources:\n  - k.cam\nlean:\n  numerics: overflow-panic\n",
+    )
+    .unwrap();
+    let project = cambrian_transpiler::project::Project::load(&dir.join("project.yaml")).expect("load");
+    let routes = LeanBackend::default()
+        .gen_project(&project)
+        .into_iter()
+        .find(|(p, _)| p.ends_with("KRoutes.lean"))
+        .map(|(_, c)| c)
+        .expect("KRoutes.lean");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        routes.contains("pure { s with m_n := __m_n, m := __m, m_keys := (Cambrian.AddressMap.pushKeyIfNew s.m_keys k) })"),
+        "{routes}"
     );
 }

@@ -1,0 +1,28 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+record Transfer { recipient: address, amount: U256 }
+record Named { id: u64, label: String }
+
+pure fn transferData(t: Transfer) -> bytes {
+    evm::encodeCall(0xa9059cbb as u32, t)
+}
+
+entity Calls {
+    routes {
+        #[factory_only] constructor(o: address) => []
+        bare(sel: u32) => []
+        scalars(x: u64, y: i32, who: address, flag: bool) => []
+        transfer(t: Transfer) => []
+        named(n: Named, xs: Vec<u64>) => []
+        literal() => []
+    }
+    m_owner: address { in constructor(o) => o }
+    m_data: bytes {
+        in bare(sel) => evm::encodeCall(sel)
+        in scalars(x, y, who, flag) => evm::encodeCall(0x01020304 as u32, x, y, who, flag)
+        in transfer(t) => transferData(t)
+        in named(n, xs) => evm::encodeCall(0xdeadbeef as u32, n, xs, m_owner)
+        in literal() => evm::encodeCall(0x11223344, m_owner)
+    }
+}

@@ -1,0 +1,80 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Sources whose generated Foundry names collided on land before the
+// name-hygiene slice: test functions, a route spelled like a Solidity
+// keyword, constants of two entities in one invariant, and evaluation-order
+// temporaries of two predicates in one test.
+entity Named {
+    routes {
+        #[factory_only] constructor() => []
+        noop() => []
+    }
+    m_n: u64 { in noop() => m_n + 1 }
+}
+test "prefix" for Named {
+    call noop()
+    expect state { m_n: 1 }
+}
+test "pre fix" for Named {
+    call noop()
+    call noop()
+    expect state { m_n: 2 }
+}
+test "pre_fix" for Named {
+    call noop()
+    call noop()
+    call noop()
+    expect state { m_n: 3 }
+}
+
+entity Book {
+    routes {
+        #[factory_only] constructor() => []
+        default(n: u64) => []
+    }
+    m_d: u64 { in default(n) => n }
+}
+test "route named default" for Book {
+    call default(7)
+    expect state { m_d: 7 }
+}
+
+entity Left {
+    const LIMIT: u64 = 5
+    routes {
+        #[factory_only] constructor() => []
+        bump() where m_a < LIMIT : throw 1 => []
+    }
+    m_a: u64 { in bump() => m_a + 1 }
+}
+entity Right {
+    const LIMIT: u64 = 9
+    routes {
+        #[factory_only] constructor() => []
+        bump() where m_b < LIMIT : throw 1 => []
+    }
+    m_b: u64 { in bump() => m_b + 1 }
+}
+invariant "constants of two entities" for { l: Left, r: Right } {
+    action l.bump() {}
+    action r.bump() {}
+    check l.m_a <= 5
+    check r.m_b <= 9
+}
+
+entity Pool {
+    routes {
+        #[factory_only] constructor() => []
+        fill(a: U256, b: U256) => []
+        view quote(x: U256) -> U256 => [return(x)]
+    }
+    m_a: U256 { in fill(a, b) => a }
+    m_b: U256 { in fill(a, b) => b }
+}
+test "two hosted predicates" for Pool {
+    call fill(3, 4)
+    call quote(5)
+    expect (result + 2) * (m_a + m_b) > 35
+    expect (result + 1) * (m_a + m_b) > 35
+}

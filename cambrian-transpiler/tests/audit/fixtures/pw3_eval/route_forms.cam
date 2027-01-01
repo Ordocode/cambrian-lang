@@ -1,0 +1,78 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Route forms the checked IR selects since P11b-6c: macros (inlined, nested,
+// in a `where` and in a transform), a whole-body `{}` reset of a storage
+// `Vec`, `^m[k]` on a storage map, `*x` on a closure parameter, and library
+// functions and constants (called through the library, through `using`, and
+// read as `Lib.K` / `Lib::K`). The Lean oracle decides the EVM results of
+// `P11bRouteForms.t.sol`.
+
+library M {
+    const K: U256 = 7
+    pure fn add3(a: U256, b: U256, c: U256) -> U256 { add(add(a, b), c) }
+    pure fn add(a: U256, b: U256) -> U256 { a + b }
+}
+
+library N {
+    pure fn mul(a: u64, b: u64) -> u64 { a * b }
+}
+
+using M for U256;
+using N for u64;
+
+entity FormProbe {
+    routes {
+        #[factory_only]
+        constructor() => []
+        bump(x: u64)
+            where @inc(x) > 1 : throw 1
+        => [
+            let y = @twice(x);
+            if (y > 100) => [ throw 2 ]
+        ]
+        put(k: address, v: u64) => []
+        clear() => []
+        sum(xs: Vec<u64>) => []
+        lib(a: U256, b: U256, c: u64)
+            where M.add(a, M::K) > 7 : throw 3
+        => [
+            let z = M.add3(a, b, M.K);
+            if (z > 1000) => [ throw 4 ]
+        ]
+        view n() -> u64 => [ return(m_n) ]
+        view snap() -> u64 => [ return(m_snap) ]
+        view size() -> usize => [ return(m_xs.len()) ]
+        view total() -> u64 => [ return(m_sum) ]
+        view libs() -> U256 => [ return(m_x + m_y + m_z + (m_w as U256)) ]
+    }
+
+    macro inc(x: u64) -> u64 = { x + 1 }
+    macro twice(x: u64) -> u64 = { @inc(x) + @inc(x) + m_n }
+
+    m_n: u64 {
+        in constructor() => 0
+        in bump(x) => @inc(x) + @inc(m_n)
+    }
+    m_xs: Vec<u64> {
+        in constructor() => {}
+        in put(k, v) => m_xs.push(v)
+        in clear() => {}
+    }
+    m_map: HashMap<address, u64> {
+        in constructor() => {}
+        in put(k, v) => m_map.insert(k, v)
+    }
+    m_snap: u64 {
+        in constructor() => 0
+        in put(k, v) => ^m_map[k]
+    }
+    m_sum: u64 {
+        in constructor() => 0
+        in sum(xs) => xs.iter().filter(|x| *x > 2).fold(0, |a, x| a + *x)
+    }
+    m_x: U256 { in constructor() => 0 in lib(a, b, c) => M.add3(a, b, M.K) }
+    m_y: U256 { in constructor() => 0 in lib(a, b, c) => a.add(b) }
+    m_z: U256 { in constructor() => 0 in lib(a, b, c) => M::add(a, M::K) }
+    m_w: u64 { in constructor() => 0 in lib(a, b, c) => c.mul(c) }
+}

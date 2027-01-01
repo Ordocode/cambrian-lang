@@ -1,0 +1,36 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// An invariant `check` that queries a route which can fail (`held` sends to
+// `balanceOf`, which throws 73 on an empty balance) holds only when every
+// query it evaluates succeeds; `||` still short-circuits the query.
+entity Token {
+ routes {
+  #[factory_only] constructor()=>[]
+  set(amount:U256)=>[]
+  view balanceOf(owner:address)->U256 where m_credit>0:throw 73=>[return(m_credit)]
+  view current()->U256=>[return(m_credit)]
+ }
+ m_credit:U256 {in constructor()=>7 in set(amount)=>amount}
+}
+
+entity Vault {
+ routes {
+  #[factory_only] constructor()=>[]
+  view held()->U256=>[
+   read:[var balance=balanceOf(sys::address) ~> Token.address();]
+   done:[return(balance)]
+  ]
+ }
+ m_token:Address<Token> {in constructor()=>Token.address()}
+}
+
+invariant "world view agrees with token" #[runs(16)] #[depth(8)] for {vault:Vault,tok:Token} {
+ action tok.set(amount:U256) {bound amount in 0..1000}
+ check vault.held()==tok.current()
+}
+
+invariant "short circuit" for {vault:Vault,tok:Token} {
+ action tok.set(amount:U256) {bound amount in 0..1000}
+ check true || vault.held()==0
+}

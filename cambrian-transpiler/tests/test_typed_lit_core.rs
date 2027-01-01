@@ -60,8 +60,8 @@ fn typed_lit_cast_u256_literal_not_address_wrap() {
         "U256 cast must not wrap address(): {sol}"
     );
     assert!(
-        sol.contains("uint256(1)") || sol.contains("return uint256(1)"),
-        "expected plain uint256(1): {sol}"
+        sol.contains("return 1;"),
+        "expected the literal folded to uint256: {sol}"
     );
 }
 
@@ -77,8 +77,8 @@ fn typed_lit_entity_const_address_wraps_zero() {
     "#,
     );
     assert!(
-        sol.contains("address public constant ZERO = address(uint160"),
-        "address entity const must wrap hex literal: {sol}"
+        sol.contains("address public constant ZERO = address(0)"),
+        "address entity const must convert the literal to an address: {sol}"
     );
     assert!(
         !sol.contains("address public constant ZERO = 0"),

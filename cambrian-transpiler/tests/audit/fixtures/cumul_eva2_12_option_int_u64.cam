@@ -1,0 +1,17 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// PoC EVA2-12: Option<u64> member storage must emit Option_uint64 (not uint256 width).
+
+entity OptU64 {
+    routes {
+        #[factory_only]
+        constructor() => []
+        store(opt: Option<u64>) => []
+    }
+
+    m_opt: Option<u64> {
+        in constructor() => none
+        in store(opt) => opt
+    }
+}

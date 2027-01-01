@@ -1,0 +1,19 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// PoC EVA2-10: non-exhaustive match must not default missing arms to 0.
+enum Tag { A, B }
+
+entity MatchZero {
+    routes {
+        #[factory_only]
+        constructor() => []
+
+        classify(t: Tag) -> U256 => [
+            let r = match t {
+                A => 1,
+            };
+            return(r)
+        ]
+    }
+}

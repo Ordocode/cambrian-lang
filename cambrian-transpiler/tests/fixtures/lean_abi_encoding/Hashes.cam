@@ -1,0 +1,35 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+record Pair { a: u64, b: address }
+record Named { id: u64, label: String }
+enum Kind { Small, Large }
+
+entity Hashes {
+    routes {
+        #[factory_only] constructor(o: address) => []
+        scalars(x: u64, y: i32, who: address, name: String, raw: bytes32, flag: bool) => []
+        one(x: u64) => []
+        packed(x: u64, y: i32, who: address, flag: bool) => []
+        separator(a: U256, b: U256) => []
+        literals(x: u64) => []
+        pair(p: Pair) => []
+        named(n: Named, x: u64) => []
+        list(xs: Vec<u64>, names: Vec<String>) => []
+        kind(k: Kind, x: u64) => []
+        via_let(x: u64) => []
+    }
+    m_owner: address { in constructor(o) => o }
+    m_h: U256 {
+        in scalars(x, y, who, name, raw, flag) => hashOf(x, y, who, name, raw, flag)
+        in one(x) => evm::keccak256(x)
+        in packed(x, y, who, flag) => evm::keccak256Packed(x, y, who, flag)
+        in separator(a, b) => evm::keccak256Packed(b"\x19\x01", a, b)
+        in literals(x) => hashOf(x, 7, "ok", x + 1)
+        in pair(p) => hashOf(p, m_owner)
+        in named(n, x) => hashOf(n, x)
+        in list(xs, names) => hashOf(xs, names)
+        in kind(k, x) => hashOf(k, x)
+        in via_let(x) => { let k = x + 1; hashOf(k, m_owner) }
+    }
+}

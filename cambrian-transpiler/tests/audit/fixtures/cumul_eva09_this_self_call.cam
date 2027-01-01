@@ -1,0 +1,19 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// PoC EVA-09: external self-call via this.X changes msg.sender (codegen inspect).
+entity SelfCall {
+    routes {
+        #[factory_only]
+        constructor() => []
+        outer() => [
+            inner() ~> SelfCall.address()
+        ]
+        private inner() => []
+    }
+
+    m_seen: address {
+        in constructor() => 0x0000000000000000000000000000000000000000 as address
+        in inner() => msg::sender as address
+    }
+}

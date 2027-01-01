@@ -1,0 +1,19 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+entity Ledger {
+    routes {
+        #[factory_only] constructor() => []
+        tick() => []
+        set(key:U256,value:U256) => []
+        view read(key:U256) -> U256 => [return(m_values[key])]
+        view flagged(key:u64) -> bool => [return(m_flags[key])]
+    }
+    m_values:HashMap<U256,U256> {in constructor()=>{} in set(key,value)=>m_values.update(key,value)}
+    m_flags:HashMap<u64,bool> {in constructor()=>{}}
+}
+
+test "seed retains authored false condition" for Ledger with {m_flags:{7=>hashOf(sys::chainid,123 as U256)==0}} {
+ call flagged(7)
+ expect return false
+}

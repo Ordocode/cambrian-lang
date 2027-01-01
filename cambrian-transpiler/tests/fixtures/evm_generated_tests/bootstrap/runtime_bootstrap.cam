@@ -1,0 +1,23 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+entity Mixed {
+    identity m_id: u64
+    routes {
+        #[factory_only]
+        constructor(seed: u64) => []
+        view read() -> u64 => [return(m_value)]
+    }
+    m_value: u64 { in constructor(seed) => seed }
+}
+
+test "implicit subject keeps default arguments" for Mixed {
+    call read()
+    expect return 0
+}
+
+property "property owns its constructor arguments" (seed: u64) for Mixed {
+    call constructor(seed)
+    call read()
+    expect return seed
+}

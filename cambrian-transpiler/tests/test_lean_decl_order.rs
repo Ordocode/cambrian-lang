@@ -10,6 +10,9 @@
 //! a tuple. The EVM target is indifferent to both, so nothing upstream of
 //! `lake build` noticed.
 
+#[path = "harness/tools.rs"]
+mod tools;
+
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,7 +32,8 @@ fn tempdir(stem: &str) -> PathBuf {
     dir
 }
 
-fn transpile_lean(stem: &str, source: &str) -> String {
+/// Transpile `source` in single-file mode; returns the output folder.
+fn transpile_lean_dir(stem: &str, source: &str) -> PathBuf {
     let dir = tempdir(stem);
     let cam = dir.join("input.cam");
     std::fs::write(&cam, source).expect("write cam");
@@ -48,9 +52,12 @@ fn transpile_lean(stem: &str, source: &str) -> String {
         String::from_utf8_lossy(&result.stdout),
         String::from_utf8_lossy(&result.stderr),
     );
+    out
+}
 
+fn transpile_lean(stem: &str, source: &str) -> String {
     let mut text = String::new();
-    let mut stack = vec![out];
+    let mut stack = vec![transpile_lean_dir(stem, source)];
     while let Some(d) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(&d) else {
             continue;
@@ -145,6 +152,74 @@ entity Probe {
     assert!(
         text.contains(").2"),
         "second component must lower to `.2`:\n{text}"
+    );
+}
+
+/// A type that names a sibling through an alias follows that sibling: the
+/// Lean lowering inlines aliases, so the reference is a direct one there.
+#[test]
+fn types_follow_siblings_named_through_an_alias() {
+    let decls = "\
+type Alias = Chained
+type Chained = Row
+type Rows = Vec<Alias>
+type Mode = Kind
+record Wrap { r: Alias }
+record Many { rs: Rows, w: Wrap }
+enum Choice { One(Alias), Other(Mode), Neither }
+record Row { a: u8, k: Mode }
+enum Kind { A, B }
+";
+    let order = [
+        ("structure Row where", "structure Wrap where"),
+        ("structure Row where", "structure Many where"),
+        ("structure Wrap where", "structure Many where"),
+        ("structure Row where", "inductive Choice where"),
+        ("inductive Kind where", "structure Row where"),
+        ("inductive Kind where", "inductive Choice where"),
+    ];
+    let rest = "routes { constructor() => [] }\n m_n: u64 { in constructor() => 0 }";
+    for (scope, module, source) in [
+        ("program", "Pure", format!("{decls}\nentity Host {{\n{rest}\n}}\n")),
+        ("entity", "Host", format!("entity Host {{\n{decls}\n{rest}\n}}\n")),
+    ] {
+        let out = transpile_lean_dir(&format!("alias-order-{scope}"), &source);
+        let text = std::fs::read_to_string(out.join(format!("Cambrian/Generated/{module}.lean"))).expect("read module");
+        for (first, second) in order {
+            assert!(
+                line_of(&text, first) < line_of(&text, second),
+                "{scope} scope: {first:?} must precede {second:?}:\n{text}"
+            );
+        }
+        lake_build_if_enabled(&out);
+    }
+}
+
+/// The event/error carriers fixture declares `type Decision = Outcome` and
+/// uses it in a record; records are listed before enums.
+#[test]
+fn event_error_carriers_build_on_lean() {
+    let source = include_str!("fixtures/event-error-abi-carriers.cam");
+    let out = transpile_lean_dir("event-error-carriers", source);
+    let pure_text = std::fs::read_to_string(out.join("Cambrian/Generated/Pure.lean")).expect("read Pure.lean");
+    assert!(
+        line_of(&pure_text, "inductive Outcome where") < line_of(&pure_text, "structure Report where"),
+        "{pure_text}"
+    );
+    lake_build_if_enabled(&out);
+}
+
+fn lake_build_if_enabled(out: &std::path::Path) {
+    if !tools::env_flag("CAMBRIAN_TEST_LEAN_BUILD") || !tools::has_lake() {
+        eprintln!("skipping the lake leg: set CAMBRIAN_TEST_LEAN_BUILD=1 with lake on PATH");
+        return;
+    }
+    let build = Command::new("lake").arg("build").current_dir(out).output().expect("run lake");
+    assert!(
+        build.status.success(),
+        "lake build failed:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
     );
 }
 
@@ -247,4 +322,49 @@ property \"P1 StaleResult\" for Probe {
         text.contains("_result_1 = 7"),
         "peer-call expectation must bind its own result slot:\n{text}"
     );
+}
+
+/// An alias of an entity-local record or enum follows the declaration; an
+/// alias that names no local type keeps its place before the types.
+#[test]
+fn local_type_alias_follows_the_type_it_names() {
+    let source = r#"
+entity Host {
+    record Row { a: u8 }
+    enum Kind { A, B }
+    type Plain = u64
+    type Alias = Row
+    type Chained = Alias
+    type Rows = Vec<Chained>
+    type Mode = Kind
+    routes {
+        constructor() => []
+        view rows(x: Rows) -> Rows => [ return(x) ]
+        view mode(x: Mode) -> Plain => [ return(3) ]
+    }
+    m_n: u64 { in constructor() => 0 }
+}
+"#;
+    let out = transpile_lean_dir("local-alias", source);
+    let host = std::fs::read_to_string(out.join("Cambrian/Generated/Host.lean")).expect("read Host.lean");
+    let (row, kind) = (line_of(&host, "structure Row where"), line_of(&host, "inductive Kind where"));
+    assert!(line_of(&host, "abbrev Plain : Type := Nat") < row, "{host}");
+    for alias in ["Alias : Type := Host.Row", "Chained : Type := Host.Row", "Rows : Type := List (Host.Row)"] {
+        assert!(line_of(&host, &format!("abbrev {alias}")) > row, "{alias}:\n{host}");
+    }
+    assert!(line_of(&host, "abbrev Mode : Type := Host.Kind") > kind, "{host}");
+    lake_build_if_enabled(&out);
+}
+
+/// The record-field companions fixture declares `type Input = Row` in `Scoped`.
+#[test]
+fn record_field_companions_build_on_lean() {
+    let source = include_str!("fixtures/solidity-record-field-hygiene/companions.cam");
+    let out = transpile_lean_dir("record-field-companions", source);
+    let scoped = std::fs::read_to_string(out.join("Cambrian/Generated/Scoped.lean")).expect("read Scoped.lean");
+    assert!(
+        line_of(&scoped, "abbrev Input : Type := Scoped.Row") > line_of(&scoped, "structure Row where"),
+        "{scoped}"
+    );
+    lake_build_if_enabled(&out);
 }

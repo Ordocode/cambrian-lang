@@ -8,6 +8,7 @@
 #[path = "harness/mod.rs"]
 mod harness;
 
+use harness::tools::has_forge;
 use std::path::{Path, PathBuf};
 
 use harness::factory_oracle::{assert_factory_setup, extract_setup_sol};
@@ -31,14 +32,6 @@ fn unique_out(tag: &str) -> PathBuf {
         std::process::id(),
         n
     ))
-}
-
-fn has_forge() -> bool {
-    Command::new("forge")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
 }
 
 fn transpile_evm_files(yaml_name: &str) -> std::collections::HashMap<String, String> {
@@ -67,16 +60,8 @@ fn ensure_forge_std(out_dir: &Path) {
     if out_dir.join("lib/forge-std").is_dir() {
         return;
     }
-    let _ = Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(out_dir)
-        .status();
-    let status = Command::new("forge")
-        .args(["install", "foundry-rs/forge-std"])
-        .current_dir(out_dir)
-        .status()
-        .expect("forge install");
-    assert!(status.success(), "forge install forge-std failed");
+    cambrian_transpiler::codegen::evm_test_codegen::install_forge_std(out_dir)
+        .unwrap_or_else(|e| panic!("{e}"));
 }
 
 #[test]
@@ -92,6 +77,14 @@ fn smafd_canonical_catalog_lowers_to_foundry() {
     assert!(
         sol.contains("test_PROP_RHT_001_ConstructorInitialMint"),
         "catalog property must desugar to Foundry test: missing PROP-RHT-001"
+    );
+    assert!(
+        sol.contains("test_PROP_RHT_M01_RegistryPointsAtToken"),
+        "cross-entity catalog must lower on EVM (Phase 6): missing PROP-RHT-M01"
+    );
+    assert!(
+        sol.contains("vm.stopPrank();\n        _peer_reg = RhtRegistry("),
+        "deploy peer must sandwich prank before factory deploy (U8): {sol}"
     );
     assert!(
         sol.contains("private constant INITIAL_SUPPLY ="),
@@ -200,9 +193,81 @@ fn smafd_canonical_forge_all_green() {
         forge.status.success(),
         "smafd_canonical forge suite must be all green:\n{log}"
     );
+    let passed: usize = log
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("Suite result: ok. "))
+        .filter_map(|l| l.split_once(" passed").and_then(|(n, _)| n.parse::<usize>().ok()))
+        .sum();
+    assert_eq!(
+        passed, 45,
+        "canonical forge suite: 41 RehearsalToken + 2 INV_RHT_M01 + CP_001 + CP_002:\n{log}"
+    );
+}
+
+#[test]
+fn smafd_canonical_multi_entity_invariant_handler_first() {
+    let files = transpile_evm_files("project.evm.yaml");
+    let inv_sol = files
+        .get("test/Invariant_INV_RHT_M01_token_supply_and_registry_pointer_stable.t.sol")
+        .expect("INV-RHT-M01 multi-entity invariant Foundry artifact");
     assert!(
-        log.contains("38 passed") || log.contains("39 passed") || log.contains("tests passed"),
-        "expected canonical forge suite (38+ tests) all green:\n{log}"
+        inv_sol.contains("Handler_INV_RHT_M01_token_supply_and_registry_pointer_stable"),
+        "multi-entity invariant must use handler-first harness (U4-4c): {inv_sol}"
+    );
+    assert!(
+        inv_sol.contains("RehearsalToken") && inv_sol.contains("RhtRegistry"),
+        "multi-entity invariant must wire both entities: {inv_sol}"
+    );
+    assert!(
+        inv_sol.contains("deployRhtRegistry(") && inv_sol.contains("deployRehearsalToken("),
+        "multi-entity invariant setUp must factory-deploy both peers: {inv_sol}"
+    );
+}
+
+fn extract_public_test_function(sol: &str, fn_base: &str) -> String {
+    let needle = format!("function {}() public", fn_base);
+    sol.split(&needle)
+        .nth(1)
+        .and_then(|s| s.split("function ").next())
+        .unwrap_or("")
+        .to_string()
+}
+
+#[test]
+fn smafd_canonical_evm_factory_unauthorized_not_vacuous() {
+    let files = transpile_evm_files("project.evm.yaml");
+    let sol = files
+        .get("test/RehearsalToken.t.sol")
+        .expect("RehearsalToken.t.sol");
+    let body = extract_public_test_function(sol, "test_factory_guard_unauthorized_token_deploy");
+    assert!(
+        body.contains("vm.expectRevert") && body.contains("throw(90001)"),
+        "factory unauthorized must bind expectRevert to platform 90001: {body}"
+    );
+    assert!(
+        body.contains("deployRehearsalToken("),
+        "factory unauthorized must attempt factory deploy under attacker prank: {body}"
+    );
+}
+
+#[test]
+fn smafd_canonical_evm_already_initialized_not_vacuous() {
+    let files = transpile_evm_files("project.evm.yaml");
+    let sol = files
+        .get("test/RehearsalToken.t.sol")
+        .expect("RehearsalToken.t.sol");
+    let body = extract_public_test_function(sol, "test_re_init_constructor_rejected");
+    assert!(
+        body.contains("vm.expectRevert") && body.contains("throw(90004)"),
+        "re-init must expect platform AlreadyInitialized (90004): {body}"
+    );
+    assert!(
+        body.contains(".initialize("),
+        "re-init on hoisted instance must call initialize(), not redeploy: {body}"
+    );
+    assert!(
+        !body.contains("deployRehearsalToken("),
+        "re-init must not factory-redeploy (wrong revert / CREATE2): {body}"
     );
 }
 

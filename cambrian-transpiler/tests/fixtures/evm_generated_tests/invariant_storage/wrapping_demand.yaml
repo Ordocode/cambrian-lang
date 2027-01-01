@@ -1,0 +1,8 @@
+# Copyright (C) 2025-2026 The Cambrian Authors
+# SPDX-License-Identifier: GPL-3.0-only
+
+name: wrapping_demand
+target: evm
+deterministic_addresses: true
+sources: [wrapping_demand.cam]
+output_dir: out_wrapping_demand

@@ -14,6 +14,9 @@
 //!
 //! See [docs/plans/phase-n-harness.md](../../docs/plans/phase-n-harness.md).
 
+#[path = "harness/tools.rs"]
+mod tools;
+use tools::has_lake;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -51,14 +54,6 @@ fn audit_root() -> PathBuf {
 
 fn lean_build_enabled() -> bool {
     std::env::var("CAMBRIAN_TEST_LEAN_BUILD").as_deref() == Ok("1")
-}
-
-fn has_lake() -> bool {
-    Command::new("lake")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
 }
 
 fn unique_out_dir(tag: &str) -> PathBuf {

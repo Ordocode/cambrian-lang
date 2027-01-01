@@ -18,22 +18,23 @@ re-uses these Cambrian features:
 - **`enum` + `match`** for proposal/operation state machines.
 - **`hashOf(...)`** instead of inline `keccak256(abi.encode(...))`.
 - **EVM `var` capture across phases** for synchronous return values
-  (e.g. reading `getVotes(msg::sender)` from the token before tallying
+  (e.g. reading `getPastVotes(...)` from the token before tallying
   in `castVote`), with **per-phase `where` clauses** gating later phases
   on captured values.
 
 ## Entities (3 + 1 sink)
 
 - **`ERC20Votes`** — singleton (no `identity`). Member-centric state:
-  `m_balances`, `m_votes`, `m_delegates`, `m_total_supply`. Voting power
-  is recomputed in `m_votes`'s `in transfer / in delegate / in mint / in burn`
+  `m_balances`, `m_delegates`, `m_total_supply`, and the voting power as
+  checkpoints in `m_checkpoints` / `m_checkpoint_count`. They are written in
+  the `in transfer / in delegate / in mint / in burn`
   clauses — no `_beforeTokenTransfer` hook indirection.
 - **`TimelockController`** — singleton. v1 simplifies OZ's role mapping
   to single role-holders: `m_proposer: address`, `m_executor: address`,
   `m_canceller: address`, gated via `from` clauses. Operation id via
   `hashOf(target, value, data, predecessor, salt)`. Operation lifecycle
-  as `enum OpState { Unset, Pending, Ready, Done, Cancelled }` with
-  `match` over `m_op_state[id]`. Multi-holder roles are **out of scope**
+  as `enum OpState { Unset, Pending, Done, Cancelled }`; `execute` requires
+  `Pending`, an elapsed `m_op_timestamp[id]` and a `Done` predecessor. Multi-holder roles are **out of scope**
   for v1 (would require `from`-chain over `Vec<address>`).
 - **`Governor`** — singleton. `m_token: Address<ERC20Votes>` and
   `m_timelock: Address<TimelockController>` initialised in member
@@ -42,12 +43,14 @@ re-uses these Cambrian features:
   driven by `match` in a `view state(id)` route. `proposalId` via
   `hashOf(target, value, data, descriptionHash)`.
   - **`castVote` is a 2-phase route**: phase `read:` captures
-    `var weight = getVotes(msg::sender) ~> m_token`; phase
+    `var weight = getPastVotes(msg::sender, snapshot) ~> m_token`; phase
     `tally where weight > 0 : throw 100 : [...]` consumes `weight` in
     the `m_for`/`m_against` transforms tagged `tally:`.
-  - All other routes (`queue`, `execute`, `state`) stay unphased; the
-    EVM SSTORE-before-CALL guarantee preserves the
-    checks-effects-interactions pattern.
+  - **`queue` is a 2-phase route** too: `read:` captures the timelock's
+    `minDelay()`, `submit:` records `Queued` and schedules.
+  - All other routes (`execute`, `state`) stay unphased; the EVM
+    SSTORE-before-CALL order, together with the state guards in `where`,
+    preserves the checks-effects-interactions pattern.
 - **`CounterTarget`** *(plain Solidity, in `ref/target/`)* — trivial sink
   contract that the executed proposal calls into. Mirrors the role of
   `UpdateZeroContract.sol` in the accumulator example. Copied into
@@ -70,7 +73,7 @@ The EVM backend auto-emits `CambrianFactory.sol`, providing
 | Forge `script/` wires three contracts | Auto `CambrianFactory.deployX()` | Auto-factory |
 | `keccak256(abi.encode(...))` for `proposalId` | `hashOf(target, value, data, descriptionHash)` | `hashOf` builtin |
 | `function state(id)` with `if/else if` | `enum ProposalState` + `match` | EVM enum+match |
-| `_beforeTokenTransfer` hook + checkpoint update | `m_votes: HashMap<...> { in transfer(...) => ...; in delegate(...) => ...}` | Member-centric state |
+| `_beforeTokenTransfer` hook + checkpoint update | `m_checkpoints: HashMap<...> { in transfer(...) => ...; in delegate(...) => ...}` | Member-centric state |
 | `try targetContract.call{value:v}(data)` | `~> m_timelock with { value: v, data: ... }` | EVM named send |
 | `emit ProposalCreated(...)` | If unsupported, scope-cut | Out-of-scope candidate |
 

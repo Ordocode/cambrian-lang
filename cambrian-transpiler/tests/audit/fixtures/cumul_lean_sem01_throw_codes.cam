@@ -1,0 +1,15 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// PoC LEAN-SEM-01: underfund raw transfer uses ThrowCode 90 (WorldState.call uses 0x01).
+entity Wallet {
+    routes {
+        #[factory_only]
+        constructor() => []
+        sendTooMuch(recipient: address) => [
+            ~> recipient with { value: 1000 }
+        ]
+    }
+
+    m_balance: u128 { in constructor() => 100 }
+}

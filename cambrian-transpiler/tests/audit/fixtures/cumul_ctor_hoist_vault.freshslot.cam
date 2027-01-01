@@ -1,0 +1,14 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// A first ctor call expecting a user throw needs a fresh CREATE2 slot, so the
+// suite must not hoist the shared ctor into `setUp` (the redeploy would revert
+// without data before the constructor's `where`). Mirrors stdlib/vault
+// "a vault below the floor cannot be built".
+test "zero cap cannot be built" for Vault {
+    let admin: address = 0x0000000000000000000000000000000000000000000000000000000000000a01
+    let treasury: address = 0x0000000000000000000000000000000000000000000000000000000000000a02
+
+    call constructor(admin, treasury, 0)
+    expect throw 7
+}

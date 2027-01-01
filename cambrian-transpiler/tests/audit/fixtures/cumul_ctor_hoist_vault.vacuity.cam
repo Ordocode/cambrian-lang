@@ -1,0 +1,13 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// CI-D-004 follow-up (codegen only): a body's first ctor call is its
+// bootstrap, so `expect throw platform::AlreadyInitialized` on it must emit a
+// reverting attempt (and fail in forge), never an empty body.
+test "first init expects already initialized" for Vault {
+    let admin: address = 0x0000000000000000000000000000000000000000000000000000000000000a01
+    let treasury: address = 0x0000000000000000000000000000000000000000000000000000000000000a02
+
+    call constructor(admin, treasury, 100)
+    expect throw platform::AlreadyInitialized
+}

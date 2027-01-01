@@ -113,8 +113,8 @@ entity PaymentChannel {
 
     m_challenge_deadline: u64 {
         in constructor(_, _) => 0
-        in challenge(_, _, _) => msg::timestamp + 3_600
-        in disputeChallenge(_, _, _) => msg::timestamp + 3_600
+        in challenge(_, _, _) => msg::timestamp as u64 + 3_600
+        in disputeChallenge(_, _, _) => msg::timestamp as u64 + 3_600
     }
 
     m_challenger: address {

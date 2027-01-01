@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 //! Shared helpers for the examples audit harnesses: workspace paths, timed
-//! command execution, and release-binary project transpilation. Included via
+//! command execution, and project transpilation. Included via
 //! `#[path]` by the per-suite test binaries.
 
 #![allow(dead_code)]
@@ -87,43 +87,14 @@ pub fn transpile_project_with(
     timeout_secs: u64,
 ) -> Result<(String, u128), String> {
     let project = workspace.join(project_rel);
-    let release_bin = workspace.join("target/release/cambrian-transpiler");
-    let (output, ms) = if release_bin.is_file() {
-        run_timed_secs(
-            {
-                let mut cmd = Command::new(&release_bin);
-                cmd.arg("--project")
-                    .arg(&project)
-                    .args(extra_args)
-                    .current_dir(workspace);
-                cmd
-            },
-            "cambrian-transpiler",
-            timeout_secs,
-        )
-    } else {
-        run_timed_secs(
-            {
-                let mut cmd = Command::new("cargo");
-                cmd.args([
-                    "run",
-                    "-p",
-                    "cambrian-transpiler",
-                    "--bin",
-                    "cambrian-transpiler",
-                    "--release",
-                    "--",
-                    "--project",
-                ])
-                .arg(&project)
-                .args(extra_args)
-                .current_dir(workspace);
-                cmd
-            },
-            "cargo run cambrian-transpiler",
-            timeout_secs,
-        )
-    };
+    // The binary under test. Building one here would run a compile against the
+    // command's time limit, and `target/release` may hold an older one.
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cambrian-transpiler"));
+    cmd.arg("--project")
+        .arg(&project)
+        .args(extra_args)
+        .current_dir(workspace);
+    let (output, ms) = run_timed_secs(cmd, "cambrian-transpiler", timeout_secs);
     let combined = format!("wall_ms={ms}\n{}", combined_output(&output));
     if output.status.success() {
         Ok((combined, ms))

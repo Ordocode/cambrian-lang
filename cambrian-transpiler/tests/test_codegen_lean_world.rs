@@ -18,6 +18,9 @@
 //!    new self-call + multi-instance fixtures), gated on
 //!    `CAMBRIAN_TEST_LEAN_BUILD=1`.
 
+#[path = "harness/tools.rs"]
+mod tools;
+use tools::has_lake as lake_available;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -46,6 +49,16 @@ fn extras_for(source: &str, entity: &str) -> std::collections::HashMap<String, S
         .collect()
 }
 
+/// The BitVec lowering (`overflow-wrap`); single-file mode defaults to `nat`.
+fn extras_for_bitvec(source: &str, entity: &str) -> std::collections::HashMap<String, String> {
+    let backend = LeanBackend { single_file_nat: false, ..LeanBackend::default() };
+    let program = parse(source);
+    backend
+        .extra_files(&program, entity)
+        .into_iter()
+        .collect()
+}
+
 fn tempdir(stem: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "cambrian-lean-p3-{}-{}",
@@ -65,14 +78,6 @@ fn transpiler_bin() -> PathBuf {
     // not exist. The failure reads as "No such file or directory" from the
     // spawn, which names neither the binary nor the layout.
     PathBuf::from(env!("CARGO_BIN_EXE_cambrian-transpiler"))
-}
-
-fn lake_available() -> bool {
-    Command::new("lake")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
 }
 
 /// Transpile one or more `.cam` paths (merged program) and run `lake build`.
@@ -370,7 +375,7 @@ fn lean_p3_address_multi_instance_salt_uses_identity_fields() {
 
 #[test]
 fn lean_p3_route_entrypoints_take_world_and_identity() {
-    let extras = extras_for(COUNTER_CAM, "Counter");
+    let extras = extras_for_bitvec(COUNTER_CAM, "Counter");
     let routes = extras
         .get("Cambrian/Generated/CounterRoutes.lean")
         .expect("CounterRoutes.lean must be in extra_files");
@@ -418,29 +423,20 @@ entity Acct {
 
 #[test]
 fn lean_design_b_emits_pre_and_isok_iff() {
-    let extras = extras_for(PRE_FIXTURE, "Acct");
+    let extras = extras_for_bitvec(PRE_FIXTURE, "Acct");
     let routes = extras
         .get("Cambrian/Generated/AcctRoutes.lean")
         .expect("AcctRoutes.lean must be in extra_files");
 
-    // Flat route: guard-level `Pre` (`_pre_<i> … = true`) + a `simp`-proved
-    // `isOk_iff`.
+    // A printed route takes the abstract `Pre := isOk = true` with `Iff.rfl`.
     assert!(
-        routes.contains("def deposit.Pre (w : Cambrian.Generated.World) (inst : Acct.Identity) (ctx : Cambrian.MsgCtx) (amount : BitVec 128) : Prop :="),
+        routes.contains("def deposit.Pre (w : Cambrian.Generated.World) (inst : Acct.Identity) (ctx : Cambrian.MsgCtx) (amount : BitVec 128) : Prop :=\n  (deposit w inst ctx amount).isOk = true"),
         "deposit.Pre must be emitted with the route's binder list:\n{}",
         routes
     );
     assert!(
-        routes.contains("Acct.Local.deposit_pre_0 s ctx inst amount = true"),
-        "deposit.Pre must conjoin its Local `_pre_<i>` guard in `= true` form:\n{}",
-        routes
-    );
-    assert!(
-        routes.contains("theorem deposit_isOk_iff")
-            && routes.contains(
-                "simp [cambrian_route_simp, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq]"
-            ),
-        "deposit_isOk_iff must be discharged by the route simp set + bridge lemmas:\n{}",
+        routes.contains("↔ deposit.Pre w inst ctx amount := Iff.rfl"),
+        "deposit_isOk_iff must be Iff.rfl:\n{}",
         routes
     );
     assert!(
@@ -449,7 +445,7 @@ fn lean_design_b_emits_pre_and_isok_iff() {
         routes
     );
 
-    // Phased route: abstract `Pre := isOk = true` fallback with `Iff.rfl`.
+    // Phased route: the same abstract form.
     assert!(
         routes.contains("def process.Pre")
             && routes.contains("(process w inst ctx amount).isOk = true"),
@@ -670,7 +666,7 @@ invariant "sums stay nonneg" for { v: Vault, t: Treasury } {
 
 #[test]
 fn lean_multi_invariant_uses_executable_match_shape() {
-    let extras = extras_for(MULTI_INVARIANT_CAM, "Vault");
+    let extras = extras_for_bitvec(MULTI_INVARIANT_CAM, "Vault");
     let spec = extras
         .get("Cambrian/Generated/VaultSpec.lean")
         .expect("VaultSpec.lean must be in extra_files");
@@ -718,7 +714,7 @@ fn lean_p3_send_self_call_lowers_to_routes_call() {
         routes
     );
     assert!(
-        routes.contains("let id' : Ping.Identity := {}"),
+        routes.contains("let id' : Ping.Identity := Ping.Identity.mk"),
         "P3.8: singleton self-target builds the empty Identity:\n{}",
         routes
     );
@@ -823,7 +819,7 @@ entity Caller {
 }
 
 #[test]
-fn lean_p3_l10_warns_on_invariants_touching_sending_routes() {
+fn lean_p3_l10_is_retired_for_invariants_touching_sending_routes() {
     use cambrian_transpiler::validate::{check_lean_target_compat, Severity};
     let prog = parse(
         r#"
@@ -851,11 +847,10 @@ invariant "kick-bounded" for Ping {
 "#,
     );
     let diags = check_lean_target_compat(&prog);
+    // L10 is retired (P9-3): the in-program send runs its real route.
     assert!(
-        diags
-            .iter()
-            .any(|d| d.code == "L10" && matches!(d.severity, Severity::Warning)),
-        "expected an L10 warning for an invariant whose action routes contain sends: {:?}",
+        !diags.iter().any(|d| d.code == "L10" && matches!(d.severity, Severity::Warning)),
+        "L10 is retired: {:?}",
         diags
     );
 }
@@ -935,7 +930,6 @@ fn lean_p3_lake_build_smoke() {
         ("eth_vault_evm", &["../contracts/eth_vault_evm.cam"]),
         ("staking", &["../contracts/staking.cam"]),
         ("voting", &["../contracts/voting.cam"]),
-        ("wallet", &["../contracts/wallet.cam"]),
         ("payment_channel", &["../contracts/payment_channel.cam"]),
         ("phased_predictable", &["../contracts/phased_predictable.cam"]),
         ("enum_data", &["../contracts/enum_data.cam"]),
@@ -988,12 +982,20 @@ fn lean_reflection_proofs_build() {
     assert!(proofs.exists(), "proof file missing: {}", proofs.display());
 
     let out_dir = tempdir("reflection-proofs");
+    // The proofs are about the BitVec lowering; single-file mode is `nat`.
+    let yaml = out_dir.with_extension("yaml");
+    std::fs::write(
+        &yaml,
+        format!(
+            "name: reflection\nsources: [{}]\noutput_dir: {}\ntarget: lean\nlean:\n  numerics: overflow-wrap\n",
+            cam.display(),
+            out_dir.display()
+        ),
+    )
+    .expect("write project.yaml");
     let tp = Command::new(transpiler_bin())
-        .arg(&cam)
-        .arg("-o")
-        .arg(&out_dir)
-        .arg("--target")
-        .arg("lean")
+        .arg("--project")
+        .arg(&yaml)
         .output()
         .expect("invoke transpiler");
     assert!(
@@ -1051,6 +1053,7 @@ fn lean_reflection_proofs_build() {
     );
 
     let _ = std::fs::remove_dir_all(&out_dir);
+    let _ = std::fs::remove_file(&yaml);
 }
 
 /// Transpile a `project.lean.yaml` (multi-entity project mode) and
@@ -1172,40 +1175,33 @@ fn lean_phased_send_reads_precommit_snapshots() {
         .get("Cambrian/Generated/PoolRoutes.lean")
         .expect("PoolRoutes.lean must be in extra_files");
 
-    // Both reads are snapshotted ahead of the commit…
-    assert!(
-        routes.contains("let _pre_m_shares_0 :="),
-        "the mapping read must be captured into a pre-commit local:\n{routes}"
-    );
-    assert!(
-        routes.contains("let _pre_m_total_1 := s.m_total"),
-        "the scalar read must be captured into a pre-commit local:\n{routes}"
-    );
-
-    // …the snapshot lets precede the `{ s with … }` transform commit
-    // (checked inside the `burnish` def — other routes commit too)…
+    // The phase reads its entry state before the commit (C28)…
     let burnish = &routes[routes.find("def burnish").unwrap()..];
-    let snap_at = burnish.find("let _pre_m_shares_0").unwrap();
+    let snap_at = burnish.find("let s₀ := w.storage.pool inst").expect("entry state read");
     let commit_at = burnish
         .find("{ s with")
         .expect("the payout phase must commit its transforms");
     assert!(
         snap_at < commit_at,
-        "snapshot lets must be bound before the transform commit:\n{routes}"
+        "the entry state must be read before the transform commit:\n{routes}"
     );
 
-    // …and the send reads the locals, not the committed state.
+    // …and the send, after the commit (C29), reads the entry state.
     let send_line = routes
         .lines()
-        .find(|l| l.contains("Token.Routes.transfer"))
+        .find(|l| l.contains("host.Token_transfer"))
         .expect("the extern send must be emitted");
     assert!(
-        send_line.contains("_pre_m_shares_0") && send_line.contains("_pre_m_total_1"),
-        "the send amount must read the pre-commit locals:\n{send_line}\n---\n{routes}"
+        send_line.contains("s₀.m_shares") && send_line.contains("s₀.m_total"),
+        "the send amount must read the entry state:\n{send_line}\n---\n{routes}"
     );
     assert!(
-        !send_line.contains("s.m_total") && !send_line.contains("s.m_shares"),
-        "the send must not read the post-commit state:\n{send_line}\n---\n{routes}"
+        !send_line.contains(" s.m_total") && !send_line.contains(" s.m_shares"),
+        "the send must not read the committed state:\n{send_line}\n---\n{routes}"
+    );
+    assert!(
+        burnish.find("w := Cambrian.Generated.World.withPool").unwrap() < burnish.find("host.Token_transfer").unwrap(),
+        "the caller commits before the extern call (C29):\n{routes}"
     );
 }
 
@@ -1231,18 +1227,153 @@ fn lean_unphased_transfer_value_reads_precommit_snapshot() {
         .get("Cambrian/Generated/EscrowishRoutes.lean")
         .expect("EscrowishRoutes.lean must be in extra_files");
 
-    assert!(
-        routes.contains("let _pre_m_balance_0 := s.m_balance"),
-        "the transfer value read must be captured pre-commit:\n{routes}"
-    );
     let transfer_line = routes
         .lines()
         .find(|l| l.contains("Cambrian.WorldState.transfer"))
         .expect("the raw transfer must be emitted");
     assert!(
-        transfer_line.contains("_pre_m_balance_0") && !transfer_line.contains("s.m_balance"),
-        "the transfer must read the pre-commit local:\n{transfer_line}\n---\n{routes}"
+        transfer_line.contains("s₀.m_balance") && !transfer_line.contains(" s.m_balance"),
+        "the transfer must read the entry state:\n{transfer_line}\n---\n{routes}"
     );
+}
+
+#[test]
+fn lean_drain_entry_sends_read_entry_and_caret_reads_committed() {
+    let yaml = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/drain_entry/project.lean.yaml");
+    let project = cambrian_transpiler::project::Project::load(&yaml).expect("load drain_entry");
+    let routes = LeanBackend::default()
+        .gen_project(&project)
+        .into_iter()
+        .find(|(p, _)| p.ends_with("VaultRoutes.lean"))
+        .map(|(_, c)| c)
+        .expect("VaultRoutes.lean");
+    let def = |name: &str| {
+        let start = routes.find(&format!("def {name} ")).expect(name);
+        let tail = &routes[start..];
+        tail[..tail.find("attribute [").unwrap_or(tail.len())].to_string()
+    };
+    let drain = def("drain");
+    for needle in [
+        "let viaLet := s₀.m_total",
+        "w := Token.Routes.transfer w id' ctx' s₀.m_total",
+        "w := Token.Routes.transfer w id' ctx' viaLet",
+        "return (w, s.m_total)",
+    ] {
+        assert!(drain.contains(needle), "missing `{needle}`:\n{drain}");
+    }
+    let drain_entry = def("drainEntry");
+    assert!(
+        drain_entry.contains("return (w, s₀.m_total)"),
+        "a plain read after a call is the entry value:\n{drain_entry}"
+    );
+}
+
+fn fixture_project_files(fixture: &str) -> std::collections::HashMap<String, String> {
+    let yaml = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(fixture)
+        .join("project.lean.yaml");
+    let project = cambrian_transpiler::project::Project::load(&yaml)
+        .unwrap_or_else(|e| panic!("load {}: {e}", yaml.display()));
+    LeanBackend::default().gen_project(&project).into_iter().collect()
+}
+
+#[test]
+fn lean_reentrant_callee_is_not_written_back_over() {
+    let files = fixture_project_files("reentrant_callee");
+    let routes = &files["Cambrian/Generated/Routes_Hook_Vault.lean"];
+    let def = |name: &str| {
+        let start = routes.find(&format!("def Vault.Routes.{name} ")).expect(name);
+        let tail = &routes[start..];
+        tail[..tail.find("\n\n").unwrap_or(tail.len())].to_string()
+    };
+    let flat = def("pokeFlat");
+    let call_at = flat.find("w := Hook.Routes.ping").expect("the call");
+    assert!(flat.find("World.withVault").unwrap() < call_at, "{flat}");
+    assert!(
+        flat[call_at..].ends_with("return (w, s₀.m_count)"),
+        "no write-back after the call, and the read is the entry value:\n{flat}"
+    );
+    let phased = def("pokePhased");
+    let call_at = phased.find("w := Hook.Routes.ping").expect("the call");
+    assert!(
+        phased[call_at..].contains("let s₀ := w.storage.vault inst\n    return (w, s₀.m_count)"),
+        "the next phase reads its entry fresh:\n{phased}"
+    );
+}
+
+/// Evaluates the C28 / C29 fixtures on Lean and checks the values their
+/// Foundry tests expect.
+#[test]
+fn lean_route_reads_evaluate_like_evm() {
+    if std::env::var("CAMBRIAN_TEST_LEAN_BUILD").as_deref() != Ok("1") {
+        eprintln!("skipping route-read evaluation (set CAMBRIAN_TEST_LEAN_BUILD=1 to enable)");
+        return;
+    }
+    if !lake_available() {
+        panic!("CAMBRIAN_TEST_LEAN_BUILD=1 set but `lake` not on PATH");
+    }
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "drain_entry",
+            r#"import Cambrian.Generated.VaultSpec
+open Cambrian.Generated
+def w0 : World :=
+  let w := World.withVault World.default {} Vault.State.default
+  let w := Vault.Routes.constructor w {} Cambrian.MsgCtx.default 10
+  World.withToken w {} Token.State.default
+#eval match Vault.Routes.drain w0 {} Cambrian.MsgCtx.default with
+  | .ok (w, r) => s!"drain {r} {(Token.Routes.received w {} Cambrian.MsgCtx.default).snd}"
+  | .error _ => "drain error"
+#eval match Vault.Routes.drainEntry w0 {} Cambrian.MsgCtx.default with
+  | .ok (_, r) => s!"drainEntry {r}"
+  | .error _ => "drainEntry error"
+"#,
+            "\"drain 0 20\"\n\"drainEntry 10\"",
+        ),
+        (
+            "reentrant_callee",
+            r#"import Cambrian.Generated.VaultSpec
+open Cambrian.Generated
+def w0 : World :=
+  let w := World.withVault World.default {} Vault.State.default
+  let w := Vault.Routes.constructor w {} Cambrian.MsgCtx.default
+  World.withHook w {} Hook.State.default
+#eval let (w, r) := Vault.Routes.pokeFlat w0 {} Cambrian.MsgCtx.default
+  s!"pokeFlat {r} {(Vault.Routes.count w {} Cambrian.MsgCtx.default).snd}"
+#eval let (w, r) := Vault.Routes.pokePhased w0 {} Cambrian.MsgCtx.default
+  s!"pokePhased {r} {(Vault.Routes.count w {} Cambrian.MsgCtx.default).snd}"
+"#,
+            "\"pokeFlat 0 11\"\n\"pokePhased 11 11\"",
+        ),
+    ];
+    for (fixture, check, expected) in cases {
+        let out = tempdir(&format!("route-reads-{fixture}"));
+        for (rel, body) in fixture_project_files(fixture) {
+            let path = out.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        }
+        let lake = Command::new("lake").arg("build").current_dir(&out).output().expect("lake");
+        assert!(
+            lake.status.success(),
+            "{fixture}: lake build failed:\n{}",
+            String::from_utf8_lossy(&lake.stdout)
+        );
+        std::fs::write(out.join("Check.lean"), check).unwrap();
+        let eval = Command::new("lake")
+            .args(["env", "lean", "Check.lean"])
+            .current_dir(&out)
+            .output()
+            .expect("lake env lean");
+        let stdout = String::from_utf8_lossy(&eval.stdout);
+        assert!(
+            eval.status.success() && stdout.trim() == *expected,
+            "{fixture}: expected\n{expected}\ngot\n{stdout}{}",
+            String::from_utf8_lossy(&eval.stderr)
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

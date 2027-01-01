@@ -1,0 +1,28 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// PoC LEAN-ADDR-02/03 (P0-C follow-up): generated Lean must not assert address
+// injectivity as an axiom. The former salt encoding overlapped Pair fields
+// under shift-add and mapped Book enums to zero. Combined with the former
+// address_injective axiom, both forced collisions proved False.
+enum Side { Buy, Sell }
+
+entity Pair {
+    identity m_a: U256
+    identity m_b: U256
+    routes {
+        #[factory_only]
+        constructor(a: U256, b: U256) => []
+        gate() from Pair(m_a, m_b) : throw 9 => []
+    }
+}
+
+entity Book {
+    identity m_side: Side
+    identity m_n: u64
+    routes {
+        #[factory_only]
+        constructor(s: Side, n: u64) => []
+        gate() from Book(m_side, m_n) : throw 9 => []
+    }
+}

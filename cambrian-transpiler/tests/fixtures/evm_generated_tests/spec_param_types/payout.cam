@@ -1,0 +1,24 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Separate nominal-receiver companion, not a rewrite of the retained original.
+entity Receiver {
+    routes { msg(amount: u64) => [] }
+    m_received: u64 { in msg(amount) => m_received + amount }
+}
+entity Payer {
+    routes {
+        #[factory_only]
+        constructor() => []
+        payout(to: Address<Receiver>, amount: u64) => [ msg(amount) ~> to ]
+    }
+    m_spent: u64 {
+        in constructor() => 0
+        in payout(to, amount) => m_spent + amount
+    }
+}
+invariant "payout traced" for Payer {
+    init { m_spent: 0 }
+    action payout(to: Address<Receiver>, amount: u64) { bound amount in 1..100 }
+    check m_spent >= 0
+}

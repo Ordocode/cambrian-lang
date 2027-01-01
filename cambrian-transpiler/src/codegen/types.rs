@@ -1,6 +1,7 @@
 // Copyright (C) 2025-2026 The Cambrian Authors
 // SPDX-License-Identifier: GPL-3.0-only
 
+use crate::ast::ExprKind;
 use crate::ast::*;
 use cambrian_core::BeSerialize;
 use std::collections::HashMap;
@@ -60,8 +61,8 @@ pub fn cambrian_function_id(name: &str) -> u32 {
 }
 
 pub fn infer_expr_type(expr: &Expr, entity: &Entity, route_params: &[Param]) -> Option<Type> {
-    match expr {
-        Expr::Ident(name) => {
+    match &expr.kind {
+        ExprKind::Ident(name) => {
             if let Some(m) = entity.members.iter().find(|m| m.name == *name) {
                 return Some(m.ty.clone());
             }
@@ -70,12 +71,12 @@ pub fn infer_expr_type(expr: &Expr, entity: &Entity, route_params: &[Param]) -> 
             }
             None
         }
-        Expr::TemporalRef(name) => entity
+        ExprKind::TemporalRef(name) => entity
             .members
             .iter()
             .find(|m| m.name == *name)
             .map(|m| m.ty.clone()),
-        Expr::IntLiteral(v) => {
+        ExprKind::IntLiteral(v) => {
             if !v.fits_u128() {
                 Some(Type::Simple("U256".to_string()))
             } else if v.lo > u128::from(u64::MAX) {
@@ -84,17 +85,17 @@ pub fn infer_expr_type(expr: &Expr, entity: &Entity, route_params: &[Param]) -> 
                 Some(Type::Simple("u64".to_string()))
             }
         }
-        Expr::BoolLiteral(_) => Some(Type::Simple("bool".to_string())),
-        Expr::StringLiteral(_) => Some(Type::Simple("String".to_string())),
-        Expr::Cast(_, ty) => Some(ty.clone()),
-        Expr::SysField(field) => match field.as_str() {
+        ExprKind::BoolLiteral(_) => Some(Type::Simple("bool".to_string())),
+        ExprKind::StringLiteral(_) => Some(Type::Simple("String".to_string())),
+        ExprKind::Cast(_, ty) => Some(ty.clone()),
+        ExprKind::SysField(field) => match field.as_str() {
             "pubkey" => Some(Type::Simple("pubkey".to_string())),
             "now" | "logicaltime" => Some(Type::Simple("u64".to_string())),
             "rnd_seed" | "balance" => Some(Type::Simple("u128".to_string())),
             "address" => Some(Type::Simple("address".to_string())),
             _ => None,
         },
-        Expr::MsgField(field) => match field.as_str() {
+        ExprKind::MsgField(field) => match field.as_str() {
             "pubkey" => Some(Type::Simple("pubkey".to_string())),
             "sender" => Some(Type::Simple("address".to_string())),
             "timestamp" | "logicaltime" => Some(Type::Simple("u64".to_string())),
@@ -109,15 +110,15 @@ pub fn infer_expr_type(expr: &Expr, entity: &Entity, route_params: &[Param]) -> 
             )),
             _ => None,
         },
-        Expr::FnCall(name, args) => match name.as_str() {
+        ExprKind::FnCall(name, args) => match name.as_str() {
             "cam_add" | "cam_sub" | "cam_mul" => args
                 .iter()
                 .find_map(|a| infer_expr_type(a, entity, route_params)),
             _ => None,
         },
-        Expr::BinOp(lhs, _, rhs) => infer_expr_type(lhs, entity, route_params)
+        ExprKind::BinOp(lhs, _, rhs) => infer_expr_type(lhs, entity, route_params)
             .or_else(|| infer_expr_type(rhs, entity, route_params)),
-        Expr::Index(base, _) => {
+        ExprKind::Index(base, _) => {
             if let Some(Type::Generic(name, params)) = infer_expr_type(base, entity, route_params) {
                 if (name == "HashMap" || name == "Map") && params.len() == 2 {
                     return Some(params[1].clone());
@@ -128,7 +129,7 @@ pub fn infer_expr_type(expr: &Expr, entity: &Entity, route_params: &[Param]) -> 
             }
             None
         }
-        Expr::MethodCall(base, method, _args) => {
+        ExprKind::MethodCall(base, method, _args) => {
             if method == "cam_get" || method == "get" {
                 if let Some(Type::Generic(name, params)) =
                     infer_expr_type(base, entity, route_params)
@@ -143,7 +144,7 @@ pub fn infer_expr_type(expr: &Expr, entity: &Entity, route_params: &[Param]) -> 
             }
             None
         }
-        Expr::NamespacedCall {
+        ExprKind::NamespacedCall {
             namespace,
             name,
             type_params,
@@ -183,7 +184,7 @@ pub fn resolve_target_entity(dest: &Expr, entity: &Entity, route: &Route) -> Opt
         return Some(name);
     }
 
-    if let Expr::Ident(var_name) = dest {
+    if let ExprKind::Ident(var_name) = &dest.kind {
         if let Some(member) = entity.members.iter().find(|m| m.name == *var_name) {
             if let Type::TypedAddress(entity_name) = &member.ty {
                 return Some(entity_name.clone());
@@ -196,13 +197,13 @@ pub fn resolve_target_entity(dest: &Expr, entity: &Entity, route: &Route) -> Opt
         }
     }
 
-    if matches!(dest, Expr::MsgField(f) if f == "sender") {
+    if matches!(&dest.kind, ExprKind::MsgField(f) if f == "sender") {
         if let Some(name) = extract_sender_entity_from_where(route, entity) {
             return Some(name);
         }
     }
 
-    if let Expr::MacroRef(macro_name, _) = dest {
+    if let ExprKind::MacroRef(macro_name, _) = &dest.kind {
         if let Some(mac) = entity.macros.iter().find(|m| m.name == *macro_name) {
             if let Type::TypedAddress(entity_name) = &mac.return_type {
                 return Some(entity_name.clone());
@@ -210,9 +211,9 @@ pub fn resolve_target_entity(dest: &Expr, entity: &Entity, route: &Route) -> Opt
         }
     }
 
-    if let Expr::MethodCall(receiver, method, _) = dest {
+    if let ExprKind::MethodCall(receiver, method, _) = &dest.kind {
         if method == "unwrap" {
-            if let Expr::Ident(var_name) = receiver.as_ref() {
+            if let ExprKind::Ident(var_name) = &receiver.as_ref().kind {
                 if let Some(member) = entity.members.iter().find(|m| m.name == *var_name) {
                     if let Type::Generic(outer, params) = &member.ty {
                         if outer == "Option" && params.len() == 1 {
@@ -229,39 +230,19 @@ pub fn resolve_target_entity(dest: &Expr, entity: &Entity, route: &Route) -> Opt
     None
 }
 
-/// A var-call (`var x = route(args) ~> dest`) whose destination entity could
-/// not be resolved has no faithful Solidity lowering: without the callee's
-/// interface there is no way to type the call or decode its return value.
-///
-/// Emitting a comment in its place used to let such a contract compile with
-/// the bound variable silently left at its zero value, so every guard reading
-/// it took the wrong branch. Validation rejects this shape (V23), but codegen
-/// must not degrade fidelity on its own when validation is advisory — a
-/// var-call either lowers faithfully or stops the build.
-pub fn unresolved_var_call(name: &str, dest_expr: &str) -> ! {
-    panic!(
-        "EVM codegen: cannot resolve the target entity of var call '{name}' on \
-         '{dest_expr}' — a cross-contract READ needs the callee's interface. \
-         Type the destination as `Address<Entity>` (declaring `extern entity \
-         Entity {{ view route ...; }}` when the callee is outside this program) \
-         instead of a plain `address`. Sends lower without an interface via \
-         `abi.encodeWithSignature`, which is why only reads hit this."
-    );
-}
-
 pub fn extract_send_options<F>(opts: Option<&Expr>, gen_expr: F) -> Vec<(String, String)>
 where
     F: Fn(&Expr) -> String,
 {
-    match opts {
-        None => vec![],
-        Some(Expr::RecordConstruct(_, fields)) | Some(Expr::RecordUpdate(_, fields)) => fields
+    let Some(opts) = opts else {
+        return vec![];
+    };
+    match &opts.kind {
+        ExprKind::RecordConstruct(_, fields) | ExprKind::RecordUpdate(_, fields) => fields
             .iter()
             .map(|(k, v)| (k.clone(), gen_expr(v)))
             .collect(),
-        Some(other) => {
-            vec![("__expr".to_string(), gen_expr(other))]
-        }
+        _ => vec![("__expr".to_string(), gen_expr(opts))],
     }
 }
 
@@ -471,6 +452,7 @@ fn num_type_rust_name(nt: &NumType) -> String {
     }
 }
 
+#[cfg(feature = "rust-targets")]
 pub(super) fn coerce_transform_for_member(
     body: String,
     expr: &Expr,
@@ -483,7 +465,7 @@ pub(super) fn coerce_transform_for_member(
     let resolved = resolve_type_with_aliases(member_ty, ta);
     let member_rust = gen_type(&resolved);
     if member_rust == "U256" && body.trim().parse::<i128>().is_ok() {
-        return format!("CamCast::<{}>::cam_cast({})", gen_type(member_ty), body);
+        return super::expr::cam_cast_call(&gen_type(member_ty), &body);
     }
     let expr_ty = infer_transform_result_rust_type(expr, entity, route_params, pure_fns, ta);
     if let (Some(src), dst) = (expr_ty.as_deref(), member_rust.as_str()) {
@@ -495,7 +477,7 @@ pub(super) fn coerce_transform_for_member(
         }
         if src != dst {
             if dst == "U256" {
-                return format!("CamCast::<U256>::cam_cast({body})");
+                return super::expr::cam_cast_call("U256", &body);
             }
             if is_castable_numeric(dst) && is_castable_numeric(src) {
                 return format!("({body}) as {dst}");
@@ -505,6 +487,7 @@ pub(super) fn coerce_transform_for_member(
     body
 }
 
+#[cfg(feature = "rust-targets")]
 fn infer_transform_result_rust_type(
     expr: &Expr,
     entity: &Entity,
@@ -512,8 +495,8 @@ fn infer_transform_result_rust_type(
     pure_fns: &[PureFn],
     ta: &[TypeAlias],
 ) -> Option<String> {
-    match expr {
-        Expr::BinOp(lhs, op, rhs) if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul) => {
+    match &expr.kind {
+        ExprKind::BinOp(lhs, op, rhs) if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul) => {
             let lt = infer_transform_result_rust_type(lhs, entity, route_params, pure_fns, ta)?;
             let rt = infer_transform_result_rust_type(rhs, entity, route_params, pure_fns, ta)?;
             let ln = parse_rust_num_type(&lt)?;
@@ -531,7 +514,7 @@ fn infer_expr_type_for_member(
     pure_fns: &[PureFn],
     ta: &[TypeAlias],
 ) -> Option<String> {
-    if let Expr::FnCall(name, _) = expr {
+    if let ExprKind::FnCall(name, _) = &expr.kind {
         if let Some(f) = pure_fns.iter().find(|f| f.name == *name) {
             return Some(gen_type(&resolve_type_with_aliases(&f.return_type, ta)));
         }
@@ -586,9 +569,9 @@ pub(super) fn cast_return_values(vals: &[String], return_type: &Option<Type>) ->
 // ---------------------------------------------------------------------------
 
 fn extract_entity_from_method_call(dest: &Expr) -> Option<String> {
-    match dest {
-        Expr::MethodCall(receiver, method, _) if method == "address" => {
-            if let Expr::Ident(name) = receiver.as_ref() {
+    match &dest.kind {
+        ExprKind::MethodCall(receiver, method, _) if method == "address" => {
+            if let ExprKind::Ident(name) = &receiver.as_ref().kind {
                 if name
                     .chars()
                     .next()
@@ -601,10 +584,10 @@ fn extract_entity_from_method_call(dest: &Expr) -> Option<String> {
             None
         }
         // `addressOf(Entity.state(args))` — equivalent spelling to `Entity.address(args)`.
-        Expr::FnCall(fn_name, args) if fn_name == "addressOf" && args.len() == 1 => {
-            if let Expr::MethodCall(inner_recv, inner_method, _) = &args[0] {
+        ExprKind::FnCall(fn_name, args) if fn_name == "addressOf" && args.len() == 1 => {
+            if let ExprKind::MethodCall(inner_recv, inner_method, _) = &args[0].kind {
                 if inner_method == "state" {
-                    if let Expr::Ident(name) = inner_recv.as_ref() {
+                    if let ExprKind::Ident(name) = &inner_recv.as_ref().kind {
                         if name
                             .chars()
                             .next()
@@ -619,7 +602,7 @@ fn extract_entity_from_method_call(dest: &Expr) -> Option<String> {
             None
         }
         // Test-only `address_of Entity(args)` keyword form — equivalent on EVM in det mode.
-        Expr::AddressOf { entity_name, .. } => {
+        ExprKind::AddressOf { entity_name, .. } => {
             if entity_name
                 .chars()
                 .next()
@@ -645,17 +628,17 @@ fn extract_sender_entity_from_where(route: &Route, entity: &Entity) -> Option<St
 }
 
 fn extract_sender_entity_from_expr(expr: &Expr, entity: &Entity) -> Option<String> {
-    match expr {
-        Expr::BinOp(lhs, BinOp::Eq, rhs) => {
-            if matches!(lhs.as_ref(), Expr::MsgField(f) if f == "sender") {
+    match &expr.kind {
+        ExprKind::BinOp(lhs, BinOp::Eq, rhs) => {
+            if matches!(&lhs.as_ref().kind, ExprKind::MsgField(f) if f == "sender") {
                 return extract_entity_from_addr_or_macro(rhs, entity);
             }
-            if matches!(rhs.as_ref(), Expr::MsgField(f) if f == "sender") {
+            if matches!(&rhs.as_ref().kind, ExprKind::MsgField(f) if f == "sender") {
                 return extract_entity_from_addr_or_macro(lhs, entity);
             }
             None
         }
-        Expr::BinOp(lhs, BinOp::And | BinOp::Or, rhs) => {
+        ExprKind::BinOp(lhs, BinOp::And | BinOp::Or, rhs) => {
             extract_sender_entity_from_expr(lhs, entity)
                 .or_else(|| extract_sender_entity_from_expr(rhs, entity))
         }
@@ -667,7 +650,7 @@ fn extract_entity_from_addr_or_macro(expr: &Expr, entity: &Entity) -> Option<Str
     if let Some(name) = extract_entity_from_method_call(expr) {
         return Some(name);
     }
-    if let Expr::MacroRef(macro_name, _) = expr {
+    if let ExprKind::MacroRef(macro_name, _) = &expr.kind {
         if let Some(mac) = entity.macros.iter().find(|m| m.name == *macro_name) {
             if let Type::TypedAddress(entity_name) = &mac.return_type {
                 return Some(entity_name.clone());

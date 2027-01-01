@@ -33,8 +33,8 @@ test "fresh pair has zero cumulative prices" for UniswapV2Pair {
 }
 
 test "constructor wires both token identities" for UniswapV2Pair {
-    deploy t0 = ERC20(sys::address, 1000000) with { m_token_id: 0 }
-    deploy t1 = ERC20(sys::address, 1000000) with { m_token_id: 1 }
+    deploy t0 = ERC20(msg::sender, 1000000) with { m_token_id: 0 }
+    deploy t1 = ERC20(msg::sender, 1000000) with { m_token_id: 1 }
     deploy pair = UniswapV2Pair() with { m_token0: t0, m_token1: t1 }
 
     call token0()
@@ -50,8 +50,8 @@ test "constructor wires both token identities" for UniswapV2Pair {
 test "first mint issues sqrt(k) minus the minimum liquidity" for UniswapV2Pair {
     let lp = 0x0000000000000000000000000000000000000000000000000000000000000b0b
 
-    deploy t0 = ERC20(sys::address, 10000000) with { m_token_id: 0 }
-    deploy t1 = ERC20(sys::address, 10000000) with { m_token_id: 1 }
+    deploy t0 = ERC20(msg::sender, 10000000) with { m_token_id: 0 }
+    deploy t1 = ERC20(msg::sender, 10000000) with { m_token_id: 1 }
     deploy pair = UniswapV2Pair() with { m_token0: t0, m_token1: t1 }
 
     call t0.transfer(pair, 4000000)
@@ -71,8 +71,8 @@ test "first mint issues sqrt(k) minus the minimum liquidity" for UniswapV2Pair {
 test "second mint is proportional to the deposit" for UniswapV2Pair {
     let lp = 0x0000000000000000000000000000000000000000000000000000000000000b0b
 
-    deploy t0 = ERC20(sys::address, 20000000) with { m_token_id: 0 }
-    deploy t1 = ERC20(sys::address, 20000000) with { m_token_id: 1 }
+    deploy t0 = ERC20(msg::sender, 20000000) with { m_token_id: 0 }
+    deploy t1 = ERC20(msg::sender, 20000000) with { m_token_id: 1 }
     deploy pair = UniswapV2Pair() with { m_token0: t0, m_token1: t1 }
 
     call t0.transfer(pair, 4000000)
@@ -94,8 +94,8 @@ test "second mint is proportional to the deposit" for UniswapV2Pair {
 test "mint with no deposit throws 100" for UniswapV2Pair {
     let lp = 0x0000000000000000000000000000000000000000000000000000000000000b0b
 
-    deploy t0 = ERC20(sys::address, 1000000) with { m_token_id: 0 }
-    deploy t1 = ERC20(sys::address, 1000000) with { m_token_id: 1 }
+    deploy t0 = ERC20(msg::sender, 1000000) with { m_token_id: 0 }
+    deploy t1 = ERC20(msg::sender, 1000000) with { m_token_id: 1 }
     deploy pair = UniswapV2Pair() with { m_token0: t0, m_token1: t1 }
 
     call mint(lp)
@@ -105,8 +105,8 @@ test "mint with no deposit throws 100" for UniswapV2Pair {
 test "mint with a one-sided deposit throws 100" for UniswapV2Pair {
     let lp = 0x0000000000000000000000000000000000000000000000000000000000000b0b
 
-    deploy t0 = ERC20(sys::address, 10000000) with { m_token_id: 0 }
-    deploy t1 = ERC20(sys::address, 10000000) with { m_token_id: 1 }
+    deploy t0 = ERC20(msg::sender, 10000000) with { m_token_id: 0 }
+    deploy t1 = ERC20(msg::sender, 10000000) with { m_token_id: 1 }
     deploy pair = UniswapV2Pair() with { m_token0: t0, m_token1: t1 }
 
     call t0.transfer(pair, 4000000)
@@ -124,8 +124,8 @@ test "mint with a one-sided deposit throws 100" for UniswapV2Pair {
 test "burn redeems the pair's own LP for both sides" for UniswapV2Pair {
     let bob = 0x0000000000000000000000000000000000000000000000000000000000000b0b
 
-    deploy t0 = ERC20(sys::address, 10000000) with { m_token_id: 0 }
-    deploy t1 = ERC20(sys::address, 10000000) with { m_token_id: 1 }
+    deploy t0 = ERC20(msg::sender, 10000000) with { m_token_id: 0 }
+    deploy t1 = ERC20(msg::sender, 10000000) with { m_token_id: 1 }
     deploy pair = UniswapV2Pair() with { m_token0: t0, m_token1: t1 }
 
     call t0.transfer(pair, 4000000)
@@ -150,8 +150,8 @@ test "burn redeems the pair's own LP for both sides" for UniswapV2Pair {
 test "burn without LP throws 110" for UniswapV2Pair {
     let bob = 0x0000000000000000000000000000000000000000000000000000000000000b0b
 
-    deploy t0 = ERC20(sys::address, 10000000) with { m_token_id: 0 }
-    deploy t1 = ERC20(sys::address, 10000000) with { m_token_id: 1 }
+    deploy t0 = ERC20(msg::sender, 10000000) with { m_token_id: 0 }
+    deploy t1 = ERC20(msg::sender, 10000000) with { m_token_id: 1 }
     deploy pair = UniswapV2Pair() with { m_token0: t0, m_token1: t1 }
 
     call t0.transfer(pair, 4000000)
@@ -172,8 +172,8 @@ test "swap pays out against a sufficient input" for UniswapV2Pair {
     let bob = 0x0000000000000000000000000000000000000000000000000000000000000b02
     let data = b""
 
-    deploy t0 = ERC20(sys::address, 10000000) with { m_token_id: 0 }
-    deploy t1 = ERC20(sys::address, 10000000) with { m_token_id: 1 }
+    deploy t0 = ERC20(msg::sender, 10000000) with { m_token_id: 0 }
+    deploy t1 = ERC20(msg::sender, 10000000) with { m_token_id: 1 }
     deploy pair = UniswapV2Pair() with { m_token0: t0, m_token1: t1 }
 
     call t0.transfer(pair, 4000000)
@@ -200,8 +200,8 @@ test "swap without paying in throws 203" for UniswapV2Pair {
     let bob = 0x0000000000000000000000000000000000000000000000000000000000000b02
     let data = b""
 
-    deploy t0 = ERC20(sys::address, 10000000) with { m_token_id: 0 }
-    deploy t1 = ERC20(sys::address, 10000000) with { m_token_id: 1 }
+    deploy t0 = ERC20(msg::sender, 10000000) with { m_token_id: 0 }
+    deploy t1 = ERC20(msg::sender, 10000000) with { m_token_id: 1 }
     deploy pair = UniswapV2Pair() with { m_token0: t0, m_token1: t1 }
 
     call t0.transfer(pair, 4000000)
@@ -238,8 +238,8 @@ test "swap above reserve1 throws 202" for UniswapV2Pair {
     let bob = 0x0000000000000000000000000000000000000000000000000000000000000b02
     let data = b""
 
-    deploy t0 = ERC20(sys::address, 10000000) with { m_token_id: 0 }
-    deploy t1 = ERC20(sys::address, 10000000) with { m_token_id: 1 }
+    deploy t0 = ERC20(msg::sender, 10000000) with { m_token_id: 0 }
+    deploy t1 = ERC20(msg::sender, 10000000) with { m_token_id: 1 }
     deploy pair = UniswapV2Pair() with { m_token0: t0, m_token1: t1 }
 
     call t0.transfer(pair, 4000000)
@@ -257,8 +257,8 @@ test "swap above reserve1 throws 202" for UniswapV2Pair {
 // ---------------------------------------------------------------------
 
 test "sync adopts a donated balance as reserves" for UniswapV2Pair {
-    deploy t0 = ERC20(sys::address, 10000000) with { m_token_id: 0 }
-    deploy t1 = ERC20(sys::address, 10000000) with { m_token_id: 1 }
+    deploy t0 = ERC20(msg::sender, 10000000) with { m_token_id: 0 }
+    deploy t1 = ERC20(msg::sender, 10000000) with { m_token_id: 1 }
     deploy pair = UniswapV2Pair() with { m_token0: t0, m_token1: t1 }
 
     // Tokens arrive without a mint, so the reserves are stale at zero.
@@ -274,8 +274,8 @@ test "skim sweeps the surplus and leaves reserves alone" for UniswapV2Pair {
     let lp  = 0x0000000000000000000000000000000000000000000000000000000000000b0b
     let bob = 0x0000000000000000000000000000000000000000000000000000000000000b02
 
-    deploy t0 = ERC20(sys::address, 10000000) with { m_token_id: 0 }
-    deploy t1 = ERC20(sys::address, 10000000) with { m_token_id: 1 }
+    deploy t0 = ERC20(msg::sender, 10000000) with { m_token_id: 0 }
+    deploy t1 = ERC20(msg::sender, 10000000) with { m_token_id: 1 }
     deploy pair = UniswapV2Pair() with { m_token0: t0, m_token1: t1 }
 
     call t0.transfer(pair, 4000000)

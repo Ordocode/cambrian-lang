@@ -1,0 +1,43 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Land audit B (fbdb0b1d): the `expect emit` cases Foundry passes, which the
+// Lean model proves too (land_audit/ProofsEmits.lean).
+event Mark(value: U256);
+entity Signal {
+    routes {
+        #[factory_only] constructor() => []
+        put(v: U256) => [ emit Mark(v); ]
+        twice() => [ emit Mark(7); emit Mark(8); ]
+        stamp(v: U256) => [ emit Mark(3); ]
+    }
+    m_value: U256 {
+        in put(v) => v
+        in stamp(v) => v
+    }
+}
+
+test "fresh" for Signal {
+    call constructor()
+    expect emit Mark(7)
+    call put(7)
+}
+test "first" for Signal {
+    call constructor()
+    expect emit Mark(7)
+    call twice()
+}
+test "both in order" for Signal {
+    call constructor()
+    expect emit Mark(7)
+    expect emit Mark(8)
+    call twice()
+}
+// The arguments are evaluated before the call: m_value is 3, `stamp` writes 7
+// and emits Mark(3).
+test "pre-call read matches" for Signal {
+    call constructor()
+    call put(3)
+    expect emit Mark(m_value)
+    call stamp(7)
+}

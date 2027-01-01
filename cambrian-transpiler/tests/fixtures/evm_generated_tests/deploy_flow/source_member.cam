@@ -1,0 +1,74 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+entity SourceHost {
+    identity m_id: u64
+    routes {
+        #[factory_only] constructor(seed: u64) => []
+        view read() -> u64 => [return(m_value)]
+        reject(value: u128) where value > 1000 : throw 77 => []
+    }
+    m_value: u64 { in constructor(seed) => seed }
+}
+
+entity ValuePeer {
+    identity m_id: u64
+    routes {
+        #[factory_only] constructor(value: u128) => []
+        view read() -> u128 => [return(m_value)]
+    }
+    m_value: u128 { in constructor(value) => value }
+}
+
+test "member argument" for SourceHost with {m_id: 100, m_value: 17} {
+    deploy peer = ValuePeer(m_value) with {m_id: 1000}
+    call peer.read()
+    expect return 17
+}
+
+test "compound member argument" for SourceHost with {m_id: 101, m_value: 17} {
+    deploy peer = ValuePeer(m_value + 5) with {m_id: 1001}
+    call peer.read()
+    expect return 22
+}
+
+test "retargeted member argument" for SourceHost with {m_id: 102, m_value: 17} {
+    deploy next = SourceHost(29) with {m_id: 103}
+    deploy peer = ValuePeer(m_value) with {m_id: 1002}
+    call peer.read()
+    expect return 29
+}
+
+test "failed creation preserves member source" for SourceHost with {m_id: 104, m_value: 17} {
+    deploy collision = SourceHost(29) with {m_id: 104}
+    expect throw platform::Create2Occupied
+    deploy peer = ValuePeer(m_value) with {m_id: 1003}
+    call peer.read()
+    expect return 17
+}
+
+test "member alias argument" for SourceHost with {m_id: 105, m_value: 17} {
+    let seed: u64 = m_value
+    deploy peer = ValuePeer(seed) with {m_id: 1004}
+    call peer.read()
+    expect return 17
+}
+
+test "member lexical shadow" for SourceHost with {m_id: 106, m_value: 17} {
+    let m_value: u64 = 31
+    deploy peer = ValuePeer(m_value) with {m_id: 1005}
+    call peer.read()
+    expect return 31
+}
+
+test "member argument before revert" for SourceHost with {m_id: 107, m_value: 17} {
+    call reject(m_value)
+    expect throw 77
+}
+
+property "member fuzz" (value: u64) for SourceHost with {m_id: 108, m_value: value} {
+    let seed: u64 = m_value
+    deploy peer = ValuePeer(seed) with {m_id: 1006}
+    call peer.read()
+    expect return value
+}

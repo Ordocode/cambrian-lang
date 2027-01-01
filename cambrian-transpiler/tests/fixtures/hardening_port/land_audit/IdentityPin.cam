@@ -1,0 +1,13 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Lean gold-vesting regression (fbdb0b1d): an identity member pinned by `with { * }` is the quantified binder.
+entity Identified {
+    identity m_owner: address
+    routes { owner() -> address => [return(m_owner)] }
+}
+property "identity seed" (who: address) for Identified with { * } {
+    assume m_owner == who
+    call owner()
+    expect return who
+}

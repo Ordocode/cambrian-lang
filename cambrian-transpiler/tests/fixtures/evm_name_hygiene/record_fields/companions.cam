@@ -1,0 +1,37 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Ported from cambrian-hardening `solidity-record-field-hygiene/companions.cam`.
+// The entity-local records are renamed (`Row` -> `LocalRow`) and the generated
+// tests are dropped: an entity-local record that shadows a program record, and
+// `expect return` of a record, are separate defects. Every field name is the
+// branch's.
+record Row { after: u64, _after: u64, after_: u64 }
+record Envelope { inner: Row }
+pure fn build_row(a:u64,b:u64,c:u64)->Row {
+ Row{_after:b,after_:c,after:a}
+}
+entity Probe {
+ routes {
+  #[factory_only] constructor()=>[]
+  view make(a:u64,b:u64,c:u64)->Row => [return(build_row(a,b,c))]
+  view revise(row:Row,next:u64)->Row => [let updated={row{after:next}};return(updated)]
+  view read(row:Row)->u64 => [return(row.after*100+row._after)]
+  view nested(value:Envelope)->u64 => [return(value.inner.after)]
+  view first(rows:Vec<Row>)->u64 => [return((rows[0])._after)]
+  view snapshot()->Row => [return(m_row)]
+  change(a:u64,b:u64,c:u64)=>[]
+ }
+ m_row:Row {
+  in change(a,b,c)=>{m_row{after:a,_after:b,after_:c}}
+ }
+}
+entity Scoped {
+ record LocalRow { after: u8, _after: u8 }
+ record Lexical { bytes32:u64, _bytes32:u64, fixed128x18:u64 }
+ routes {
+  #[factory_only] constructor()=>[]
+  view revise(row:LocalRow,next:u8)->LocalRow => [let updated={row{after:next}};return(updated)]
+  view bytesEcho(value:Lexical)->Lexical => [return(value)]
+ }
+}

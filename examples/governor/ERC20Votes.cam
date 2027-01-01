@@ -4,14 +4,16 @@
 // ERC20Votes — minimal Cambrian re-expression of OpenZeppelin's
 // ERC20 + Votes extension. Singleton (no identity) — there is exactly
 // one token contract per project. Voting power tracking is member-centric:
-// every transfer / mint / burn / delegate updates `m_votes` directly via
-// member transforms; there is no `_beforeTokenTransfer` hook.
+// every transfer / mint / burn / delegate writes the new voting power to a
+// checkpoint directly via member transforms; there is no
+// `_beforeTokenTransfer` hook.
 //
 // Simplifications vs OZ v5.0.2:
-//   - No checkpoints / historical lookups: only current-block voting
-//     power. `getVotes(a)` returns m_votes[a]. (OZ exposes `getPastVotes`
-//     for snapshot-based quorum; the Cambrian Governor in this example
-//     uses current-block votes only — see PLAN.md::Out-of-scope.)
+//   - Checkpoints are kept per voter only, not for the total supply
+//     (no `getPastTotalSupply`), and are timed by `sys::timestamp`
+//     instead of `block.number`.
+//   - Every address delegates to itself by default; in OZ an address has
+//     no votes until it calls `delegate`.
 //   - No EIP-2612 permit / delegateBySig (no `ecrecover` in EVM target).
 //   - `mint` is open to anyone for the example only; a real deployment
 //     would gate on `from m_minter` or similar.
@@ -29,8 +31,48 @@ pure fn balance_of(balances: HashMap<address, U256>, owner: address) -> U256 {
     balances[owner]
 }
 
-pure fn votes_of(votes: HashMap<address, U256>, who: address) -> U256 {
-    votes[who]
+// One entry of a voter's history: from `time` on, the voter had `votes`.
+record Checkpoint {
+    time:  u64,
+    votes: U256
+}
+
+// Current votes of `who`: those of the last checkpoint.
+pure fn votes_of(counts: HashMap<address, u64>,
+                 checkpoints: HashMap<U256, Checkpoint>,
+                 who: address) -> U256 {
+    let n = counts[who];
+    if n == 0 { 0 } else { checkpoints[hashOf(who, n - 1)].votes }
+}
+
+// Where the checkpoint of a change at `now` goes. A second change in the
+// same second overwrites the first, so times in a history strictly grow.
+pure fn checkpoint_index(counts: HashMap<address, u64>,
+                         checkpoints: HashMap<U256, Checkpoint>,
+                         who: address, now_: u64) -> u64 {
+    let n = counts[who];
+    if n == 0 { 0 } else {
+        if checkpoints[hashOf(who, n - 1)].time == now_ { n - 1 } else { n }
+    }
+}
+
+// Votes of `who` at the end of second `timepoint`: binary search for the
+// number of checkpoints not later than `timepoint`. 64 halvings are enough
+// for a `u64` count; the steps after the search has converged read nothing.
+pure fn past_votes_of(counts: HashMap<address, u64>,
+                      checkpoints: HashMap<U256, Checkpoint>,
+                      who: address, timepoint: u64) -> U256 {
+    let found = (0..64).fold((0 as u64, counts[who]), |acc, _| {
+        if acc.0 >= acc.1 { acc } else {
+            let mid = acc.0 + (acc.1 - acc.0) / 2;
+            if checkpoints[hashOf(who, mid)].time <= timepoint {
+                (mid + 1, acc.1)
+            } else {
+                (acc.0, mid)
+            }
+        }
+    });
+    if found.0 == 0 { 0 } else { checkpoints[hashOf(who, found.0 - 1)].votes }
 }
 
 pure fn delegate_of(delegates: HashMap<address, address>, who: address) -> address {
@@ -68,7 +110,15 @@ entity ERC20Votes {
         ]
 
         view getVotes(who: address) -> U256 => [
-            return(votes_of(m_votes, who))
+            return(votes_of(m_checkpoint_count, m_checkpoints, who))
+        ]
+
+        // OZ `getPastVotes(account, timepoint)`. Only for a second that is
+        // over: the votes of the current one can still change.
+        view getPastVotes(who: address, timepoint: u64) -> U256
+            where timepoint < sys::timestamp : throw 3
+        => [
+            return(past_votes_of(m_checkpoint_count, m_checkpoints, who, timepoint))
         ]
 
         view delegates(who: address) -> address => [
@@ -123,14 +173,16 @@ entity ERC20Votes {
         }
     }
 
-    // Voting power lives in `m_votes`. Updated whenever balance moves
-    // between addresses (transfer / mint / burn) or whenever an address
-    // re-delegates. A self-delegation is the default, so an EOA that
-    // never calls `delegate(...)` still contributes to its own voting
-    // power.
-    m_votes: HashMap<address, U256> {
+    // Voting power, with its history: one list of checkpoints per voter,
+    // keyed by `hashOf(voter, index)`. The last one holds the current votes.
+    // Written whenever balance moves between addresses (transfer / mint /
+    // burn) or an address re-delegates. A self-delegation is the default, so
+    // an EOA that never calls `delegate(...)` still contributes to its own
+    // voting power.
+    m_checkpoints: HashMap<U256, Checkpoint> {
         in constructor(holder, supply) => {
-            {}.insert(holder, supply)
+            {}.insert(hashOf(holder, 0 as u64),
+                      Checkpoint { time: sys::timestamp as u64, votes: supply })
         }
         // The two keys here are *delegates*, not the transacting accounts, so
         // they alias far more easily than a self-transfer does: any two holders
@@ -140,25 +192,36 @@ entity ERC20Votes {
         // out of nothing. When the delegate is unchanged the ledger owes no
         // update at all.
         in transfer(to, amount) => {
-            let del_from = delegate_of(m_delegates, msg::sender);
-            let del_to   = delegate_of(m_delegates, to);
-            let v_from = votes_of(m_votes, del_from);
-            let v_to   = votes_of(m_votes, del_to);
-            if del_to == del_from { m_votes } else {
-                m_votes
-                    .update(del_from, v_from - amount)
-                    .update(del_to,   v_to   + amount)
+            let ck_now  = sys::timestamp as u64;
+            let ck_from = delegate_of(m_delegates, msg::sender);
+            let ck_to   = delegate_of(m_delegates, to);
+            let v_from  = votes_of(m_checkpoint_count, m_checkpoints, ck_from);
+            let v_to    = votes_of(m_checkpoint_count, m_checkpoints, ck_to);
+            let ix_from = checkpoint_index(m_checkpoint_count, m_checkpoints, ck_from, ck_now);
+            let ix_to   = checkpoint_index(m_checkpoint_count, m_checkpoints, ck_to, ck_now);
+            if ck_to == ck_from { m_checkpoints } else {
+                m_checkpoints
+                    .update(hashOf(ck_from, ix_from),
+                            Checkpoint { time: ck_now, votes: v_from - amount })
+                    .update(hashOf(ck_to, ix_to),
+                            Checkpoint { time: ck_now, votes: v_to + amount })
             }
         }
         in mint(to, amount) => {
-            let del_to = delegate_of(m_delegates, to);
-            let v_to   = votes_of(m_votes, del_to);
-            m_votes.update(del_to, v_to + amount)
+            let ck_now = sys::timestamp as u64;
+            let ck_to  = delegate_of(m_delegates, to);
+            let v_to   = votes_of(m_checkpoint_count, m_checkpoints, ck_to);
+            let ix_to  = checkpoint_index(m_checkpoint_count, m_checkpoints, ck_to, ck_now);
+            m_checkpoints.update(hashOf(ck_to, ix_to),
+                Checkpoint { time: ck_now, votes: v_to + amount })
         }
         in burn(amount) => {
-            let del_from = delegate_of(m_delegates, msg::sender);
-            let v_from   = votes_of(m_votes, del_from);
-            m_votes.update(del_from, v_from - amount)
+            let ck_now  = sys::timestamp as u64;
+            let ck_from = delegate_of(m_delegates, msg::sender);
+            let v_from  = votes_of(m_checkpoint_count, m_checkpoints, ck_from);
+            let ix_from = checkpoint_index(m_checkpoint_count, m_checkpoints, ck_from, ck_now);
+            m_checkpoints.update(hashOf(ck_from, ix_from),
+                Checkpoint { time: ck_now, votes: v_from - amount })
         }
         // Re-delegating to the delegate you already have is the easiest of the
         // three aliasing cases to reach: `delegate_of` defaults to the caller,
@@ -167,14 +230,58 @@ entity ERC20Votes {
         // debit and the delegate gains the caller's whole balance in votes. A
         // no-op re-delegation moves no voting power.
         in delegate(to) => {
-            let bal     = balance_of(m_balances, msg::sender);
-            let old_del = delegate_of(m_delegates, msg::sender);
-            let v_old   = votes_of(m_votes, old_del);
-            let v_new   = votes_of(m_votes, to);
-            if to == old_del { m_votes } else {
-                m_votes
-                    .update(old_del, v_old - bal)
-                    .update(to,      v_new + bal)
+            let ck_now = sys::timestamp as u64;
+            let bal    = balance_of(m_balances, msg::sender);
+            let ck_old = delegate_of(m_delegates, msg::sender);
+            let v_old  = votes_of(m_checkpoint_count, m_checkpoints, ck_old);
+            let v_new  = votes_of(m_checkpoint_count, m_checkpoints, to);
+            let ix_old = checkpoint_index(m_checkpoint_count, m_checkpoints, ck_old, ck_now);
+            let ix_new = checkpoint_index(m_checkpoint_count, m_checkpoints, to, ck_now);
+            if to == ck_old { m_checkpoints } else {
+                m_checkpoints
+                    .update(hashOf(ck_old, ix_old),
+                            Checkpoint { time: ck_now, votes: v_old - bal })
+                    .update(hashOf(to, ix_new),
+                            Checkpoint { time: ck_now, votes: v_new + bal })
+            }
+        }
+    }
+
+    // Number of checkpoints of each voter. Grows exactly when
+    // `m_checkpoints` gets a new entry rather than an overwritten one.
+    m_checkpoint_count: HashMap<address, u64> {
+        in constructor(holder, _) => {
+            {}.insert(holder, 1)
+        }
+        in transfer(to, _) => {
+            let cn_now  = sys::timestamp as u64;
+            let cn_from = delegate_of(m_delegates, msg::sender);
+            let cn_to   = delegate_of(m_delegates, to);
+            let n_from  = checkpoint_index(m_checkpoint_count, m_checkpoints, cn_from, cn_now) + 1;
+            let n_to    = checkpoint_index(m_checkpoint_count, m_checkpoints, cn_to, cn_now) + 1;
+            if cn_to == cn_from { m_checkpoint_count } else {
+                m_checkpoint_count.update(cn_from, n_from).update(cn_to, n_to)
+            }
+        }
+        in mint(to, _) => {
+            let cn_to = delegate_of(m_delegates, to);
+            let n_to  = checkpoint_index(m_checkpoint_count, m_checkpoints, cn_to,
+                                         sys::timestamp as u64) + 1;
+            m_checkpoint_count.update(cn_to, n_to)
+        }
+        in burn(_) => {
+            let cn_from = delegate_of(m_delegates, msg::sender);
+            let n_from  = checkpoint_index(m_checkpoint_count, m_checkpoints, cn_from,
+                                           sys::timestamp as u64) + 1;
+            m_checkpoint_count.update(cn_from, n_from)
+        }
+        in delegate(to) => {
+            let cn_now = sys::timestamp as u64;
+            let cn_old = delegate_of(m_delegates, msg::sender);
+            let n_old  = checkpoint_index(m_checkpoint_count, m_checkpoints, cn_old, cn_now) + 1;
+            let n_new  = checkpoint_index(m_checkpoint_count, m_checkpoints, to, cn_now) + 1;
+            if to == cn_old { m_checkpoint_count } else {
+                m_checkpoint_count.update(cn_old, n_old).update(to, n_new)
             }
         }
     }

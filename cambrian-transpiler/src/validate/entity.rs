@@ -1,6 +1,7 @@
 // Copyright (C) 2025-2026 The Cambrian Authors
 // SPDX-License-Identifier: GPL-3.0-only
 
+use crate::ast::ExprKind;
 use super::{collect_match_pattern_names, collect_pattern_names, pretty_type, Diagnostic};
 use crate::ast::*;
 use std::collections::{HashMap, HashSet};
@@ -69,6 +70,16 @@ fn check_action_target_rec(
                     ),
                 ));
             }
+            // W6: TVM `gosh::updateCode` deprecation — not generic EVM `call route`.
+            if name == "updateCode" || name == "setcode" || name == "setCurrentCode" {
+                diags.push(Diagnostic::warning(
+                    "W6",
+                    format!(
+                        "'call {}(...)' is deprecated in route '{}' of entity '{}'. Use 'gosh::updateCode(code, hash) with {}(...)' for code upgrades.",
+                        name, route_name, entity.name, name
+                    ),
+                ));
+            }
         }
         RouteAction::Deploy {
             entity: deploy_entity,
@@ -125,6 +136,28 @@ fn check_action_target_rec(
                     diags,
                 );
             }
+        }
+        RouteAction::OnRevert { action, throw } => {
+            check_action_target_rec(
+                action,
+                route_names,
+                entity_names,
+                extern_names,
+                all_entities,
+                entity,
+                route_name,
+                diags,
+            );
+            check_action_target_rec(
+                throw,
+                route_names,
+                entity_names,
+                extern_names,
+                all_entities,
+                entity,
+                route_name,
+                diags,
+            );
         }
         RouteAction::Rescue { action, .. } => {
             check_action_target_rec(
@@ -304,19 +337,27 @@ pub(super) fn check_route_references(entity: &Entity, diags: &mut Vec<Diagnostic
         }
     }
 
-    // V12
-    let init_routes: Vec<&Route> = entity.routes.iter().filter(|r| r.is_init).collect();
-    if init_routes.len() > 1 {
+    // V71 — at most one init/constructor surface per entity
+    let init_surfaces: Vec<&Route> = entity
+        .routes
+        .iter()
+        .filter(|r| is_init_route(r))
+        .collect();
+    if init_surfaces.len() > 1 {
+        let names: Vec<&str> = init_surfaces.iter().map(|r| r.name.as_str()).collect();
         diags.push(Diagnostic::error(
-            "V12",
+            "V71",
             format!(
-                "Entity '{}' has {} init routes (at most one allowed)",
+                "Entity '{}' declares {} init/constructor routes ({}) — at most one allowed",
                 entity.name,
-                init_routes.len()
+                init_surfaces.len(),
+                names.join(", ")
             ),
         ));
     }
-    for route in &init_routes {
+
+    // V12 — init/constructor route must not declare a return type
+    for route in init_surfaces {
         if route.return_type.is_some() {
             diags.push(Diagnostic::error(
                 "V12",
@@ -385,15 +426,15 @@ fn type_category(ty: &Type) -> Option<ValueCategory> {
 /// Category of `expr` when it is certain without scope information:
 /// literals, program `pure fn` calls, and `std::` calls.
 fn expr_value_category(expr: &Expr, pure_fns: &[PureFn]) -> Option<ValueCategory> {
-    match expr {
-        Expr::StringLiteral(_) => Some(ValueCategory::String),
-        Expr::IntLiteral(_) => Some(ValueCategory::Numeric),
-        Expr::BoolLiteral(_) => Some(ValueCategory::Bool),
-        Expr::FnCall(name, _) => pure_fns
+    match &expr.kind {
+        ExprKind::StringLiteral(_) => Some(ValueCategory::String),
+        ExprKind::IntLiteral(_) => Some(ValueCategory::Numeric),
+        ExprKind::BoolLiteral(_) => Some(ValueCategory::Bool),
+        ExprKind::FnCall(name, _) => pure_fns
             .iter()
             .find(|f| f.name == *name)
             .and_then(|f| type_category(&f.return_type)),
-        Expr::NamespacedCall {
+        ExprKind::NamespacedCall {
             namespace, name, ..
         } if namespace.starts_with("std::") => {
             crate::codegen::stdlib::infer_std_call_return_type(namespace, name)
@@ -435,6 +476,30 @@ fn action_throws(action: &RouteAction) -> bool {
     found
 }
 
+/// True when every path through `actions` ends in `return(value)` or a throw.
+fn actions_always_exit(actions: &[RouteAction]) -> bool {
+    actions.iter().any(|a| match a {
+        RouteAction::Return { values } => !values.is_empty(),
+        RouteAction::Throw { .. } | RouteAction::ThrowCustom { .. } => true,
+        RouteAction::Conditional {
+            then_actions,
+            else_actions,
+            ..
+        } => actions_always_exit(then_actions) && actions_always_exit(else_actions),
+        _ => false,
+    })
+}
+
+fn route_always_exits(body: &RouteBody) -> bool {
+    match body {
+        RouteBody::Unphased(actions) => actions_always_exit(actions),
+        RouteBody::Phased(phases) => phases.iter().any(|p| actions_always_exit(&p.actions)),
+        RouteBody::Mixed(phases, actions) => {
+            phases.iter().any(|p| actions_always_exit(&p.actions)) || actions_always_exit(actions)
+        }
+    }
+}
+
 pub(super) fn check_route_returns(entity: &Entity, program: &Program, diags: &mut Vec<Diagnostic>) {
     for route in &entity.routes {
         let Some(ret_ty) = &route.return_type else {
@@ -445,19 +510,28 @@ pub(super) fn check_route_returns(entity: &Entity, program: &Program, diags: &mu
         for a in &actions {
             collect_returns(a, &mut returns);
         }
-        if returns.is_empty() {
-            if !actions.iter().any(|a| action_throws(a)) {
-                diags.push(Diagnostic::error(
-                    "V67",
-                    format!(
-                        "Route '{}' in entity '{}' declares return type `{}` but never returns a value; add `return(...)`",
-                        route.name,
-                        entity.name,
-                        crate::pretty::fmt_type(ret_ty)
-                    ),
-                ));
-            }
+        if returns.is_empty() && !actions.iter().any(|a| action_throws(a)) {
+            diags.push(Diagnostic::error(
+                "V67",
+                format!(
+                    "Route '{}' in entity '{}' declares return type `{}` but never returns a value; add `return(...)`",
+                    route.name,
+                    entity.name,
+                    crate::pretty::fmt_type(ret_ty)
+                ),
+            ));
             continue;
+        }
+        if !route_always_exits(&route.body) {
+            diags.push(Diagnostic::error(
+                "V67",
+                format!(
+                    "Route '{}' in entity '{}' declares return type `{}` but some path ends without `return(...)` or `throw`; add an `else` branch or a final `return(...)`",
+                    route.name,
+                    entity.name,
+                    crate::pretty::fmt_type(ret_ty)
+                ),
+            ));
         }
         let slots: Vec<&Type> = match ret_ty {
             Type::Tuple(items) => items.iter().collect(),
@@ -485,9 +559,9 @@ pub(super) fn check_route_returns(entity: &Entity, program: &Program, diags: &mu
 pub(super) fn check_pure_fn_return(pure_fn: &PureFn, program: &Program, diags: &mut Vec<Diagnostic>) {
     let mut tail = &pure_fn.body;
     loop {
-        match tail {
-            Expr::Let(_, _, body) => tail = body,
-            Expr::Block(items) => match items.last() {
+        match &tail.kind {
+            ExprKind::Let(_, _, body) => tail = body,
+            ExprKind::Block(items) => match items.last() {
                 Some(last) => tail = last,
                 None => return,
             },
@@ -654,7 +728,7 @@ fn push_v62_init_msg_sender(entity: &Entity, route: &Route, diags: &mut Vec<Diag
 fn expr_references_msg_sender(expr: &Expr) -> bool {
     let mut found = false;
     walk_expr_subtree(expr, &mut |e| {
-        if matches!(e, Expr::MsgField(f) if f == "sender") {
+        if matches!(&e.kind, ExprKind::MsgField(f) if f == "sender") {
             found = true;
         }
     });
@@ -663,88 +737,88 @@ fn expr_references_msg_sender(expr: &Expr) -> bool {
 
 fn walk_expr_subtree(expr: &Expr, f: &mut impl FnMut(&Expr)) {
     f(expr);
-    match expr {
-        Expr::BinOp(l, _, r) => {
+    match &expr.kind {
+        ExprKind::BinOp(l, _, r) => {
             walk_expr_subtree(l, f);
             walk_expr_subtree(r, f);
         }
-        Expr::UnaryOp(_, inner) => walk_expr_subtree(inner, f),
-        Expr::FieldAccess(inner, _) => walk_expr_subtree(inner, f),
-        Expr::Index(arr, idx) => {
+        ExprKind::UnaryOp(_, inner) => walk_expr_subtree(inner, f),
+        ExprKind::FieldAccess(inner, _) => walk_expr_subtree(inner, f),
+        ExprKind::Index(arr, idx) => {
             walk_expr_subtree(arr, f);
             walk_expr_subtree(idx, f);
         }
-        Expr::FnCall(_, args) => {
+        ExprKind::FnCall(_, args) => {
             for a in args {
                 walk_expr_subtree(a, f);
             }
         }
-        Expr::MethodCall(recv, _, args) => {
+        ExprKind::MethodCall(recv, _, args) => {
             walk_expr_subtree(recv, f);
             for a in args {
                 walk_expr_subtree(a, f);
             }
         }
-        Expr::If(c, t, e) => {
+        ExprKind::If(c, t, e) => {
             walk_expr_subtree(c, f);
             walk_expr_subtree(t, f);
             if let Some(e) = e {
                 walk_expr_subtree(e, f);
             }
         }
-        Expr::Let(_, value, body) => {
+        ExprKind::Let(_, value, body) => {
             walk_expr_subtree(value, f);
             walk_expr_subtree(body, f);
         }
-        Expr::Range(a, b) => {
+        ExprKind::Range(a, b) => {
             walk_expr_subtree(a, f);
             walk_expr_subtree(b, f);
         }
-        Expr::Cast(inner, _) => walk_expr_subtree(inner, f),
-        Expr::Tuple(items) | Expr::ArrayLit(items) => {
+        ExprKind::Cast(inner, _) => walk_expr_subtree(inner, f),
+        ExprKind::Tuple(items) | ExprKind::ArrayLit(items) => {
             for it in items {
                 walk_expr_subtree(it, f);
             }
         }
-        Expr::RecordConstruct(_, fields) => {
+        ExprKind::RecordConstruct(_, fields) => {
             for (_, v) in fields {
                 walk_expr_subtree(v, f);
             }
         }
-        Expr::RecordUpdate(base, fields) => {
+        ExprKind::RecordUpdate(base, fields) => {
             walk_expr_subtree(base, f);
             for (_, v) in fields {
                 walk_expr_subtree(v, f);
             }
         }
-        Expr::Block(stmts) => {
+        ExprKind::Block(stmts) => {
             for s in stmts {
                 walk_expr_subtree(s, f);
             }
         }
-        Expr::Match(subject, arms) => {
+        ExprKind::Match(subject, arms) => {
             walk_expr_subtree(subject, f);
             for arm in arms {
                 walk_expr_subtree(&arm.body, f);
             }
         }
-        Expr::Closure(_, body) => walk_expr_subtree(body, f),
-        Expr::For(_, iter, body) => {
+        ExprKind::Closure(_, body) => walk_expr_subtree(body, f),
+        ExprKind::For(_, iter, body) => {
             walk_expr_subtree(iter, f);
             walk_expr_subtree(body, f);
         }
-        Expr::Some(inner) => walk_expr_subtree(inner, f),
-        Expr::EnumVariantWithData(_, _, args) | Expr::MacroRef(_, args) => {
+        ExprKind::Some(inner) => walk_expr_subtree(inner, f),
+        ExprKind::EnumVariantWithData(_, _, args) | ExprKind::MacroRef(_, args) => {
             for a in args {
                 walk_expr_subtree(a, f);
             }
         }
-        Expr::NamespacedCall { args, .. } => {
+        ExprKind::NamespacedCall { args, .. } => {
             for a in args {
                 walk_expr_subtree(a, f);
             }
         }
-        Expr::AddressOf {
+        ExprKind::AddressOf {
             args, with_params, ..
         } => {
             for a in args {
@@ -754,7 +828,7 @@ fn walk_expr_subtree(expr: &Expr, f: &mut impl FnMut(&Expr)) {
                 walk_expr_subtree(v, f);
             }
         }
-        Expr::Encode { value, .. } => walk_expr_subtree(value, f),
+        ExprKind::Encode { value, .. } => walk_expr_subtree(value, f),
         _ => {}
     }
 }
@@ -805,6 +879,7 @@ fn route_action_references_msg_sender(action: &RouteAction) -> bool {
                     .as_ref()
                     .is_some_and(expr_references_msg_sender)
         }
+        RouteAction::OnRevert { action, throw } => route_action_references_msg_sender(action) || route_action_references_msg_sender(throw),
         RouteAction::Rescue { action, .. } => route_action_references_msg_sender(action),
         RouteAction::ThrowCustom { args, .. } => args.iter().any(expr_references_msg_sender),
         RouteAction::Emit { args, .. } => args.iter().any(expr_references_msg_sender),
@@ -831,12 +906,16 @@ fn from_throw_key(fc: &FromClause) -> FromThrowKey {
 }
 
 // ---------------------------------------------------------------------------
-// V43: Temporal `^member` only inside member transform bodies
+// V43: Temporal `^member` outside transforms and actions
 // ---------------------------------------------------------------------------
 
-/// LANGUAGE.md scopes `^member` to member transforms. Using it in
-/// `where` / `from` / route actions / defaults would emit out-of-scope
-/// `next_*` locals on EVM (Wave 4 deferred follow-up for T-EVM-EX-013).
+/// The text V43 gives; V79 and L20 replace it with their own reason.
+const V43_REASON: &str =
+    "is not allowed in a `where`, a `from` or a member default: they run before the member is updated";
+
+/// `^member` is the state a phase commits, so it is read in member transforms
+/// and, after the commit, in route actions (C28). Route and phase `where` /
+/// `from` clauses and member defaults run before any commit.
 pub(super) fn check_temporal_ref_placement(entity: &Entity, diags: &mut Vec<Diagnostic>) {
     for route in &entity.routes {
         let route_ctx = format!("route '{}'", route.name);
@@ -879,9 +958,6 @@ pub(super) fn check_temporal_ref_placement(entity: &Entity, diags: &mut Vec<Diag
             }
             RouteBody::Unphased(_) => {}
         }
-        for action in route.body.all_actions() {
-            reject_temporal_in_action(action, &route_ctx, diags);
-        }
     }
 
     for member in &entity.members {
@@ -891,93 +967,114 @@ pub(super) fn check_temporal_ref_placement(entity: &Entity, diags: &mut Vec<Diag
     }
 }
 
+/// `^member` in a route action, reported under `code` with `reason`.
+pub(super) fn check_temporal_ref_in_actions(
+    entity: &Entity,
+    code: &'static str,
+    reason: &str,
+    diags: &mut Vec<Diagnostic>,
+) {
+    for route in &entity.routes {
+        let route_ctx = format!("route '{}'", route.name);
+        let mut found = Vec::new();
+        for action in route.body.all_actions() {
+            reject_temporal_in_action(action, &route_ctx, &mut found);
+        }
+        for mut d in found {
+            d.code = code;
+            d.message = d.message.replace(V43_REASON, reason);
+            diags.push(d);
+        }
+    }
+}
+
 fn reject_temporal_in_expr(expr: &Expr, ctx: &str, diags: &mut Vec<Diagnostic>) {
-    match expr {
-        Expr::TemporalRef(name) => {
+    match &expr.kind {
+        ExprKind::TemporalRef(name) => {
             diags.push(Diagnostic::error(
                 "V43",
                 format!(
-                    "Temporal reference '^{}' is only allowed inside a member transform body (found in {})",
-                    name, ctx
+                    "Temporal reference '^{}' {} (found in {})",
+                    name, V43_REASON, ctx
                 ),
             ));
         }
-        Expr::BinOp(l, _, r) => {
+        ExprKind::BinOp(l, _, r) => {
             reject_temporal_in_expr(l, ctx, diags);
             reject_temporal_in_expr(r, ctx, diags);
         }
-        Expr::UnaryOp(_, e)
-        | Expr::FieldAccess(e, _)
-        | Expr::Cast(e, _)
-        | Expr::Some(e)
-        | Expr::Closure(_, e)
-        | Expr::Encode { value: e, .. } => reject_temporal_in_expr(e, ctx, diags),
-        Expr::Index(e, idx) => {
+        ExprKind::UnaryOp(_, e)
+        | ExprKind::FieldAccess(e, _)
+        | ExprKind::Cast(e, _)
+        | ExprKind::Some(e)
+        | ExprKind::Closure(_, e)
+        | ExprKind::Encode { value: e, .. } => reject_temporal_in_expr(e, ctx, diags),
+        ExprKind::Index(e, idx) => {
             reject_temporal_in_expr(e, ctx, diags);
             reject_temporal_in_expr(idx, ctx, diags);
         }
-        Expr::MethodCall(e, _, args) => {
+        ExprKind::MethodCall(e, _, args) => {
             reject_temporal_in_expr(e, ctx, diags);
             for a in args {
                 reject_temporal_in_expr(a, ctx, diags);
             }
         }
-        Expr::FnCall(_, args)
-        | Expr::MacroRef(_, args)
-        | Expr::Tuple(args)
-        | Expr::ArrayLit(args)
-        | Expr::EnumVariantWithData(_, _, args) => {
+        ExprKind::FnCall(_, args)
+        | ExprKind::MacroRef(_, args)
+        | ExprKind::Tuple(args)
+        | ExprKind::ArrayLit(args)
+        | ExprKind::EnumVariantWithData(_, _, args) => {
             for a in args {
                 reject_temporal_in_expr(a, ctx, diags);
             }
         }
-        Expr::NamespacedCall { args, .. } => {
+        ExprKind::NamespacedCall { args, .. } => {
             for a in args {
                 reject_temporal_in_expr(a, ctx, diags);
             }
         }
-        Expr::If(c, t, e) => {
+        ExprKind::If(c, t, e) => {
             reject_temporal_in_expr(c, ctx, diags);
             reject_temporal_in_expr(t, ctx, diags);
             if let Some(el) = e {
                 reject_temporal_in_expr(el, ctx, diags);
             }
         }
-        Expr::Let(_, val, body) => {
+        ExprKind::Let(_, val, body) => {
             reject_temporal_in_expr(val, ctx, diags);
             reject_temporal_in_expr(body, ctx, diags);
         }
-        Expr::Block(items) => {
+        ExprKind::Block(items) => {
             for e in items {
                 reject_temporal_in_expr(e, ctx, diags);
             }
         }
-        Expr::RecordConstruct(_, fields) => {
+        ExprKind::RecordConstruct(_, fields) => {
             for (_, v) in fields {
                 reject_temporal_in_expr(v, ctx, diags);
             }
         }
-        Expr::RecordUpdate(base, fields) => {
+        ExprKind::RecordUpdate(base, fields) => {
             reject_temporal_in_expr(base, ctx, diags);
             for (_, v) in fields {
                 reject_temporal_in_expr(v, ctx, diags);
             }
         }
-        Expr::Match(subj, arms) => {
+        ExprKind::Match(subj, arms) => {
             reject_temporal_in_expr(subj, ctx, diags);
             for arm in arms {
                 reject_temporal_in_expr(&arm.body, ctx, diags);
             }
         }
-        Expr::Range(s, e) => {
+        ExprKind::Range(s, e) => {
             reject_temporal_in_expr(s, ctx, diags);
             reject_temporal_in_expr(e, ctx, diags);
         }
-        Expr::For(_, iter, body) => {
+        ExprKind::For(_, iter, body) => {
             reject_temporal_in_expr(iter, ctx, diags);
             reject_temporal_in_expr(body, ctx, diags);
         }
-        Expr::AddressOf {
+        ExprKind::AddressOf {
             args, with_params, ..
         } => {
             for a in args {
@@ -1044,6 +1141,10 @@ fn reject_temporal_in_action(action: &RouteAction, route_ctx: &str, diags: &mut 
             if let Some(opts) = send_options {
                 reject_temporal_in_expr(opts, &format!("{} deploy options", route_ctx), diags);
             }
+        }
+        RouteAction::OnRevert { action, throw } => {
+            reject_temporal_in_action(action, route_ctx, diags);
+            reject_temporal_in_action(throw, route_ctx, diags);
         }
         RouteAction::Rescue { action, .. } => {
             reject_temporal_in_action(action, route_ctx, diags);
@@ -1345,6 +1446,11 @@ fn check_pure_route_action(
                 ),
             ));
         }
+        RouteAction::OnRevert { action, throw } => {
+            for a in [action, throw] {
+                check_pure_route_action(a, route_name, entity_name, route_params, member_names, diags);
+            }
+        }
         RouteAction::Rescue { tag, action } => {
             diags.push(Diagnostic::error(
                 "V11",
@@ -1442,8 +1548,8 @@ fn check_pure_route_expr(
     member_names: &HashSet<&str>,
     diags: &mut Vec<Diagnostic>,
 ) {
-    match expr {
-        Expr::MsgField(field) => {
+    match &expr.kind {
+        ExprKind::MsgField(field) => {
             diags.push(Diagnostic::error(
                 "V11",
                 format!(
@@ -1452,7 +1558,7 @@ fn check_pure_route_expr(
                 ),
             ));
         }
-        Expr::SysField(field) => {
+        ExprKind::SysField(field) => {
             diags.push(Diagnostic::error(
                 "V11",
                 format!(
@@ -1461,7 +1567,7 @@ fn check_pure_route_expr(
                 ),
             ));
         }
-        Expr::TemporalRef(name) => {
+        ExprKind::TemporalRef(name) => {
             diags.push(Diagnostic::error(
                 "V11",
                 format!(
@@ -1470,7 +1576,7 @@ fn check_pure_route_expr(
                 ),
             ));
         }
-        Expr::MacroRef(name, args) => {
+        ExprKind::MacroRef(name, args) => {
             diags.push(Diagnostic::error(
                 "V11",
                 format!(
@@ -1489,7 +1595,7 @@ fn check_pure_route_expr(
                 );
             }
         }
-        Expr::Ident(name) => {
+        ExprKind::Ident(name) => {
             if member_names.contains(name.as_str()) && !route_params.contains(name.as_str()) {
                 diags.push(Diagnostic::error(
                     "V11",
@@ -1500,7 +1606,7 @@ fn check_pure_route_expr(
                 ));
             }
         }
-        Expr::BinOp(l, _, r) => {
+        ExprKind::BinOp(l, _, r) => {
             check_pure_route_expr(
                 l,
                 route_name,
@@ -1518,7 +1624,7 @@ fn check_pure_route_expr(
                 diags,
             );
         }
-        Expr::UnaryOp(_, e) | Expr::FieldAccess(e, _) | Expr::Cast(e, _) => {
+        ExprKind::UnaryOp(_, e) | ExprKind::FieldAccess(e, _) | ExprKind::Cast(e, _) => {
             check_pure_route_expr(
                 e,
                 route_name,
@@ -1528,7 +1634,7 @@ fn check_pure_route_expr(
                 diags,
             );
         }
-        Expr::Index(e, idx) => {
+        ExprKind::Index(e, idx) => {
             check_pure_route_expr(
                 e,
                 route_name,
@@ -1546,7 +1652,7 @@ fn check_pure_route_expr(
                 diags,
             );
         }
-        Expr::MethodCall(e, _, args) => {
+        ExprKind::MethodCall(e, _, args) => {
             check_pure_route_expr(
                 e,
                 route_name,
@@ -1566,7 +1672,7 @@ fn check_pure_route_expr(
                 );
             }
         }
-        Expr::FnCall(_, args) => {
+        ExprKind::FnCall(_, args) => {
             for a in args {
                 check_pure_route_expr(
                     a,
@@ -1578,7 +1684,7 @@ fn check_pure_route_expr(
                 );
             }
         }
-        Expr::If(cond, then_e, else_e) => {
+        ExprKind::If(cond, then_e, else_e) => {
             check_pure_route_expr(
                 cond,
                 route_name,
@@ -1606,7 +1712,7 @@ fn check_pure_route_expr(
                 );
             }
         }
-        Expr::Let(pat, val, body) => {
+        ExprKind::Let(pat, val, body) => {
             check_pure_route_expr(
                 val,
                 route_name,
@@ -1626,7 +1732,7 @@ fn check_pure_route_expr(
                 diags,
             );
         }
-        Expr::Block(stmts) => {
+        ExprKind::Block(stmts) => {
             for s in stmts {
                 check_pure_route_expr(
                     s,
@@ -1638,7 +1744,7 @@ fn check_pure_route_expr(
                 );
             }
         }
-        Expr::RecordConstruct(_, fields) => {
+        ExprKind::RecordConstruct(_, fields) => {
             for (_, v) in fields {
                 check_pure_route_expr(
                     v,
@@ -1650,7 +1756,7 @@ fn check_pure_route_expr(
                 );
             }
         }
-        Expr::RecordUpdate(base, fields) => {
+        ExprKind::RecordUpdate(base, fields) => {
             check_pure_route_expr(
                 base,
                 route_name,
@@ -1670,7 +1776,7 @@ fn check_pure_route_expr(
                 );
             }
         }
-        Expr::Closure(params, body) => {
+        ExprKind::Closure(params, body) => {
             let mut extended = route_params.clone();
             for p in params {
                 collect_pattern_names(p, &mut extended);
@@ -1684,7 +1790,7 @@ fn check_pure_route_expr(
                 diags,
             );
         }
-        Expr::Tuple(elems) | Expr::ArrayLit(elems) => {
+        ExprKind::Tuple(elems) | ExprKind::ArrayLit(elems) => {
             for e in elems {
                 check_pure_route_expr(
                     e,
@@ -1696,7 +1802,7 @@ fn check_pure_route_expr(
                 );
             }
         }
-        Expr::Match(subject, arms) => {
+        ExprKind::Match(subject, arms) => {
             check_pure_route_expr(
                 subject,
                 route_name,
@@ -1718,7 +1824,28 @@ fn check_pure_route_expr(
                 );
             }
         }
-        Expr::Some(inner) => {
+        // `evm::balance` / `codeSize` / `blockhash` read the world, as in a
+        // `pure fn` (V4); the hash and signature intrinsics stay pure.
+        ExprKind::NamespacedCall { namespace, name, args, .. } | ExprKind::EnumVariantWithData(namespace, name, args)
+            if namespace == "evm" =>
+        {
+            if !matches!(
+                name.as_str(),
+                "ecrecover" | "keccak256" | "keccak256Packed" | "sha256" | "ripemd160" | "encodeCall"
+            ) {
+                diags.push(Diagnostic::error(
+                    "V11",
+                    format!(
+                        "Pure route '{}' in entity '{}' references evm::{}(...) (impure)",
+                        route_name, entity_name, name
+                    ),
+                ));
+            }
+            for a in args {
+                check_pure_route_expr(a, route_name, entity_name, route_params, member_names, diags);
+            }
+        }
+        ExprKind::Some(inner) => {
             check_pure_route_expr(
                 inner,
                 route_name,
@@ -1728,7 +1855,7 @@ fn check_pure_route_expr(
                 diags,
             );
         }
-        Expr::EnumVariantWithData(_, _, args) => {
+        ExprKind::EnumVariantWithData(_, _, args) => {
             for a in args {
                 check_pure_route_expr(
                     a,
@@ -1740,7 +1867,7 @@ fn check_pure_route_expr(
                 );
             }
         }
-        Expr::NamespacedCall { args, .. } => {
+        ExprKind::NamespacedCall { args, .. } => {
             for a in args {
                 check_pure_route_expr(
                     a,
@@ -1752,7 +1879,7 @@ fn check_pure_route_expr(
                 );
             }
         }
-        Expr::Range(start, end) => {
+        ExprKind::Range(start, end) => {
             check_pure_route_expr(
                 start,
                 route_name,
@@ -1770,7 +1897,7 @@ fn check_pure_route_expr(
                 diags,
             );
         }
-        Expr::For(pat, iter, body) => {
+        ExprKind::For(pat, iter, body) => {
             check_pure_route_expr(
                 iter,
                 route_name,
@@ -1790,22 +1917,22 @@ fn check_pure_route_expr(
                 diags,
             );
         }
-        Expr::TraceField(_) | Expr::TraceCall { .. } => {
+        ExprKind::TraceField(_) | ExprKind::TraceCall { .. } => {
             diags.push(Diagnostic::error("I16",
                 format!("route '{}' in entity '{}': trace:: accessors are only valid inside invariant 'assume'/'check' expressions",
                     route_name, entity_name)));
         }
-        Expr::IntLiteral(_)
+        ExprKind::IntLiteral(_)
        
        
-        | Expr::StringLiteral(_)
-        | Expr::BytesLiteral(_)
-        | Expr::BoolLiteral(_)
-        | Expr::EmptyCollection
-        | Expr::EnumVariant(_, _)
-        | Expr::None
-        | Expr::AddressOf { .. }
-        | Expr::Encode { .. } => {}
+        | ExprKind::StringLiteral(_)
+        | ExprKind::BytesLiteral(_)
+        | ExprKind::BoolLiteral(_)
+        | ExprKind::EmptyCollection
+        | ExprKind::EnumVariant(_, _)
+        | ExprKind::None
+        | ExprKind::AddressOf { .. }
+        | ExprKind::Encode { .. } => {}
     }
 }
 
@@ -1847,8 +1974,8 @@ fn check_purity_expr(
     allowed_idents: &HashSet<&str>,
     diags: &mut Vec<Diagnostic>,
 ) {
-    match expr {
-        Expr::Ident(name) if !allowed_idents.contains(name.as_str()) && state.contains(name.as_str()) => {
+    match &expr.kind {
+        ExprKind::Ident(name) if !allowed_idents.contains(name.as_str()) && state.contains(name.as_str()) => {
             diags.push(Diagnostic::error(
                 "V4",
                 format!(
@@ -1857,7 +1984,7 @@ fn check_purity_expr(
                 ),
             ));
         }
-        Expr::MsgField(field) => {
+        ExprKind::MsgField(field) => {
             diags.push(Diagnostic::error(
                 "V4",
                 format!(
@@ -1866,7 +1993,7 @@ fn check_purity_expr(
                 ),
             ));
         }
-        Expr::SysField(field) => {
+        ExprKind::SysField(field) => {
             diags.push(Diagnostic::error(
                 "V4",
                 format!(
@@ -1875,7 +2002,7 @@ fn check_purity_expr(
                 ),
             ));
         }
-        Expr::TemporalRef(name) => {
+        ExprKind::TemporalRef(name) => {
             diags.push(Diagnostic::error(
                 "V4",
                 format!(
@@ -1884,7 +2011,7 @@ fn check_purity_expr(
                 ),
             ));
         }
-        Expr::MacroRef(name, args) => {
+        ExprKind::MacroRef(name, args) => {
             diags.push(Diagnostic::error(
                 "V4",
                 format!(
@@ -1896,70 +2023,70 @@ fn check_purity_expr(
                 check_purity_expr(a, fn_name, state, allowed_idents, diags);
             }
         }
-        Expr::BinOp(l, _, r) => {
+        ExprKind::BinOp(l, _, r) => {
             check_purity_expr(l, fn_name, state, allowed_idents, diags);
             check_purity_expr(r, fn_name, state, allowed_idents, diags);
         }
-        Expr::UnaryOp(_, e) => check_purity_expr(e, fn_name, state, allowed_idents, diags),
-        Expr::FieldAccess(e, _) => check_purity_expr(e, fn_name, state, allowed_idents, diags),
-        Expr::Index(e, idx) => {
+        ExprKind::UnaryOp(_, e) => check_purity_expr(e, fn_name, state, allowed_idents, diags),
+        ExprKind::FieldAccess(e, _) => check_purity_expr(e, fn_name, state, allowed_idents, diags),
+        ExprKind::Index(e, idx) => {
             check_purity_expr(e, fn_name, state, allowed_idents, diags);
             check_purity_expr(idx, fn_name, state, allowed_idents, diags);
         }
-        Expr::MethodCall(e, _, args) => {
+        ExprKind::MethodCall(e, _, args) => {
             check_purity_expr(e, fn_name, state, allowed_idents, diags);
             for a in args {
                 check_purity_expr(a, fn_name, state, allowed_idents, diags);
             }
         }
-        Expr::FnCall(_, args) => {
+        ExprKind::FnCall(_, args) => {
             for a in args {
                 check_purity_expr(a, fn_name, state, allowed_idents, diags);
             }
         }
-        Expr::If(cond, then_e, else_e) => {
+        ExprKind::If(cond, then_e, else_e) => {
             check_purity_expr(cond, fn_name, state, allowed_idents, diags);
             check_purity_expr(then_e, fn_name, state, allowed_idents, diags);
             if let Some(el) = else_e {
                 check_purity_expr(el, fn_name, state, allowed_idents, diags);
             }
         }
-        Expr::Let(pat, val, body) => {
+        ExprKind::Let(pat, val, body) => {
             check_purity_expr(val, fn_name, state, allowed_idents, diags);
             let mut extended = allowed_idents.clone();
             collect_pattern_names(pat, &mut extended);
             check_purity_expr(body, fn_name, state, &extended, diags);
         }
-        Expr::Block(stmts) => {
+        ExprKind::Block(stmts) => {
             for s in stmts {
                 check_purity_expr(s, fn_name, state, allowed_idents, diags);
             }
         }
-        Expr::RecordConstruct(_, fields) => {
+        ExprKind::RecordConstruct(_, fields) => {
             for (_, v) in fields {
                 check_purity_expr(v, fn_name, state, allowed_idents, diags);
             }
         }
-        Expr::RecordUpdate(base, fields) => {
+        ExprKind::RecordUpdate(base, fields) => {
             check_purity_expr(base, fn_name, state, allowed_idents, diags);
             for (_, v) in fields {
                 check_purity_expr(v, fn_name, state, allowed_idents, diags);
             }
         }
-        Expr::Closure(params, body) => {
+        ExprKind::Closure(params, body) => {
             let mut extended = allowed_idents.clone();
             for p in params {
                 collect_pattern_names(p, &mut extended);
             }
             check_purity_expr(body, fn_name, state, &extended, diags);
         }
-        Expr::Cast(e, _) => check_purity_expr(e, fn_name, state, allowed_idents, diags),
-        Expr::Tuple(elems) => {
+        ExprKind::Cast(e, _) => check_purity_expr(e, fn_name, state, allowed_idents, diags),
+        ExprKind::Tuple(elems) => {
             for e in elems {
                 check_purity_expr(e, fn_name, state, allowed_idents, diags);
             }
         }
-        Expr::Match(subject, arms) => {
+        ExprKind::Match(subject, arms) => {
             check_purity_expr(subject, fn_name, state, allowed_idents, diags);
             for arm in arms {
                 let mut extended = allowed_idents.clone();
@@ -1967,26 +2094,26 @@ fn check_purity_expr(
                 check_purity_expr(&arm.body, fn_name, state, &extended, diags);
             }
         }
-        Expr::Some(inner) => check_purity_expr(inner, fn_name, state, allowed_idents, diags),
-        Expr::ArrayLit(elems) => {
+        ExprKind::Some(inner) => check_purity_expr(inner, fn_name, state, allowed_idents, diags),
+        ExprKind::ArrayLit(elems) => {
             for e in elems {
                 check_purity_expr(e, fn_name, state, allowed_idents, diags);
             }
         }
-        Expr::EnumVariantWithData(enum_name, variant, args) => {
+        ExprKind::EnumVariantWithData(enum_name, variant, args) => {
             // `evm::foo(args)` parses as `EnumVariantWithData("evm",
             // "foo", args)` (the LALRPOP grammar reuses the
             // `<Ident>::<Ident>(args)` rule for both enum variants and
             // EVM-namespace calls). Apply the same pure-intrinsic
             // allowlist as the `NamespacedCall` arm so that
             // `evm::balance` / `evm::blockhash` inside a `pure fn` are
-            // flagged with V4 while `evm::ecrecover`,
-            // `evm::keccak256Packed`, `evm::sha256`, and `evm::ripemd160`
-            // remain pure.
+            // flagged with V4 while `evm::ecrecover`, `evm::keccak256`,
+            // `evm::keccak256Packed`, `evm::sha256`, `evm::ripemd160` and
+            // `evm::encodeCall` remain pure (LANGUAGE.md intrinsic table).
             if enum_name == "evm" {
                 let is_pure_intrinsic = matches!(
                     variant.as_str(),
-                    "ecrecover" | "keccak256Packed" | "sha256" | "ripemd160"
+                    "ecrecover" | "keccak256" | "keccak256Packed" | "sha256" | "ripemd160" | "encodeCall"
                 );
                 if !is_pure_intrinsic {
                     diags.push(Diagnostic::error(
@@ -2002,22 +2129,22 @@ fn check_purity_expr(
                 check_purity_expr(a, fn_name, state, allowed_idents, diags);
             }
         }
-        Expr::NamespacedCall {
+        ExprKind::NamespacedCall {
             namespace,
             name,
             args,
             ..
         } => {
             if namespace == "evm" {
-                // `evm::ecrecover`, `evm::keccak256Packed`, `evm::sha256`,
-                // and `evm::ripemd160` are pure EVM-target intrinsics
+                // `evm::ecrecover`, `evm::keccak256`, `evm::keccak256Packed`,
+                // `evm::sha256` and `evm::ripemd160` are pure EVM-target intrinsics
                 // (deterministic, no state read or write — they map onto
                 // EVM precompiles 0x01-0x03 plus the Solidity hash globals).
                 // `evm::balance` and `evm::blockhash` read live state /
                 // block context and are therefore impure.
                 let is_pure_intrinsic = matches!(
                     name.as_str(),
-                    "ecrecover" | "keccak256Packed" | "sha256" | "ripemd160"
+                    "ecrecover" | "keccak256" | "keccak256Packed" | "sha256" | "ripemd160" | "encodeCall"
                 );
                 if !is_pure_intrinsic {
                     diags.push(Diagnostic::error(
@@ -2033,32 +2160,32 @@ fn check_purity_expr(
                 check_purity_expr(a, fn_name, state, allowed_idents, diags);
             }
         }
-        Expr::Range(start, end) => {
+        ExprKind::Range(start, end) => {
             check_purity_expr(start, fn_name, state, allowed_idents, diags);
             check_purity_expr(end, fn_name, state, allowed_idents, diags);
         }
-        Expr::For(pat, iter, body) => {
+        ExprKind::For(pat, iter, body) => {
             check_purity_expr(iter, fn_name, state, allowed_idents, diags);
             let mut extended = allowed_idents.clone();
             collect_pattern_names(pat, &mut extended);
             check_purity_expr(body, fn_name, state, &extended, diags);
         }
-        Expr::TraceField(_) | Expr::TraceCall { .. } => {
+        ExprKind::TraceField(_) | ExprKind::TraceCall { .. } => {
             diags.push(Diagnostic::error("I16",
                 format!("Pure function '{}': trace:: accessors are only valid inside invariant 'assume'/'check' expressions", fn_name)));
         }
-        Expr::IntLiteral(_)
+        ExprKind::IntLiteral(_)
        
        
-        | Expr::StringLiteral(_)
-        | Expr::BytesLiteral(_)
-        | Expr::BoolLiteral(_)
-        | Expr::EmptyCollection
-        | Expr::Ident(_)
-        | Expr::EnumVariant(_, _)
-        | Expr::None
-        | Expr::AddressOf { .. }
-        | Expr::Encode { .. } => {}
+        | ExprKind::StringLiteral(_)
+        | ExprKind::BytesLiteral(_)
+        | ExprKind::BoolLiteral(_)
+        | ExprKind::EmptyCollection
+        | ExprKind::Ident(_)
+        | ExprKind::EnumVariant(_, _)
+        | ExprKind::None
+        | ExprKind::AddressOf { .. }
+        | ExprKind::Encode { .. } => {}
     }
 }
 
@@ -2082,13 +2209,13 @@ pub(super) fn check_constant_values(entity: &Entity, diags: &mut Vec<Diagnostic>
 
 fn is_const_expr(expr: &Expr) -> bool {
     matches!(
-        expr,
-        Expr::IntLiteral(_)
+        &expr.kind,
+        ExprKind::IntLiteral(_)
            
            
-            | Expr::StringLiteral(_)
-            | Expr::BytesLiteral(_)
-            | Expr::BoolLiteral(_)
+            | ExprKind::StringLiteral(_)
+            | ExprKind::BytesLiteral(_)
+            | ExprKind::BoolLiteral(_)
     )
 }
 
@@ -2165,7 +2292,7 @@ pub(super) fn check_bare_stdlib_calls_pure_fns(program: &Program, diags: &mut Ve
         };
         let called = std::cell::RefCell::new(Vec::new());
         let _ = crate::codegen::solidity::core::types::subst_expr_where(&pf.body, &|e| {
-            if let Expr::FnCall(name, _) = e {
+            if let ExprKind::FnCall(name, _) = &e.kind {
                 called.borrow_mut().push(name.clone());
             }
             None
@@ -2192,7 +2319,7 @@ pub(super) fn check_undefined_refs(
     // Phase Library-3: every library's `pure fn` is callable from
     // entity bodies that have `using LibName for T;` in scope. The
     // method-call rewrite (codegen/using_rewrite) turns `recv.fn(args)`
-    // into `Expr::FnCall("fn", ...)`, so V8 must accept those names.
+    // into `ExprKind::FnCall("fn", ...)`, so V8 must accept those names.
     for lib in libraries {
         for pf in &lib.pure_fns {
             known_fns.insert(pf.name.as_str());
@@ -2352,20 +2479,20 @@ fn infer_transform_body_type(
     route: &Route,
     pure_fns: &[PureFn],
 ) -> Option<Type> {
-    match expr {
-        Expr::StringLiteral(_) => Some(Type::Simple("String".to_string())),
-        Expr::IntLiteral(_) => Some(Type::Simple("u64".to_string())),
-        Expr::BoolLiteral(_) => Some(Type::Simple("bool".to_string())),
-        Expr::FnCall(name, _) => pure_fns
+    match &expr.kind {
+        ExprKind::StringLiteral(_) => Some(Type::Simple("String".to_string())),
+        ExprKind::IntLiteral(_) => Some(Type::Simple("u64".to_string())),
+        ExprKind::BoolLiteral(_) => Some(Type::Simple("bool".to_string())),
+        ExprKind::FnCall(name, _) => pure_fns
             .iter()
             .find(|f| f.name == *name)
             .map(|f| f.return_type.clone()),
-        Expr::NamespacedCall {
+        ExprKind::NamespacedCall {
             namespace, name, ..
         } if namespace.starts_with("std::") => {
             crate::codegen::stdlib::infer_std_call_return_type(namespace, name)
         }
-        Expr::Ident(name) => entity
+        ExprKind::Ident(name) => entity
             .members
             .iter()
             .find(|m| m.name == *name)
@@ -2471,7 +2598,23 @@ fn transform_types_compatible(member_ty: &Type, body_ty: &Type, body: &Expr) -> 
     if is_string_type(member_ty) && is_string_type(body_ty) {
         return true;
     }
+    // The digest is `bytes`; a `Vec<u8>` is its second reading.
+    if matches!(member_ty, Type::Simple(n) if n == "bytes") && yields_sha256(body) {
+        return true;
+    }
     false
+}
+
+/// Every value `e` can yield is a `std::crypto::sha256` call.
+fn yields_sha256(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::NamespacedCall { namespace, name, .. } => namespace == "std::crypto" && name == "sha256",
+        ExprKind::Let(_, _, body) => yields_sha256(body),
+        ExprKind::Block(items) => items.last().is_some_and(yields_sha256),
+        ExprKind::If(_, t, Some(f)) => yields_sha256(t) && yields_sha256(f),
+        ExprKind::Match(_, arms) => !arms.is_empty() && arms.iter().all(|a| yields_sha256(&a.body)),
+        _ => false,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2497,54 +2640,54 @@ fn pattern_binds_name(pat: &Pattern, name: &str) -> bool {
 }
 
 fn expr_mentions_binding(expr: &Expr, name: &str) -> bool {
-    match expr {
-        Expr::Ident(n) => n == name,
-        Expr::Let(pat, val, body) => {
+    match &expr.kind {
+        ExprKind::Ident(n) => n == name,
+        ExprKind::Let(pat, val, body) => {
             expr_mentions_binding(val, name)
                 || (!pattern_binds_name(pat, name) && expr_mentions_binding(body, name))
         }
-        Expr::BinOp(l, _, r) => expr_mentions_binding(l, name) || expr_mentions_binding(r, name),
-        Expr::UnaryOp(_, e) | Expr::Some(e) | Expr::Closure(_, e) => expr_mentions_binding(e, name),
-        Expr::FnCall(_, args)
-        | Expr::MacroRef(_, args)
-        | Expr::NamespacedCall { args, .. }
-        | Expr::EnumVariantWithData(_, _, args)
-        | Expr::ArrayLit(args) => args.iter().any(|a| expr_mentions_binding(a, name)),
-        Expr::MethodCall(base, _, args) => {
+        ExprKind::BinOp(l, _, r) => expr_mentions_binding(l, name) || expr_mentions_binding(r, name),
+        ExprKind::UnaryOp(_, e) | ExprKind::Some(e) | ExprKind::Closure(_, e) => expr_mentions_binding(e, name),
+        ExprKind::FnCall(_, args)
+        | ExprKind::MacroRef(_, args)
+        | ExprKind::NamespacedCall { args, .. }
+        | ExprKind::EnumVariantWithData(_, _, args)
+        | ExprKind::ArrayLit(args) => args.iter().any(|a| expr_mentions_binding(a, name)),
+        ExprKind::MethodCall(base, _, args) => {
             expr_mentions_binding(base, name) || args.iter().any(|a| expr_mentions_binding(a, name))
         }
-        Expr::If(c, t, e) => {
+        ExprKind::If(c, t, e) => {
             expr_mentions_binding(c, name)
                 || expr_mentions_binding(t, name)
                 || e.as_ref().is_some_and(|el| expr_mentions_binding(el, name))
         }
-        Expr::Match(s, arms) => {
+        ExprKind::Match(s, arms) => {
             expr_mentions_binding(s, name)
                 || arms
                     .iter()
                     .any(|arm| expr_mentions_binding(&arm.body, name))
         }
-        Expr::Tuple(items) | Expr::Block(items) => {
+        ExprKind::Tuple(items) | ExprKind::Block(items) => {
             items.iter().any(|i| expr_mentions_binding(i, name))
         }
-        Expr::RecordConstruct(_, fields) => {
+        ExprKind::RecordConstruct(_, fields) => {
             fields.iter().any(|(_, v)| expr_mentions_binding(v, name))
         }
-        Expr::RecordUpdate(base, fields) => {
+        ExprKind::RecordUpdate(base, fields) => {
             expr_mentions_binding(base, name)
                 || fields.iter().any(|(_, v)| expr_mentions_binding(v, name))
         }
-        Expr::FieldAccess(base, _) => expr_mentions_binding(base, name),
-        Expr::Index(base, idx) => {
+        ExprKind::FieldAccess(base, _) => expr_mentions_binding(base, name),
+        ExprKind::Index(base, idx) => {
             expr_mentions_binding(base, name) || expr_mentions_binding(idx, name)
         }
-        Expr::Cast(e, _) => expr_mentions_binding(e, name),
-        Expr::Range(s, e) => expr_mentions_binding(s, name) || expr_mentions_binding(e, name),
-        Expr::For(pat, iter, body) => {
+        ExprKind::Cast(e, _) => expr_mentions_binding(e, name),
+        ExprKind::Range(s, e) => expr_mentions_binding(s, name) || expr_mentions_binding(e, name),
+        ExprKind::For(pat, iter, body) => {
             expr_mentions_binding(iter, name)
                 || (!pattern_binds_name(pat, name) && expr_mentions_binding(body, name))
         }
-        Expr::AddressOf {
+        ExprKind::AddressOf {
             args, with_params, ..
         } => {
             args.iter().any(|a| expr_mentions_binding(a, name))
@@ -2552,21 +2695,21 @@ fn expr_mentions_binding(expr: &Expr, name: &str) -> bool {
                     .iter()
                     .any(|(_, v)| expr_mentions_binding(v, name))
         }
-        Expr::Encode { value, .. } => expr_mentions_binding(value, name),
-        Expr::IntLiteral(_)
+        ExprKind::Encode { value, .. } => expr_mentions_binding(value, name),
+        ExprKind::IntLiteral(_)
        
        
-        | Expr::StringLiteral(_)
-        | Expr::BytesLiteral(_)
-        | Expr::BoolLiteral(_)
-        | Expr::EmptyCollection
-        | Expr::EnumVariant(_, _)
-        | Expr::None
-        | Expr::MsgField(_)
-        | Expr::SysField(_)
-        | Expr::TraceField(_)
-        | Expr::TraceCall { .. }
-        | Expr::TemporalRef(_) => false,
+        | ExprKind::StringLiteral(_)
+        | ExprKind::BytesLiteral(_)
+        | ExprKind::BoolLiteral(_)
+        | ExprKind::EmptyCollection
+        | ExprKind::EnumVariant(_, _)
+        | ExprKind::None
+        | ExprKind::MsgField(_)
+        | ExprKind::SysField(_)
+        | ExprKind::TraceField(_)
+        | ExprKind::TraceCall { .. }
+        | ExprKind::TemporalRef(_) => false,
     }
 }
 
@@ -2630,6 +2773,7 @@ fn action_mentions_binding(action: &RouteAction, name: &str) -> bool {
         RouteAction::For { iter, body, .. } => {
             expr_mentions_binding(iter, name) || actions_mention_binding(body, name)
         }
+        RouteAction::OnRevert { action, throw } => action_mentions_binding(action, name) || action_mentions_binding(throw, name),
         RouteAction::Rescue { action, .. } => action_mentions_binding(action, name),
         RouteAction::Throw { .. } => false,
     }
@@ -2684,6 +2828,10 @@ fn check_unused_lets_in_actions(actions: &[RouteAction], ctx: &str, diags: &mut 
             }
             RouteAction::For { body, .. } => {
                 check_unused_lets_in_actions(body, &format!("{ctx} for-body"), diags);
+            }
+            RouteAction::OnRevert { action: inner, throw } => {
+                check_unused_lets_in_actions(std::slice::from_ref(inner), ctx, diags);
+                check_unused_lets_in_actions(std::slice::from_ref(throw), ctx, diags);
             }
             RouteAction::Rescue { action: inner, .. } => {
                 check_unused_lets_in_actions(std::slice::from_ref(inner), ctx, diags);
@@ -2755,6 +2903,10 @@ fn check_unused_lets_in_phases(
                 RouteAction::For { body, .. } => {
                     check_unused_lets_in_actions(body, &format!("{ctx} for-body"), diags);
                 }
+                RouteAction::OnRevert { action: inner, throw } => {
+                    check_unused_lets_in_actions(std::slice::from_ref(inner), &ctx, diags);
+                    check_unused_lets_in_actions(std::slice::from_ref(throw), &ctx, diags);
+                }
                 RouteAction::Rescue { action: inner, .. } => {
                     check_unused_lets_in_actions(std::slice::from_ref(inner), &ctx, diags);
                 }
@@ -2772,8 +2924,8 @@ pub(super) fn check_unused_route_lets_entity(entity: &Entity, diags: &mut Vec<Di
 }
 
 fn check_unused_lets_expr(expr: &Expr, ctx: &str, diags: &mut Vec<Diagnostic>) {
-    match expr {
-        Expr::Let(pat, val, body) => {
+    match &expr.kind {
+        ExprKind::Let(pat, val, body) => {
             check_unused_lets_expr(val, ctx, diags);
             for name in pattern_bound_idents(pat) {
                 if !expr_mentions_binding(body, &name) {
@@ -2782,77 +2934,77 @@ fn check_unused_lets_expr(expr: &Expr, ctx: &str, diags: &mut Vec<Diagnostic>) {
             }
             check_unused_lets_expr(body, ctx, diags);
         }
-        Expr::Block(items) => {
+        ExprKind::Block(items) => {
             for item in items {
                 check_unused_lets_expr(item, ctx, diags);
             }
         }
-        Expr::If(c, t, e) => {
+        ExprKind::If(c, t, e) => {
             check_unused_lets_expr(c, ctx, diags);
             check_unused_lets_expr(t, ctx, diags);
             if let Some(el) = e {
                 check_unused_lets_expr(el, ctx, diags);
             }
         }
-        Expr::Match(s, arms) => {
+        ExprKind::Match(s, arms) => {
             check_unused_lets_expr(s, ctx, diags);
             for arm in arms {
                 check_unused_lets_expr(&arm.body, ctx, diags);
             }
         }
-        Expr::BinOp(l, _, r) => {
+        ExprKind::BinOp(l, _, r) => {
             check_unused_lets_expr(l, ctx, diags);
             check_unused_lets_expr(r, ctx, diags);
         }
-        Expr::UnaryOp(_, e)
-        | Expr::Some(e)
-        | Expr::Closure(_, e)
-        | Expr::Cast(e, _)
-        | Expr::FieldAccess(e, _) => check_unused_lets_expr(e, ctx, diags),
-        Expr::Index(base, idx) => {
+        ExprKind::UnaryOp(_, e)
+        | ExprKind::Some(e)
+        | ExprKind::Closure(_, e)
+        | ExprKind::Cast(e, _)
+        | ExprKind::FieldAccess(e, _) => check_unused_lets_expr(e, ctx, diags),
+        ExprKind::Index(base, idx) => {
             check_unused_lets_expr(base, ctx, diags);
             check_unused_lets_expr(idx, ctx, diags);
         }
-        Expr::FnCall(_, args)
-        | Expr::MacroRef(_, args)
-        | Expr::NamespacedCall { args, .. }
-        | Expr::EnumVariantWithData(_, _, args)
-        | Expr::ArrayLit(args) => {
+        ExprKind::FnCall(_, args)
+        | ExprKind::MacroRef(_, args)
+        | ExprKind::NamespacedCall { args, .. }
+        | ExprKind::EnumVariantWithData(_, _, args)
+        | ExprKind::ArrayLit(args) => {
             for a in args {
                 check_unused_lets_expr(a, ctx, diags);
             }
         }
-        Expr::MethodCall(base, _, args) => {
+        ExprKind::MethodCall(base, _, args) => {
             check_unused_lets_expr(base, ctx, diags);
             for a in args {
                 check_unused_lets_expr(a, ctx, diags);
             }
         }
-        Expr::Tuple(items) => {
+        ExprKind::Tuple(items) => {
             for item in items {
                 check_unused_lets_expr(item, ctx, diags);
             }
         }
-        Expr::For(_, iter, body) => {
+        ExprKind::For(_, iter, body) => {
             check_unused_lets_expr(iter, ctx, diags);
             check_unused_lets_expr(body, ctx, diags);
         }
-        Expr::Range(s, e) => {
+        ExprKind::Range(s, e) => {
             check_unused_lets_expr(s, ctx, diags);
             check_unused_lets_expr(e, ctx, diags);
         }
-        Expr::RecordConstruct(_, fields) => {
+        ExprKind::RecordConstruct(_, fields) => {
             for (_, v) in fields {
                 check_unused_lets_expr(v, ctx, diags);
             }
         }
-        Expr::RecordUpdate(base, fields) => {
+        ExprKind::RecordUpdate(base, fields) => {
             check_unused_lets_expr(base, ctx, diags);
             for (_, v) in fields {
                 check_unused_lets_expr(v, ctx, diags);
             }
         }
-        Expr::AddressOf {
+        ExprKind::AddressOf {
             args, with_params, ..
         } => {
             for a in args {
@@ -2862,7 +3014,7 @@ fn check_unused_lets_expr(expr: &Expr, ctx: &str, diags: &mut Vec<Diagnostic>) {
                 check_unused_lets_expr(v, ctx, diags);
             }
         }
-        Expr::Encode { value, .. } => check_unused_lets_expr(value, ctx, diags),
+        ExprKind::Encode { value, .. } => check_unused_lets_expr(value, ctx, diags),
         _ => {}
     }
 }
@@ -3188,6 +3340,36 @@ fn check_single_route_action_expr_refs(
                 );
             }
         }
+        RouteAction::OnRevert { action, throw } => {
+            check_single_route_action_expr_refs(
+                action,
+                route,
+                entity,
+                known_fns,
+                builtins,
+                member_names,
+                const_names,
+                macro_names,
+                record_names,
+                scope,
+                route_ctx,
+                diags,
+            );
+            check_single_route_action_expr_refs(
+                throw,
+                route,
+                entity,
+                known_fns,
+                builtins,
+                member_names,
+                const_names,
+                macro_names,
+                record_names,
+                scope,
+                route_ctx,
+                diags,
+            );
+        }
         RouteAction::Rescue { action, .. } => {
             check_single_route_action_expr_refs(
                 action,
@@ -3396,8 +3578,8 @@ fn check_entity_expr_refs(
     ctx: &str,
     diags: &mut Vec<Diagnostic>,
 ) {
-    match expr {
-        Expr::Ident(name) => {
+    match &expr.kind {
+        ExprKind::Ident(name) => {
             let is_external_entity_ref = name
                 .chars()
                 .next()
@@ -3415,7 +3597,7 @@ fn check_entity_expr_refs(
                 ));
             }
         }
-        Expr::FnCall(name, args) => {
+        ExprKind::FnCall(name, args) => {
             check_bare_stdlib_call(name, known_fns, ctx, diags);
             if !known_fns.contains(name.as_str()) && !builtins.contains(name.as_str()) {
                 diags.push(Diagnostic::error(
@@ -3439,7 +3621,7 @@ fn check_entity_expr_refs(
                 );
             }
         }
-        Expr::MacroRef(name, args) => {
+        ExprKind::MacroRef(name, args) => {
             if !macro_names.contains(name.as_str()) {
                 diags.push(Diagnostic::error(
                     "V8",
@@ -3462,7 +3644,7 @@ fn check_entity_expr_refs(
                 );
             }
         }
-        Expr::TemporalRef(name) => {
+        ExprKind::TemporalRef(name) => {
             if !member_names.contains(name.as_str()) {
                 diags.push(Diagnostic::error(
                     "V8",
@@ -3470,7 +3652,7 @@ fn check_entity_expr_refs(
                 ));
             }
         }
-        Expr::BinOp(l, _, r) => {
+        ExprKind::BinOp(l, _, r) => {
             check_entity_expr_refs(
                 l,
                 _entity,
@@ -3498,7 +3680,7 @@ fn check_entity_expr_refs(
                 diags,
             );
         }
-        Expr::UnaryOp(_, e) | Expr::FieldAccess(e, _) | Expr::Cast(e, _) => {
+        ExprKind::UnaryOp(_, e) | ExprKind::FieldAccess(e, _) | ExprKind::Cast(e, _) => {
             check_entity_expr_refs(
                 e,
                 _entity,
@@ -3513,7 +3695,7 @@ fn check_entity_expr_refs(
                 diags,
             );
         }
-        Expr::Index(e, idx) => {
+        ExprKind::Index(e, idx) => {
             check_entity_expr_refs(
                 e,
                 _entity,
@@ -3541,7 +3723,7 @@ fn check_entity_expr_refs(
                 diags,
             );
         }
-        Expr::MethodCall(e, _, args) => {
+        ExprKind::MethodCall(e, _, args) => {
             check_entity_expr_refs(
                 e,
                 _entity,
@@ -3571,7 +3753,7 @@ fn check_entity_expr_refs(
                 );
             }
         }
-        Expr::If(cond, then_e, else_e) => {
+        ExprKind::If(cond, then_e, else_e) => {
             check_entity_expr_refs(
                 cond,
                 _entity,
@@ -3614,7 +3796,7 @@ fn check_entity_expr_refs(
                 );
             }
         }
-        Expr::Let(pat, val, body) => {
+        ExprKind::Let(pat, val, body) => {
             check_entity_expr_refs(
                 val,
                 _entity,
@@ -3644,7 +3826,7 @@ fn check_entity_expr_refs(
                 diags,
             );
         }
-        Expr::Block(stmts) => {
+        ExprKind::Block(stmts) => {
             for s in stmts {
                 check_entity_expr_refs(
                     s,
@@ -3661,7 +3843,7 @@ fn check_entity_expr_refs(
                 );
             }
         }
-        Expr::RecordConstruct(_, fields) => {
+        ExprKind::RecordConstruct(_, fields) => {
             for (_, v) in fields {
                 check_entity_expr_refs(
                     v,
@@ -3678,7 +3860,7 @@ fn check_entity_expr_refs(
                 );
             }
         }
-        Expr::RecordUpdate(base, fields) => {
+        ExprKind::RecordUpdate(base, fields) => {
             check_entity_expr_refs(
                 base,
                 _entity,
@@ -3708,7 +3890,7 @@ fn check_entity_expr_refs(
                 );
             }
         }
-        Expr::Closure(params, body) => {
+        ExprKind::Closure(params, body) => {
             let mut extended = scope.clone();
             for p in params {
                 collect_pattern_names(p, &mut extended);
@@ -3727,7 +3909,7 @@ fn check_entity_expr_refs(
                 diags,
             );
         }
-        Expr::Tuple(elems) => {
+        ExprKind::Tuple(elems) => {
             for e in elems {
                 check_entity_expr_refs(
                     e,
@@ -3744,7 +3926,7 @@ fn check_entity_expr_refs(
                 );
             }
         }
-        Expr::Match(subject, arms) => {
+        ExprKind::Match(subject, arms) => {
             check_entity_expr_refs(
                 subject,
                 _entity,
@@ -3776,7 +3958,7 @@ fn check_entity_expr_refs(
                 );
             }
         }
-        Expr::Some(inner) => {
+        ExprKind::Some(inner) => {
             check_entity_expr_refs(
                 inner,
                 _entity,
@@ -3791,7 +3973,7 @@ fn check_entity_expr_refs(
                 diags,
             );
         }
-        Expr::ArrayLit(elems) => {
+        ExprKind::ArrayLit(elems) => {
             for e in elems {
                 check_entity_expr_refs(
                     e,
@@ -3808,7 +3990,7 @@ fn check_entity_expr_refs(
                 );
             }
         }
-        Expr::EnumVariantWithData(_, _, args) => {
+        ExprKind::EnumVariantWithData(_, _, args) => {
             for a in args {
                 check_entity_expr_refs(
                     a,
@@ -3825,7 +4007,7 @@ fn check_entity_expr_refs(
                 );
             }
         }
-        Expr::NamespacedCall { args, .. } => {
+        ExprKind::NamespacedCall { args, .. } => {
             for a in args {
                 check_entity_expr_refs(
                     a,
@@ -3842,7 +4024,7 @@ fn check_entity_expr_refs(
                 );
             }
         }
-        Expr::Range(start, end) => {
+        ExprKind::Range(start, end) => {
             check_entity_expr_refs(
                 start,
                 _entity,
@@ -3870,7 +4052,7 @@ fn check_entity_expr_refs(
                 diags,
             );
         }
-        Expr::For(pat, iter, body) => {
+        ExprKind::For(pat, iter, body) => {
             check_entity_expr_refs(
                 iter,
                 _entity,
@@ -3900,23 +4082,23 @@ fn check_entity_expr_refs(
                 diags,
             );
         }
-        Expr::TraceField(_) | Expr::TraceCall { .. } => {
+        ExprKind::TraceField(_) | ExprKind::TraceCall { .. } => {
             diags.push(Diagnostic::error("I16",
                 format!("{}: trace:: accessors are only valid inside invariant 'assume'/'check' expressions", ctx)));
         }
-        Expr::IntLiteral(_)
+        ExprKind::IntLiteral(_)
        
        
-        | Expr::StringLiteral(_)
-        | Expr::BytesLiteral(_)
-        | Expr::BoolLiteral(_)
-        | Expr::EmptyCollection
-        | Expr::MsgField(_)
-        | Expr::SysField(_)
-        | Expr::EnumVariant(_, _)
-        | Expr::None
-        | Expr::AddressOf { .. }
-        | Expr::Encode { .. } => {}
+        | ExprKind::StringLiteral(_)
+        | ExprKind::BytesLiteral(_)
+        | ExprKind::BoolLiteral(_)
+        | ExprKind::EmptyCollection
+        | ExprKind::MsgField(_)
+        | ExprKind::SysField(_)
+        | ExprKind::EnumVariant(_, _)
+        | ExprKind::None
+        | ExprKind::AddressOf { .. }
+        | ExprKind::Encode { .. } => {}
     }
 }
 
@@ -4010,10 +4192,10 @@ fn check_rescue_bounce_false_in_action(
                 RouteAction::Deploy { send_options, .. } => send_options.as_ref(),
                 _ => None,
             };
-            if let Some(Expr::RecordConstruct(_, fields) | Expr::RecordUpdate(_, fields)) = opts {
+            if let Some(ExprKind::RecordConstruct(_, fields) | ExprKind::RecordUpdate(_, fields)) = opts.map(|e| &e.kind) {
                 for (key, val) in fields {
                     if key == "bounce" {
-                        if let Expr::BoolLiteral(false) = val {
+                        if let ExprKind::BoolLiteral(false) = &val.kind {
                             diags.push(Diagnostic::error(
                                 "V26",
                                 format!(
@@ -4299,6 +4481,10 @@ fn check_typed_send_in_action(
                 }
             }
         }
+        RouteAction::OnRevert { action, throw } => {
+            check_typed_send_in_action(action, entity, route, all_entities, extern_entities, diags);
+            check_typed_send_in_action(throw, entity, route, all_entities, extern_entities, diags);
+        }
         RouteAction::Rescue { action, .. } => {
             check_typed_send_in_action(action, entity, route, all_entities, extern_entities, diags);
         }
@@ -4446,9 +4632,133 @@ pub(super) fn resolve_dest_entity_for_evm(
 }
 
 fn resolve_dest_entity(dest: &Expr, entity: &Entity, route: &Route) -> Option<String> {
-    if let Expr::MethodCall(receiver, method, _) = dest {
+    resolve_dest_entity_depth(dest, entity, route, 0, &[])
+}
+
+/// The entity `Address<E>` names, directly or as the element of a
+/// `Vec<Address<E>>` / the value of a `HashMap<_, Address<E>>`.
+fn typed_address_element(ty: &Type, index: bool) -> Option<String> {
+    match ty {
+        Type::TypedAddress(e) if !index => Some(e.clone()),
+        Type::Generic(n, ps) if n == "Address" && !index => match ps.as_slice() {
+            [Type::Simple(e)] => Some(e.clone()),
+            _ => None,
+        },
+        Type::Generic(n, ps) if index && n == "Vec" && ps.len() == 1 => typed_address_element(&ps[0], false),
+        Type::Generic(n, ps) if index && n == "HashMap" && ps.len() == 2 => typed_address_element(&ps[1], false),
+        _ => None,
+    }
+}
+
+/// The value of the route `let` that binds `name`, unless `hidden` (the
+/// lets whose own value is being resolved) contains it.
+fn route_let_value(route: &Route, name: &str, hidden: &[&str]) -> Option<Expr> {
+    if hidden.contains(&name) {
+        return None;
+    }
+    let mut bound: Option<Expr> = None;
+    for action in route.body.all_actions() {
+        crate::analysis::for_each_action(action, &mut |a| {
+            if let RouteAction::Let { pattern: crate::ast::Pattern::Ident(p), value } = a {
+                if p == name && bound.is_none() {
+                    bound = Some(value.clone());
+                }
+            }
+        });
+    }
+    bound
+}
+
+/// The vector a route `for` walks under the binding `name`, if one binds it.
+fn route_for_iter(route: &Route, name: &str) -> Option<Expr> {
+    let mut found: Option<Expr> = None;
+    for action in route.body.all_actions() {
+        crate::analysis::for_each_action(action, &mut |a| {
+            if let RouteAction::For { pattern: crate::ast::Pattern::Ident(p), iter, .. } = a {
+                if p == name && found.is_none() {
+                    found = Some(iter.clone());
+                }
+            }
+        });
+    }
+    found
+}
+
+/// The declared type of `name` in the route's lexical scope: a route `let`
+/// hides a parameter, and a parameter hides a member (`None` for a `let`,
+/// whose type is its value's).
+fn declared_name_ty<'a>(entity: &'a Entity, route: &'a Route, name: &str, hidden: &[&str]) -> Option<&'a Type> {
+    if route_let_value(route, name, hidden).is_some() {
+        return None;
+    }
+    // A `for` binding hides a parameter or member of its name: it has the
+    // element type of the vector it walks, when a declaration gives one.
+    if let Some(iter) = route_for_iter(route, name) {
+        let ExprKind::Ident(over) = &iter.kind else { return None };
+        if over == name {
+            return None;
+        }
+        return match declared_name_ty(entity, route, over, hidden)? {
+            Type::Generic(g, ps) if g == "Vec" && ps.len() == 1 => Some(&ps[0]),
+            _ => None,
+        };
+    }
+    if let Some(p) = route.params.iter().find(|p| p.name == name) {
+        return Some(&p.ty);
+    }
+    entity.members.iter().find(|m| m.name == name).map(|m| &m.ty)
+}
+
+fn resolve_dest_entity_depth(
+    dest: &Expr,
+    entity: &Entity,
+    route: &Route,
+    depth: usize,
+    hidden: &[&str],
+) -> Option<String> {
+    if let Some(e) = resolve_dest_entity_direct(dest, entity, route, hidden) {
+        return Some(e);
+    }
+    if depth > 8 {
+        return None;
+    }
+    match &dest.kind {
+        // `peers[i]` of a `Vec<Address<E>>` / `HashMap<K, Address<E>>`.
+        ExprKind::Index(base, _) => {
+            if let ExprKind::Ident(n) = &base.as_ref().kind {
+                return declared_name_ty(entity, route, n, hidden).and_then(|t| typed_address_element(t, true));
+            }
+            None
+        }
+        // `if c { a } else { b }`: both branches name the same entity.
+        ExprKind::If(_, t, Some(f)) => {
+            let a = resolve_dest_entity_depth(t, entity, route, depth + 1, hidden)?;
+            let b = resolve_dest_entity_depth(f, entity, route, depth + 1, hidden)?;
+            (a == b).then_some(a)
+        }
+        ExprKind::Block(items) if items.len() == 1 => {
+            resolve_dest_entity_depth(&items[0], entity, route, depth + 1, hidden)
+        }
+        // A route `let` alias of a typed destination; inside its own value the
+        // name means the parameter or member it hides.
+        ExprKind::Ident(n) => {
+            let value = route_let_value(route, n, hidden)?;
+            let mut hidden = hidden.to_vec();
+            hidden.push(n.as_str());
+            resolve_dest_entity_depth(&value, entity, route, depth + 1, &hidden)
+        }
+        _ => None,
+    }
+}
+
+fn resolve_dest_entity_direct(dest: &Expr, entity: &Entity, route: &Route, hidden: &[&str]) -> Option<String> {
+    // `x as Address<I>` (C37): the checker validates the cast itself.
+    if let ExprKind::Cast(_, Type::TypedAddress(name)) = &dest.kind {
+        return Some(name.clone());
+    }
+    if let ExprKind::MethodCall(receiver, method, _) = &dest.kind {
         if method == "address" {
-            if let Expr::Ident(name) = receiver.as_ref() {
+            if let ExprKind::Ident(name) = &receiver.as_ref().kind {
                 if name
                     .chars()
                     .next()
@@ -4462,11 +4772,11 @@ fn resolve_dest_entity(dest: &Expr, entity: &Entity, route: &Route) -> Option<St
     }
 
     // `addressOf(Entity.state(args))` — equivalent to `Entity.address(args)`.
-    if let Expr::FnCall(fn_name, args) = dest {
+    if let ExprKind::FnCall(fn_name, args) = &dest.kind {
         if fn_name == "addressOf" && args.len() == 1 {
-            if let Expr::MethodCall(inner_recv, inner_method, _) = &args[0] {
+            if let ExprKind::MethodCall(inner_recv, inner_method, _) = &args[0].kind {
                 if inner_method == "state" {
-                    if let Expr::Ident(name) = inner_recv.as_ref() {
+                    if let ExprKind::Ident(name) = &inner_recv.as_ref().kind {
                         if name
                             .chars()
                             .next()
@@ -4482,7 +4792,7 @@ fn resolve_dest_entity(dest: &Expr, entity: &Entity, route: &Route) -> Option<St
     }
 
     // Test-only `address_of Entity(args)` keyword form.
-    if let Expr::AddressOf { entity_name, .. } = dest {
+    if let ExprKind::AddressOf { entity_name, .. } = &dest.kind {
         if entity_name
             .chars()
             .next()
@@ -4493,20 +4803,13 @@ fn resolve_dest_entity(dest: &Expr, entity: &Entity, route: &Route) -> Option<St
         }
     }
 
-    if let Expr::Ident(var_name) = dest {
-        if let Some(member) = entity.members.iter().find(|m| m.name == *var_name) {
-            if let Type::TypedAddress(entity_name) = &member.ty {
-                return Some(entity_name.clone());
-            }
-        }
-        if let Some(param) = route.params.iter().find(|p| p.name == *var_name) {
-            if let Type::TypedAddress(entity_name) = &param.ty {
-                return Some(entity_name.clone());
-            }
+    if let ExprKind::Ident(var_name) = &dest.kind {
+        if let Some(Type::TypedAddress(entity_name)) = declared_name_ty(entity, route, var_name, hidden) {
+            return Some(entity_name.clone());
         }
     }
 
-    if matches!(dest, Expr::MsgField(f) if f == "sender") {
+    if matches!(&dest.kind, ExprKind::MsgField(f) if f == "sender") {
         for wc in &route.where_clauses {
             if let Some(name) = extract_entity_from_where_condition(&wc.condition, entity) {
                 return Some(name);
@@ -4514,7 +4817,7 @@ fn resolve_dest_entity(dest: &Expr, entity: &Entity, route: &Route) -> Option<St
         }
     }
 
-    if let Expr::MacroRef(macro_name, _) = dest {
+    if let ExprKind::MacroRef(macro_name, _) = &dest.kind {
         if let Some(mac) = entity.macros.iter().find(|m| m.name == *macro_name) {
             if let Type::TypedAddress(entity_name) = &mac.return_type {
                 return Some(entity_name.clone());
@@ -4522,11 +4825,13 @@ fn resolve_dest_entity(dest: &Expr, entity: &Entity, route: &Route) -> Option<St
         }
     }
 
-    if let Expr::MethodCall(receiver, method, _) = dest {
+    if let ExprKind::MethodCall(receiver, method, _) = &dest.kind {
         if method == "unwrap" {
-            if let Expr::Ident(var_name) = receiver.as_ref() {
-                if let Some(member) = entity.members.iter().find(|m| m.name == *var_name) {
-                    if let Type::Generic(outer, params) = &member.ty {
+            if let ExprKind::Ident(var_name) = &receiver.as_ref().kind {
+                let member_ty = declared_name_ty(entity, route, var_name, hidden)
+                    .filter(|_| !route.params.iter().any(|p| p.name == *var_name));
+                if let Some(ty) = member_ty {
+                    if let Type::Generic(outer, params) = ty {
                         if outer == "Option" && params.len() == 1 {
                             if let Type::TypedAddress(entity_name) = &params[0] {
                                 return Some(entity_name.clone());
@@ -4542,19 +4847,24 @@ fn resolve_dest_entity(dest: &Expr, entity: &Entity, route: &Route) -> Option<St
 }
 
 fn extract_entity_from_where_condition(expr: &Expr, entity: &Entity) -> Option<String> {
-    match expr {
-        Expr::BinOp(lhs, BinOp::Eq, rhs) => {
-            if matches!(lhs.as_ref(), Expr::MsgField(f) if f == "sender") {
+    match &expr.kind {
+        ExprKind::BinOp(lhs, BinOp::Eq, rhs) => {
+            if matches!(&lhs.as_ref().kind, ExprKind::MsgField(f) if f == "sender") {
                 return extract_entity_from_addr_or_macro(rhs, entity);
             }
-            if matches!(rhs.as_ref(), Expr::MsgField(f) if f == "sender") {
+            if matches!(&rhs.as_ref().kind, ExprKind::MsgField(f) if f == "sender") {
                 return extract_entity_from_addr_or_macro(lhs, entity);
             }
             None
         }
-        Expr::BinOp(lhs, BinOp::And | BinOp::Or, rhs) => {
-            extract_entity_from_where_condition(lhs, entity)
-                .or_else(|| extract_entity_from_where_condition(rhs, entity))
+        // A conjunction proves what either side proves; a disjunction only
+        // what both sides prove.
+        ExprKind::BinOp(lhs, BinOp::And, rhs) => extract_entity_from_where_condition(lhs, entity)
+            .or_else(|| extract_entity_from_where_condition(rhs, entity)),
+        ExprKind::BinOp(lhs, BinOp::Or, rhs) => {
+            let a = extract_entity_from_where_condition(lhs, entity)?;
+            let b = extract_entity_from_where_condition(rhs, entity)?;
+            (a == b).then_some(a)
         }
         _ => None,
     }
@@ -4564,7 +4874,7 @@ fn extract_entity_from_addr_or_macro(expr: &Expr, entity: &Entity) -> Option<Str
     if let Some(name) = extract_entity_from_addr_call(expr) {
         return Some(name);
     }
-    if let Expr::MacroRef(macro_name, _) = expr {
+    if let ExprKind::MacroRef(macro_name, _) = &expr.kind {
         if let Some(mac) = entity.macros.iter().find(|m| m.name == *macro_name) {
             if let Type::TypedAddress(entity_name) = &mac.return_type {
                 return Some(entity_name.clone());
@@ -4575,9 +4885,9 @@ fn extract_entity_from_addr_or_macro(expr: &Expr, entity: &Entity) -> Option<Str
 }
 
 fn extract_entity_from_addr_call(expr: &Expr) -> Option<String> {
-    match expr {
-        Expr::MethodCall(receiver, method, _) if method == "address" => {
-            if let Expr::Ident(name) = receiver.as_ref() {
+    match &expr.kind {
+        ExprKind::MethodCall(receiver, method, _) if method == "address" => {
+            if let ExprKind::Ident(name) = &receiver.as_ref().kind {
                 if name
                     .chars()
                     .next()
@@ -4631,10 +4941,10 @@ pub(super) fn check_empty_string_as_address(entity: &Entity, diags: &mut Vec<Dia
 }
 
 fn is_addr_expr(expr: &Expr, addr_members: &HashSet<&str>) -> bool {
-    match expr {
-        Expr::MsgField(f) if f == "sender" => true,
-        Expr::SysField(f) if f == "address" => true,
-        Expr::Ident(name) => addr_members.contains(name.as_str()),
+    match &expr.kind {
+        ExprKind::MsgField(f) if f == "sender" => true,
+        ExprKind::SysField(f) if f == "address" => true,
+        ExprKind::Ident(name) => addr_members.contains(name.as_str()),
         _ => false,
     }
 }
@@ -4646,12 +4956,12 @@ fn check_empty_string_addr_expr(
     route: &Route,
     diags: &mut Vec<Diagnostic>,
 ) {
-    match expr {
-        Expr::BinOp(lhs, BinOp::Eq | BinOp::Ne, rhs) => {
+    match &expr.kind {
+        ExprKind::BinOp(lhs, BinOp::Eq | BinOp::Ne, rhs) => {
             let lhs_is_addr = is_addr_expr(lhs, addr_members);
             let rhs_is_addr = is_addr_expr(rhs, addr_members);
-            let lhs_is_empty = matches!(lhs.as_ref(), Expr::StringLiteral(s) if s.is_empty());
-            let rhs_is_empty = matches!(rhs.as_ref(), Expr::StringLiteral(s) if s.is_empty());
+            let lhs_is_empty = matches!(&lhs.as_ref().kind, ExprKind::StringLiteral(s) if s.is_empty());
+            let rhs_is_empty = matches!(&rhs.as_ref().kind, ExprKind::StringLiteral(s) if s.is_empty());
 
             if (lhs_is_addr && rhs_is_empty) || (rhs_is_addr && lhs_is_empty) {
                 diags.push(Diagnostic::error(
@@ -4667,40 +4977,40 @@ fn check_empty_string_addr_expr(
             check_empty_string_addr_expr(lhs, addr_members, entity, route, diags);
             check_empty_string_addr_expr(rhs, addr_members, entity, route, diags);
         }
-        Expr::BinOp(lhs, _, rhs) => {
+        ExprKind::BinOp(lhs, _, rhs) => {
             check_empty_string_addr_expr(lhs, addr_members, entity, route, diags);
             check_empty_string_addr_expr(rhs, addr_members, entity, route, diags);
         }
-        Expr::UnaryOp(_, inner) => {
+        ExprKind::UnaryOp(_, inner) => {
             check_empty_string_addr_expr(inner, addr_members, entity, route, diags)
         }
-        Expr::FnCall(_, args) | Expr::MacroRef(_, args) => {
+        ExprKind::FnCall(_, args) | ExprKind::MacroRef(_, args) => {
             for a in args {
                 check_empty_string_addr_expr(a, addr_members, entity, route, diags);
             }
         }
-        Expr::MethodCall(base, _, args) => {
+        ExprKind::MethodCall(base, _, args) => {
             check_empty_string_addr_expr(base, addr_members, entity, route, diags);
             for a in args {
                 check_empty_string_addr_expr(a, addr_members, entity, route, diags);
             }
         }
-        Expr::Cast(inner, _) => {
+        ExprKind::Cast(inner, _) => {
             check_empty_string_addr_expr(inner, addr_members, entity, route, diags)
         }
-        Expr::If(c, t, e) => {
+        ExprKind::If(c, t, e) => {
             check_empty_string_addr_expr(c, addr_members, entity, route, diags);
             check_empty_string_addr_expr(t, addr_members, entity, route, diags);
             if let Some(el) = e {
                 check_empty_string_addr_expr(el, addr_members, entity, route, diags);
             }
         }
-        Expr::RecordConstruct(_, fields) => {
+        ExprKind::RecordConstruct(_, fields) => {
             for (_, v) in fields {
                 check_empty_string_addr_expr(v, addr_members, entity, route, diags);
             }
         }
-        Expr::RecordUpdate(base, fields) => {
+        ExprKind::RecordUpdate(base, fields) => {
             check_empty_string_addr_expr(base, addr_members, entity, route, diags);
             for (_, v) in fields {
                 check_empty_string_addr_expr(v, addr_members, entity, route, diags);
@@ -4737,84 +5047,40 @@ fn check_empty_string_addr_action(
 // V45: Multiple `deploy Entity(...)` in one route
 // ---------------------------------------------------------------------------
 
-pub(super) fn check_duplicate_deploys(entity: &Entity, diags: &mut Vec<Diagnostic>) {
+pub(super) fn check_duplicate_deploys(program: &Program, entity: &Entity, diags: &mut Vec<Diagnostic>) {
     for route in &entity.routes {
-        let mut deploys: Vec<(&str, &[Expr])> = Vec::new();
-        collect_deploys_in_actions(route.body.all_actions().as_slice(), &mut deploys);
-        // Group by entity name, preserving first-seen order for stable diagnostics.
-        let mut seen: Vec<&str> = Vec::new();
-        for (name, _) in &deploys {
-            if !seen.contains(name) {
-                seen.push(name);
-            }
-        }
-        for name in seen {
-            let group: Vec<&[Expr]> = deploys
-                .iter()
-                .filter(|(n, _)| *n == name)
-                .map(|(_, args)| *args)
-                .collect();
-            if group.len() < 2 {
-                continue;
-            }
-            let mut identical = false;
-            'pairs: for i in 0..group.len() {
-                for j in (i + 1)..group.len() {
-                    if deploy_args_eq(group[i], group[j]) {
-                        identical = true;
-                        break 'pairs;
-                    }
-                }
-            }
-            if identical {
+        for collision in crate::analysis::deployment_identity::deployment_collisions(program, entity, route) {
+            let name = collision.target;
+            if collision.proven {
                 diags.push(Diagnostic::error(
                     "V45",
                     format!(
                         "route '{}' of entity '{}' deploys '{}' more than once with identical \
-                         constructor arguments (CREATE2 / occupancy collision)",
+                         identity values (same CREATE2 address; the second deploy always reverts)",
                         route.name, entity.name, name,
                     ),
-                ));
+                ).with_span(route.span));
             } else {
                 diags.push(Diagnostic::warning(
                     "V45",
                     format!(
                         "route '{}' of entity '{}' deploys '{}' more than once; ensure \
-                         constructor arguments yield distinct addresses",
+                         identity values yield distinct addresses",
                         route.name, entity.name, name,
                     ),
-                ));
+                ).with_span(route.span));
             }
         }
     }
 }
 
-/// True when two `deploy Entity(...)` argument lists collide on CREATE2:
-/// identical AST, **or** each pair const-folds to the same integer
-/// (`Vault(0)` vs `Vault(0+0)`).
-fn deploy_args_eq(a: &[Expr], b: &[Expr]) -> bool {
-    if a == b {
-        return true;
-    }
-    if a.len() != b.len() {
-        return false;
-    }
-    a.iter().zip(b.iter()).all(|(x, y)| {
-        x == y
-            || match (const_eval_u256(x), const_eval_u256(y)) {
-                (Some(u), Some(v)) => u == v,
-                _ => false,
-            }
-    })
-}
-
-/// Fold a deploy-arg / fuzz-range tree of integer literals and `+`/`-`/`*`
-/// (and wrapping variants / trivial `as` casts) to `U256`. Used by V45 and T24.
+/// Fold a fuzz-range tree of integer literals and `+`/`-`/`*`
+/// (and wrapping variants / trivial `as` casts) to `U256`. Used by T24.
 pub(crate) fn const_eval_u256(e: &Expr) -> Option<cambrian_core::U256> {
-    match e {
-        Expr::IntLiteral(n) => Some(*n),
-        Expr::Cast(inner, _) => const_eval_u256(inner),
-        Expr::BinOp(l, op, r) => {
+    match &e.kind {
+        ExprKind::IntLiteral(n) => Some(*n),
+        ExprKind::Cast(inner, _) => const_eval_u256(inner),
+        ExprKind::BinOp(l, op, r) => {
             let a = const_eval_u256(l)?;
             let b = const_eval_u256(r)?;
             match op {
@@ -4825,48 +5091,6 @@ pub(crate) fn const_eval_u256(e: &Expr) -> Option<cambrian_core::U256> {
             }
         }
         _ => None,
-    }
-}
-
-fn collect_deploys_in_actions<'a>(
-    actions: &[&'a RouteAction],
-    out: &mut Vec<(&'a str, &'a [Expr])>,
-) {
-    for action in actions {
-        collect_deploys_in_action(action, out);
-    }
-}
-
-fn collect_deploys_in_action<'a>(action: &'a RouteAction, out: &mut Vec<(&'a str, &'a [Expr])>) {
-    match action {
-        RouteAction::Deploy {
-            entity,
-            constructor_args,
-            ..
-        } => {
-            out.push((entity.as_str(), constructor_args.as_slice()));
-        }
-        RouteAction::Conditional {
-            then_actions,
-            else_actions,
-            ..
-        } => {
-            for a in then_actions {
-                collect_deploys_in_action(a, out);
-            }
-            for a in else_actions {
-                collect_deploys_in_action(a, out);
-            }
-        }
-        RouteAction::For { body, .. } => {
-            for a in body {
-                collect_deploys_in_action(a, out);
-            }
-        }
-        RouteAction::Rescue { action: inner, .. } => {
-            collect_deploys_in_action(inner, out);
-        }
-        _ => {}
     }
 }
 
@@ -4913,7 +5137,7 @@ fn check_match_arm_priority_expr(
     route: Option<&str>,
     diags: &mut Vec<Diagnostic>,
 ) {
-    if let Expr::Match(_, arms) = expr {
+    if let ExprKind::Match(_, arms) = &expr.kind {
         check_match_arms_list(arms, owner, route, diags);
     }
     walk_subexprs(expr, &mut |e| {
@@ -5040,7 +5264,7 @@ fn check_match_exhaustive_expr(
     route: Option<&str>,
     diags: &mut Vec<Diagnostic>,
 ) {
-    if let Expr::Match(_, arms) = expr {
+    if let ExprKind::Match(_, arms) = &expr.kind {
         if let Some(i) = arms
             .iter()
             .position(|a| matches!(a.pattern, MatchPattern::Wildcard | MatchPattern::Ident(_)))
@@ -5260,6 +5484,10 @@ fn check_if_requires_else_action(
                 check_if_requires_else_action(a, owner, route, diags);
             }
         }
+        RouteAction::OnRevert { action: inner, throw } => {
+            check_if_requires_else_action(inner, owner, route, diags);
+            check_if_requires_else_action(throw, owner, route, diags);
+        }
         RouteAction::Rescue { action: inner, .. } => {
             check_if_requires_else_action(inner, owner, route, diags);
         }
@@ -5294,8 +5522,8 @@ fn check_if_requires_else_expr(
     route: Option<&str>,
     diags: &mut Vec<Diagnostic>,
 ) {
-    match expr {
-        Expr::If(c, t, e) => {
+    match &expr.kind {
+        ExprKind::If(c, t, e) => {
             if value_ctx && e.is_none() {
                 let where_ = match route {
                     Some(r) => format!("route '{r}' of entity '{owner}'"),
@@ -5315,76 +5543,76 @@ fn check_if_requires_else_expr(
                 check_if_requires_else_expr(el, value_ctx, owner, route, diags);
             }
         }
-        Expr::Let(_, value, body) => {
+        ExprKind::Let(_, value, body) => {
             check_if_requires_else_expr(value, true, owner, route, diags);
             check_if_requires_else_expr(body, value_ctx, owner, route, diags);
         }
-        Expr::Block(items) => {
+        ExprKind::Block(items) => {
             let n = items.len();
             for (i, item) in items.iter().enumerate() {
                 // Only the last expression of a block is the produced value.
                 check_if_requires_else_expr(item, value_ctx && i + 1 == n, owner, route, diags);
             }
         }
-        Expr::Match(scrut, arms) => {
+        ExprKind::Match(scrut, arms) => {
             check_if_requires_else_expr(scrut, true, owner, route, diags);
             for arm in arms {
                 check_if_requires_else_expr(&arm.body, value_ctx, owner, route, diags);
             }
         }
-        Expr::BinOp(l, _, r) => {
+        ExprKind::BinOp(l, _, r) => {
             check_if_requires_else_expr(l, true, owner, route, diags);
             check_if_requires_else_expr(r, true, owner, route, diags);
         }
-        Expr::UnaryOp(_, e) | Expr::FieldAccess(e, _) | Expr::Cast(e, _) | Expr::Some(e) => {
+        ExprKind::UnaryOp(_, e) | ExprKind::FieldAccess(e, _) | ExprKind::Cast(e, _) | ExprKind::Some(e) => {
             check_if_requires_else_expr(e, true, owner, route, diags);
         }
-        Expr::Index(b, k) => {
+        ExprKind::Index(b, k) => {
             check_if_requires_else_expr(b, true, owner, route, diags);
             check_if_requires_else_expr(k, true, owner, route, diags);
         }
-        Expr::FnCall(_, args) | Expr::MacroRef(_, args) | Expr::NamespacedCall { args, .. } => {
+        ExprKind::FnCall(_, args) | ExprKind::MacroRef(_, args) | ExprKind::NamespacedCall { args, .. } => {
             for a in args {
                 check_if_requires_else_expr(a, true, owner, route, diags);
             }
         }
-        Expr::MethodCall(base, _, args) => {
+        ExprKind::MethodCall(base, _, args) => {
             check_if_requires_else_expr(base, true, owner, route, diags);
             for a in args {
                 check_if_requires_else_expr(a, true, owner, route, diags);
             }
         }
-        Expr::Tuple(items) => {
+        ExprKind::Tuple(items) => {
             for i in items {
                 check_if_requires_else_expr(i, true, owner, route, diags);
             }
         }
-        Expr::RecordConstruct(_, fields) => {
+        ExprKind::RecordConstruct(_, fields) => {
             for (_, v) in fields {
                 check_if_requires_else_expr(v, true, owner, route, diags);
             }
         }
-        Expr::RecordUpdate(base, fields) => {
+        ExprKind::RecordUpdate(base, fields) => {
             check_if_requires_else_expr(base, true, owner, route, diags);
             for (_, v) in fields {
                 check_if_requires_else_expr(v, true, owner, route, diags);
             }
         }
-        Expr::Range(a, b) => {
+        ExprKind::Range(a, b) => {
             check_if_requires_else_expr(a, true, owner, route, diags);
             check_if_requires_else_expr(b, true, owner, route, diags);
         }
-        Expr::For(_, iter, body) => {
+        ExprKind::For(_, iter, body) => {
             check_if_requires_else_expr(iter, true, owner, route, diags);
             check_if_requires_else_expr(body, true, owner, route, diags);
         }
-        Expr::Closure(_, body) => check_if_requires_else_expr(body, true, owner, route, diags),
-        Expr::EnumVariantWithData(_, _, args) | Expr::ArrayLit(args) => {
+        ExprKind::Closure(_, body) => check_if_requires_else_expr(body, true, owner, route, diags),
+        ExprKind::EnumVariantWithData(_, _, args) | ExprKind::ArrayLit(args) => {
             for a in args {
                 check_if_requires_else_expr(a, true, owner, route, diags);
             }
         }
-        Expr::AddressOf {
+        ExprKind::AddressOf {
             args, with_params, ..
         } => {
             for a in args {
@@ -5394,7 +5622,7 @@ fn check_if_requires_else_expr(
                 check_if_requires_else_expr(v, true, owner, route, diags);
             }
         }
-        Expr::Encode { value, .. } => {
+        ExprKind::Encode { value, .. } => {
             check_if_requires_else_expr(value, true, owner, route, diags);
         }
         _ => {}
@@ -5464,6 +5692,7 @@ fn walk_action_exprs(action: &RouteAction, f: &mut dyn FnMut(&Expr)) {
                 walk_action_exprs(a, f);
             }
         }
+        RouteAction::OnRevert { action: inner, throw } => { walk_action_exprs(inner, f); walk_action_exprs(throw, f); }
         RouteAction::Rescue { action: inner, .. } => walk_action_exprs(inner, f),
         RouteAction::CallRoute { args, .. }
         | RouteAction::Effect { args, .. }
@@ -5491,71 +5720,71 @@ fn walk_action_exprs(action: &RouteAction, f: &mut dyn FnMut(&Expr)) {
 
 /// Immediate child expressions only (not the node itself). Used to recurse
 /// after handling a node-specific check.
-fn walk_subexprs(expr: &Expr, f: &mut dyn FnMut(&Expr)) {
-    match expr {
-        Expr::BinOp(l, _, r) | Expr::Index(l, r) | Expr::Range(l, r) => {
+pub(crate) fn walk_subexprs(expr: &Expr, f: &mut dyn FnMut(&Expr)) {
+    match &expr.kind {
+        ExprKind::BinOp(l, _, r) | ExprKind::Index(l, r) | ExprKind::Range(l, r) => {
             f(l);
             f(r);
         }
-        Expr::UnaryOp(_, e)
-        | Expr::FieldAccess(e, _)
-        | Expr::Cast(e, _)
-        | Expr::Some(e)
-        | Expr::Closure(_, e) => f(e),
-        Expr::FnCall(_, args) | Expr::MacroRef(_, args) | Expr::NamespacedCall { args, .. } => {
+        ExprKind::UnaryOp(_, e)
+        | ExprKind::FieldAccess(e, _)
+        | ExprKind::Cast(e, _)
+        | ExprKind::Some(e)
+        | ExprKind::Closure(_, e) => f(e),
+        ExprKind::FnCall(_, args) | ExprKind::MacroRef(_, args) | ExprKind::NamespacedCall { args, .. } => {
             for a in args {
                 f(a);
             }
         }
-        Expr::MethodCall(base, _, args) => {
+        ExprKind::MethodCall(base, _, args) => {
             f(base);
             for a in args {
                 f(a);
             }
         }
-        Expr::EnumVariantWithData(_, _, args) | Expr::ArrayLit(args) => {
+        ExprKind::EnumVariantWithData(_, _, args) | ExprKind::ArrayLit(args) => {
             for a in args {
                 f(a);
             }
         }
-        Expr::If(c, t, e) => {
+        ExprKind::If(c, t, e) => {
             f(c);
             f(t);
             if let Some(el) = e {
                 f(el);
             }
         }
-        Expr::Let(_, v, b) => {
+        ExprKind::Let(_, v, b) => {
             f(v);
             f(b);
         }
-        Expr::Match(s, arms) => {
+        ExprKind::Match(s, arms) => {
             f(s);
             for arm in arms {
                 f(&arm.body);
             }
         }
-        Expr::Tuple(items) | Expr::Block(items) => {
+        ExprKind::Tuple(items) | ExprKind::Block(items) => {
             for i in items {
                 f(i);
             }
         }
-        Expr::RecordConstruct(_, fields) => {
+        ExprKind::RecordConstruct(_, fields) => {
             for (_, v) in fields {
                 f(v);
             }
         }
-        Expr::RecordUpdate(base, fields) => {
+        ExprKind::RecordUpdate(base, fields) => {
             f(base);
             for (_, v) in fields {
                 f(v);
             }
         }
-        Expr::For(_, iter, body) => {
+        ExprKind::For(_, iter, body) => {
             f(iter);
             f(body);
         }
-        Expr::AddressOf {
+        ExprKind::AddressOf {
             args, with_params, ..
         } => {
             for a in args {
@@ -5565,7 +5794,7 @@ fn walk_subexprs(expr: &Expr, f: &mut dyn FnMut(&Expr)) {
                 f(v);
             }
         }
-        Expr::Encode { value, .. } => f(value),
+        ExprKind::Encode { value, .. } => f(value),
         _ => {}
     }
 }
@@ -5743,6 +5972,81 @@ fn check_recursive_records_in(
     }
 }
 
+/// X01 (Solidity): a record or enum that contains itself, directly or through
+/// `Option`. Both are Solidity structs, whose size must be finite, and the
+/// type has no zero value to print. `Vec` and `HashMap` hold their elements
+/// elsewhere. Other targets keep such types (a Lean `inductive` may recurse);
+/// a record that needs no `Option` to recurse is V52 on all of them.
+pub fn check_self_containing_types_solidity(program: &Program) -> Vec<Diagnostic> {
+    fn held(ty: &Type, aliases: &std::collections::HashMap<String, Type>, into: &mut HashSet<String>) {
+        match unfold_aliases(ty, aliases) {
+            Type::Simple(n) => {
+                into.insert(n);
+            }
+            Type::Generic(n, _) if n == "Vec" || n == "HashMap" => {}
+            Type::Generic(_, parts) | Type::Tuple(parts) => parts.iter().for_each(|p| held(p, aliases, into)),
+            Type::TypedAddress(_) => {}
+        }
+    }
+    type Held = std::collections::BTreeMap<String, HashSet<String>>;
+    fn add(records: &[Record], enums: &[EnumDecl], aliases: &[TypeAlias], into: &mut Held) {
+        let aliases = alias_map(aliases);
+        let records = records.iter().map(|r| (&r.name, r.fields.iter().map(|f| &f.ty).collect::<Vec<_>>()));
+        let enums = enums.iter().map(|e| (&e.name, e.variants.iter().flat_map(|v| &v.fields).collect()));
+        for (name, tys) in records.chain(enums) {
+            let mut refs = HashSet::new();
+            tys.into_iter().for_each(|t| held(t, &aliases, &mut refs));
+            into.insert(name.clone(), refs);
+        }
+    }
+    let mut diags = Vec::new();
+    let mut report = |types: &Held, own: &dyn Fn(&str) -> bool, scope: &str| {
+        let names: Vec<String> = types.keys().cloned().collect();
+        let deps = types
+            .iter()
+            .map(|(n, refs)| {
+                let mut refs: Vec<String> = refs.iter().filter(|r| types.contains_key(*r)).cloned().collect();
+                refs.sort();
+                (n.clone(), refs)
+            })
+            .collect();
+        for scc in crate::graph::tarjan_sccs(&names, &deps, crate::graph::TarjanOptions::default()) {
+            let cyclic = scc.len() > 1 || scc.first().is_some_and(|n| deps[n].contains(n));
+            if cyclic && scc.iter().any(|n| own(n)) {
+                diags.push(Diagnostic::error(
+                    "X01",
+                    format!(
+                        "Type contains itself in {scope}: {} — records and enums are Solidity structs, whose size \
+                         must be finite, and `Option` does not break the cycle there; keep the values in a \
+                         map member and refer to them by key.",
+                        scc.join(" → "),
+                    ),
+                ));
+            }
+        }
+    };
+    let mut program_types = Held::new();
+    add(&program.records, &program.enums, &program.type_aliases, &mut program_types);
+    report(&program_types, &|_| true, "program");
+    for ent in &program.entities {
+        if ent.records.is_empty() && ent.enums.is_empty() {
+            continue;
+        }
+        let mut types = program_types.clone();
+        add(&ent.records, &ent.enums, &merge_aliases(&program.type_aliases, &ent.type_aliases), &mut types);
+        let own = |n: &str| ent.records.iter().any(|r| r.name == n) || ent.enums.iter().any(|e| e.name == n);
+        // A program type keeps its own reading of a name the entity declares again.
+        let hidden: Vec<String> = types.keys().filter(|n| own(n)).cloned().collect();
+        for (n, refs) in types.iter_mut() {
+            if !own(n) {
+                refs.retain(|r| !hidden.contains(r));
+            }
+        }
+        report(&types, &own, &format!("entity '{}'", ent.name));
+    }
+    diags
+}
+
 fn unfold_aliases(ty: &Type, aliases: &std::collections::HashMap<String, Type>) -> Type {
     let mut cur = ty.clone();
     for _ in 0..=aliases.len() {
@@ -5865,6 +6169,10 @@ fn check_actions_let_some(actions: &[RouteAction], ctx: &str, diags: &mut Vec<Di
                 check_pattern_let_some(pattern, ctx, diags);
                 check_actions_let_some(body, ctx, diags);
             }
+            RouteAction::OnRevert { action, throw } => {
+                check_actions_let_some(std::slice::from_ref(action.as_ref()), ctx, diags);
+                check_actions_let_some(std::slice::from_ref(throw.as_ref()), ctx, diags);
+            }
             RouteAction::Rescue { action, .. } => {
                 check_actions_let_some(std::slice::from_ref(action.as_ref()), ctx, diags);
             }
@@ -5920,56 +6228,56 @@ fn check_pattern_let_some(pat: &Pattern, ctx: &str, diags: &mut Vec<Diagnostic>)
 }
 
 fn walk_expr_lets_some(expr: &Expr, ctx: &str, diags: &mut Vec<Diagnostic>) {
-    match expr {
-        Expr::Let(pattern, value, body) => {
+    match &expr.kind {
+        ExprKind::Let(pattern, value, body) => {
             check_pattern_let_some(pattern, ctx, diags);
             walk_expr_lets_some(value, ctx, diags);
             walk_expr_lets_some(body, ctx, diags);
         }
-        Expr::BinOp(a, _, b) | Expr::Index(a, b) | Expr::Range(a, b) => {
+        ExprKind::BinOp(a, _, b) | ExprKind::Index(a, b) | ExprKind::Range(a, b) => {
             walk_expr_lets_some(a, ctx, diags);
             walk_expr_lets_some(b, ctx, diags);
         }
-        Expr::UnaryOp(_, e) | Expr::FieldAccess(e, _) | Expr::Cast(e, _) => {
+        ExprKind::UnaryOp(_, e) | ExprKind::FieldAccess(e, _) | ExprKind::Cast(e, _) => {
             walk_expr_lets_some(e, ctx, diags);
         }
-        Expr::FnCall(_, args) | Expr::MethodCall(_, _, args) => {
+        ExprKind::FnCall(_, args) | ExprKind::MethodCall(_, _, args) => {
             for a in args {
                 walk_expr_lets_some(a, ctx, diags);
             }
         }
-        Expr::If(cond, then_b, else_b) => {
+        ExprKind::If(cond, then_b, else_b) => {
             walk_expr_lets_some(cond, ctx, diags);
             walk_expr_lets_some(then_b, ctx, diags);
             if let Some(e) = else_b {
                 walk_expr_lets_some(e, ctx, diags);
             }
         }
-        Expr::Match(scrutinee, arms) => {
+        ExprKind::Match(scrutinee, arms) => {
             walk_expr_lets_some(scrutinee, ctx, diags);
             for arm in arms {
                 walk_expr_lets_some(&arm.body, ctx, diags);
             }
         }
-        Expr::Tuple(parts) | Expr::ArrayLit(parts) => {
+        ExprKind::Tuple(parts) | ExprKind::ArrayLit(parts) => {
             for p in parts {
                 walk_expr_lets_some(p, ctx, diags);
             }
         }
-        Expr::Closure(_, body) | Expr::For(_, _, body) | Expr::Some(body) => {
+        ExprKind::Closure(_, body) | ExprKind::For(_, _, body) | ExprKind::Some(body) => {
             walk_expr_lets_some(body, ctx, diags);
         }
-        Expr::Block(stmts) => {
+        ExprKind::Block(stmts) => {
             for s in stmts {
                 walk_expr_lets_some(s, ctx, diags);
             }
         }
-        Expr::RecordConstruct(_, fields) => {
+        ExprKind::RecordConstruct(_, fields) => {
             for (_, e) in fields {
                 walk_expr_lets_some(e, ctx, diags);
             }
         }
-        Expr::RecordUpdate(base, fields) => {
+        ExprKind::RecordUpdate(base, fields) => {
             walk_expr_lets_some(base, ctx, diags);
             for (_, e) in fields {
                 walk_expr_lets_some(e, ctx, diags);
@@ -6010,17 +6318,17 @@ fn bind_option_ident(pat: &Pattern, value_is_option: bool, env: &mut HashSet<Str
 }
 
 fn expr_is_option(expr: &Expr, env: &HashSet<String>) -> bool {
-    match expr {
-        Expr::Some(_) | Expr::None => true,
-        Expr::Ident(n) => env.contains(n),
-        Expr::Cast(_, ty) => type_is_option(ty),
-        Expr::Let(pat, value, body) => {
+    match &expr.kind {
+        ExprKind::Some(_) | ExprKind::None => true,
+        ExprKind::Ident(n) => env.contains(n),
+        ExprKind::Cast(_, ty) => type_is_option(ty),
+        ExprKind::Let(pat, value, body) => {
             let mut nested = env.clone();
             bind_option_ident(pat, expr_is_option(value, env), &mut nested);
             expr_is_option(body, &nested)
         }
-        Expr::Block(stmts) => stmts.last().is_some_and(|e| expr_is_option(e, env)),
-        Expr::If(_, t, e) => {
+        ExprKind::Block(stmts) => stmts.last().is_some_and(|e| expr_is_option(e, env)),
+        ExprKind::If(_, t, e) => {
             expr_is_option(t, env) || e.as_ref().is_some_and(|el| expr_is_option(el, env))
         }
         _ => false,
@@ -6042,69 +6350,69 @@ fn walk_expr_option_arith(
     ctx: &str,
     diags: &mut Vec<Diagnostic>,
 ) {
-    match expr {
-        Expr::BinOp(l, op, r) if is_arith_binop(op) => {
+    match &expr.kind {
+        ExprKind::BinOp(l, op, r) if is_arith_binop(op) => {
             if expr_is_option(l, env) || expr_is_option(r, env) {
                 push_v65(ctx, diags);
             }
             walk_expr_option_arith(l, env, ctx, diags);
             walk_expr_option_arith(r, env, ctx, diags);
         }
-        Expr::Let(pat, value, body) => {
+        ExprKind::Let(pat, value, body) => {
             walk_expr_option_arith(value, env, ctx, diags);
             let mut nested = env.clone();
             bind_option_ident(pat, expr_is_option(value, env), &mut nested);
             walk_expr_option_arith(body, &nested, ctx, diags);
         }
-        Expr::BinOp(l, _, r) | Expr::Index(l, r) | Expr::Range(l, r) => {
+        ExprKind::BinOp(l, _, r) | ExprKind::Index(l, r) | ExprKind::Range(l, r) => {
             walk_expr_option_arith(l, env, ctx, diags);
             walk_expr_option_arith(r, env, ctx, diags);
         }
-        Expr::UnaryOp(_, e)
-        | Expr::FieldAccess(e, _)
-        | Expr::Cast(e, _)
-        | Expr::Some(e)
-        | Expr::Closure(_, e) => {
+        ExprKind::UnaryOp(_, e)
+        | ExprKind::FieldAccess(e, _)
+        | ExprKind::Cast(e, _)
+        | ExprKind::Some(e)
+        | ExprKind::Closure(_, e) => {
             walk_expr_option_arith(e, env, ctx, diags);
         }
-        Expr::For(_, iter, body) => {
+        ExprKind::For(_, iter, body) => {
             walk_expr_option_arith(iter, env, ctx, diags);
             walk_expr_option_arith(body, env, ctx, diags);
         }
-        Expr::Encode { value, .. } => walk_expr_option_arith(value, env, ctx, diags),
-        Expr::FnCall(_, args)
-        | Expr::MacroRef(_, args)
-        | Expr::NamespacedCall { args, .. }
-        | Expr::EnumVariantWithData(_, _, args)
-        | Expr::Tuple(args)
-        | Expr::ArrayLit(args) => {
+        ExprKind::Encode { value, .. } => walk_expr_option_arith(value, env, ctx, diags),
+        ExprKind::FnCall(_, args)
+        | ExprKind::MacroRef(_, args)
+        | ExprKind::NamespacedCall { args, .. }
+        | ExprKind::EnumVariantWithData(_, _, args)
+        | ExprKind::Tuple(args)
+        | ExprKind::ArrayLit(args) => {
             for a in args {
                 walk_expr_option_arith(a, env, ctx, diags);
             }
         }
-        Expr::MethodCall(base, _, args) => {
+        ExprKind::MethodCall(base, _, args) => {
             walk_expr_option_arith(base, env, ctx, diags);
             for a in args {
                 walk_expr_option_arith(a, env, ctx, diags);
             }
         }
-        Expr::If(c, t, e) => {
+        ExprKind::If(c, t, e) => {
             walk_expr_option_arith(c, env, ctx, diags);
             walk_expr_option_arith(t, env, ctx, diags);
             if let Some(el) = e {
                 walk_expr_option_arith(el, env, ctx, diags);
             }
         }
-        Expr::Match(scrutinee, arms) => {
+        ExprKind::Match(scrutinee, arms) => {
             walk_expr_option_arith(scrutinee, env, ctx, diags);
             for arm in arms {
                 walk_expr_option_arith(&arm.body, env, ctx, diags);
             }
         }
-        Expr::Block(stmts) => {
+        ExprKind::Block(stmts) => {
             let mut nested = env.clone();
             for s in stmts {
-                if let Expr::Let(pat, value, body) = s {
+                if let ExprKind::Let(pat, value, body) = &s.kind {
                     walk_expr_option_arith(value, &nested, ctx, diags);
                     bind_option_ident(pat, expr_is_option(value, &nested), &mut nested);
                     walk_expr_option_arith(body, &nested, ctx, diags);
@@ -6113,12 +6421,12 @@ fn walk_expr_option_arith(
                 }
             }
         }
-        Expr::RecordConstruct(_, fields) => {
+        ExprKind::RecordConstruct(_, fields) => {
             for (_, e) in fields {
                 walk_expr_option_arith(e, env, ctx, diags);
             }
         }
-        Expr::RecordUpdate(base, fields) => {
+        ExprKind::RecordUpdate(base, fields) => {
             walk_expr_option_arith(base, env, ctx, diags);
             for (_, e) in fields {
                 walk_expr_option_arith(e, env, ctx, diags);
@@ -6152,6 +6460,10 @@ fn walk_actions_option_arith(
             RouteAction::For { iter, body, .. } => {
                 walk_expr_option_arith(iter, env, ctx, diags);
                 walk_actions_option_arith(body, env, ctx, diags);
+            }
+            RouteAction::OnRevert { action: inner, throw } => {
+                walk_actions_option_arith(std::slice::from_ref(inner.as_ref()), env, ctx, diags);
+                walk_actions_option_arith(std::slice::from_ref(throw.as_ref()), env, ctx, diags);
             }
             RouteAction::Rescue { action: inner, .. } => {
                 walk_actions_option_arith(std::slice::from_ref(inner.as_ref()), env, ctx, diags);
@@ -6374,6 +6686,359 @@ fn visit_expr_deep(expr: &Expr, f: &mut dyn FnMut(&Expr)) {
     walk_subexprs(expr, &mut |e| visit_expr_deep(e, f));
 }
 
+/// `Vec.push` is a statement-shaped append on the owning member, not a
+/// vector-valued expression. `let` / block preludes keep the final slot;
+/// operands and branches never inherit it.
+fn check_vec_push_expr(
+    expr: &Expr,
+    owner: Option<&str>,
+    context: &str,
+    span: Span,
+    diags: &mut Vec<Diagnostic>,
+) {
+    match &expr.kind {
+        ExprKind::Let(pattern, value, body) => {
+            check_vec_push_expr(value, None, context, span, diags);
+            let mut names = HashSet::new();
+            collect_pattern_names(pattern, &mut names);
+            let owner = owner.filter(|name| !names.contains(name));
+            check_vec_push_expr(body, owner, context, span, diags);
+        }
+        ExprKind::Block(items) => {
+            if let Some((last, prelude)) = items.split_last() {
+                for item in prelude {
+                    check_vec_push_expr(item, None, context, span, diags);
+                }
+                check_vec_push_expr(last, owner, context, span, diags);
+            }
+        }
+        ExprKind::MethodCall(base, method, args) if method == "push" => {
+            let valid = args.len() == 1
+                && matches!(&base.as_ref().kind, ExprKind::Ident(name) if Some(name.as_str()) == owner);
+            if !valid {
+                let mut diagnostic = Diagnostic::error(
+                    "V76",
+                    format!(
+                        "{context}: `.push(item)` is only valid as the final operation of its own `Vec` member transform; it does not return a vector value"
+                    ),
+                )
+                .with_span(span);
+                diagnostic.hint = Some(
+                    "write `own_member.push(item)` as the last expression of that member's transform (optionally after `let` bindings)"
+                        .to_string(),
+                );
+                diags.push(diagnostic);
+            }
+            walk_subexprs(expr, &mut |child| check_vec_push_expr(child, None, context, span, diags));
+        }
+        _ => walk_subexprs(expr, &mut |child| check_vec_push_expr(child, None, context, span, diags)),
+    }
+}
+
+/// True when `ty` names `Vec<T>`, following type aliases (bounded: alias
+/// cycles are V52's to report).
+fn is_vec_type(ty: &Type, program: &Program, entity: &Entity) -> bool {
+    let mut ty = ty.clone();
+    for _ in 0..32 {
+        match &ty {
+            Type::Generic(name, params) => return name == "Vec" && params.len() == 1,
+            Type::Simple(name) => {
+                let Some(alias) = entity
+                    .type_aliases
+                    .iter()
+                    .chain(program.type_aliases.iter())
+                    .find(|a| a.name == *name)
+                else {
+                    return false;
+                };
+                ty = alias.ty.clone();
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// V76: `.push` placement.
+pub(super) fn check_vec_push_placement(program: &Program, diags: &mut Vec<Diagnostic>) {
+    for pure_fn in &program.pure_fns {
+        check_vec_push_expr(&pure_fn.body, None, &format!("pure fn '{}'", pure_fn.name), pure_fn.span, diags);
+    }
+    for library in &program.libraries {
+        for pure_fn in &library.pure_fns {
+            let context = format!("library '{}' pure fn '{}'", library.name, pure_fn.name);
+            check_vec_push_expr(&pure_fn.body, None, &context, pure_fn.span, diags);
+        }
+        for constant in &library.constants {
+            let context = format!("library '{}' constant '{}'", library.name, constant.name);
+            check_vec_push_expr(&constant.value, None, &context, library.span, diags);
+        }
+    }
+    for entity in &program.entities {
+        for route in &entity.routes {
+            let context = format!("entity '{}' route '{}'", entity.name, route.name);
+            for wc in &route.where_clauses {
+                check_vec_push_expr(&wc.condition, None, &context, route.span, diags);
+            }
+            if let RouteBody::Phased(phases) | RouteBody::Mixed(phases, _) = &route.body {
+                for ph in phases {
+                    for wc in &ph.where_clauses {
+                        check_vec_push_expr(&wc.condition, None, &context, route.span, diags);
+                    }
+                }
+            }
+            for action in route.body.all_actions() {
+                walk_action_exprs(action, &mut |e| check_vec_push_expr(e, None, &context, route.span, diags));
+            }
+        }
+        for member in &entity.members {
+            for t in &member.transforms {
+                let route = entity.routes.iter().find(|r| r.name == t.route_name);
+                let mut bindings = HashSet::new();
+                for pattern in &t.params {
+                    collect_pattern_names(pattern, &mut bindings);
+                }
+                let shadowed = bindings.contains(member.name.as_str())
+                    || route.is_some_and(|r| r.params.iter().any(|p| p.name == member.name));
+                let owner = (is_vec_type(&member.ty, program, entity) && !shadowed)
+                    .then_some(member.name.as_str());
+                let context = format!(
+                    "entity '{}' member '{}' transform `in {}(..)`",
+                    entity.name, member.name, t.route_name
+                );
+                check_vec_push_expr(&t.body, owner, &context, t.span, diags);
+            }
+            if let Some(d) = &member.default_value {
+                let context = format!("entity '{}' member '{}' initializer", entity.name, member.name);
+                check_vec_push_expr(d, None, &context, member.span, diags);
+            }
+        }
+        for c in &entity.constants {
+            let context = format!("entity '{}' constant '{}'", entity.name, c.name);
+            check_vec_push_expr(&c.value, None, &context, entity.span, diags);
+        }
+    }
+}
+
+const MAP_VALUE_METHODS: &[&str] = &["insert", "remove", "update"];
+
+/// Map levels of `e` when it denotes a whole storage map (a member, an inner map
+/// `m[k]` of a nested member, or `m.insert(..)` / `.remove(..)` / `.update(..)`).
+fn map_value_levels(e: &Expr, maps: &HashMap<&str, usize>) -> Option<usize> {
+    match &e.kind {
+        ExprKind::Ident(name) => maps.get(name.as_str()).copied(),
+        ExprKind::Index(base, _) => map_value_levels(base, maps).filter(|l| *l > 1).map(|l| l - 1),
+        ExprKind::MethodCall(base, method, _) if MAP_VALUE_METHODS.contains(&method.as_str()) => {
+            map_value_levels(base, maps)
+        }
+        _ => None,
+    }
+}
+
+fn check_map_value_expr(
+    e: &Expr,
+    allowed: bool,
+    cx: &MapValueCx<'_>,
+    context: &str,
+    span: Span,
+    diags: &mut Vec<Diagnostic>,
+) {
+    if !allowed && map_value_levels(e, cx.maps).is_some() {
+        let mut d = Diagnostic::error(
+            "V78",
+            format!(
+                "{context}: a storage map is used as a value; a map exists only as a member and changes only in its member transform"
+            ),
+        )
+        .with_span(span);
+        d.hint = Some(
+            "read one entry with `m[k]`, pass the map to a `pure fn` storage parameter, or move the update into the member's `in <route>(..)` transform"
+                .to_string(),
+        );
+        diags.push(d);
+        return;
+    }
+    match &e.kind {
+        ExprKind::Index(base, index) => {
+            check_map_value_expr(base, true, cx, context, span, diags);
+            check_map_value_expr(index, false, cx, context, span, diags);
+        }
+        ExprKind::MethodCall(base, _, args) => {
+            check_map_value_expr(base, true, cx, context, span, diags);
+            for a in args {
+                check_map_value_expr(a, false, cx, context, span, diags);
+            }
+        }
+        ExprKind::FnCall(_, args) | ExprKind::EnumVariantWithData(_, _, args) => {
+            let callee = match &e.kind {
+                ExprKind::FnCall(name, _) => cx.program.pure_fns.iter().find(|f| f.name == *name),
+                ExprKind::EnumVariantWithData(lib, name, _) => cx
+                    .program
+                    .libraries
+                    .iter()
+                    .find(|l| l.name == *lib)
+                    .and_then(|l| l.pure_fns.iter().find(|f| f.name == *name)),
+                _ => unreachable!(),
+            };
+            let params = callee.map(|f| &f.params);
+            for (i, a) in args.iter().enumerate() {
+                let storage = params
+                    .and_then(|ps| ps.get(i))
+                    .is_some_and(|p| crate::ir::place::map_levels(&p.ty) > 0);
+                check_map_value_expr(a, storage, cx, context, span, diags);
+            }
+        }
+        _ => walk_subexprs(e, &mut |c| check_map_value_expr(c, false, cx, context, span, diags)),
+    }
+}
+
+struct MapValueCx<'a> {
+    program: &'a Program,
+    maps: &'a HashMap<&'a str, usize>,
+}
+
+/// `HashMap<K, V>` with a scalar or again such a map as `V`: a storage
+/// parameter or result of a `pure fn`.
+fn storage_map_type(ty: &Type) -> bool {
+    match ty {
+        Type::Generic(name, ps) if name == "HashMap" && ps.len() == 2 => {
+            crate::ir::place::map_levels(&ps[0]) == 0
+                && (crate::ir::place::map_levels(&ps[1]) == 0 || storage_map_type(&ps[1]))
+        }
+        _ => false,
+    }
+}
+
+fn mentions_map_type(ty: &Type) -> bool {
+    match ty {
+        Type::Generic(name, ps) => name == "HashMap" || ps.iter().any(mentions_map_type),
+        Type::Tuple(ps) => ps.iter().any(mentions_map_type),
+        _ => false,
+    }
+}
+
+/// V78 (C38) in a `pure fn`: a map is a storage parameter, or a result taken
+/// from one (a parameter, a row of one, or another such `pure fn`'s result).
+fn check_pure_fn_map_values(pf: &PureFn, program: &Program, diags: &mut Vec<Diagnostic>) {
+    let context = format!("pure fn '{}'", pf.name);
+    let v78 = |message: String, hint: &str| {
+        let mut d = Diagnostic::error("V78", format!("{context}: {message}")).with_span(pf.span);
+        d.hint = Some(hint.to_string());
+        d
+    };
+    for p in &pf.params {
+        if mentions_map_type(&p.ty) && !storage_map_type(&p.ty) {
+            diags.push(v78(
+                format!("parameter `{}` holds a map inside another type", p.name),
+                "a map is passed only as a `HashMap<K, V>` storage parameter",
+            ));
+        }
+    }
+    if mentions_map_type(&pf.return_type) && !storage_map_type(&pf.return_type) {
+        diags.push(v78(
+            "the result holds a map inside another type".into(),
+            "return a `HashMap<K, V>` taken from a storage parameter, or read the entries the caller needs",
+        ));
+    }
+    let maps: HashMap<&str, usize> = pf
+        .params
+        .iter()
+        .filter(|p| storage_map_type(&p.ty))
+        .map(|p| (p.name.as_str(), crate::ir::place::map_levels(&p.ty)))
+        .collect();
+    let cx = MapValueCx { program, maps: &maps };
+    let span = pf.span;
+    if !storage_map_type(&pf.return_type) {
+        check_map_value_expr(&pf.body, false, &cx, &context, span, diags);
+        return;
+    }
+    fn result(e: &Expr, cx: &MapValueCx<'_>, context: &str, span: Span, diags: &mut Vec<Diagnostic>) {
+        match &e.kind {
+            ExprKind::If(c, t, Some(f)) => {
+                check_map_value_expr(c, false, cx, context, span, diags);
+                result(t, cx, context, span, diags);
+                result(f, cx, context, span, diags);
+            }
+            ExprKind::Let(_, v, body) => {
+                check_map_value_expr(v, false, cx, context, span, diags);
+                result(body, cx, context, span, diags);
+            }
+            ExprKind::Match(s, arms) => {
+                check_map_value_expr(s, false, cx, context, span, diags);
+                for a in arms {
+                    result(&a.body, cx, context, span, diags);
+                }
+            }
+            ExprKind::Ident(_) | ExprKind::Index(..) if map_value_levels(e, cx.maps).is_some() => {
+                check_map_value_expr(e, true, cx, context, span, diags)
+            }
+            ExprKind::FnCall(..) | ExprKind::EnumVariantWithData(..) => {
+                check_map_value_expr(e, false, cx, context, span, diags)
+            }
+            _ => {
+                let mut d = Diagnostic::error(
+                    "V78",
+                    format!("{context}: the map result is built here, not taken from a storage parameter"),
+                )
+                .with_span(span);
+                d.hint = Some(
+                    "return a storage map parameter, a row `m[k]` of one, or another such `pure fn`'s result".into(),
+                );
+                diags.push(d);
+            }
+        }
+    }
+    result(&pf.body, &cx, &context, span, diags);
+}
+
+/// V78 (C38): outside member transforms a storage map is never a value.
+pub(super) fn check_map_values(program: &Program, diags: &mut Vec<Diagnostic>) {
+    for pf in program.pure_fns.iter().chain(program.libraries.iter().flat_map(|l| &l.pure_fns)) {
+        check_pure_fn_map_values(pf, program, diags);
+    }
+    for entity in &program.entities {
+        for route in &entity.routes {
+            let mut bound: HashSet<String> = route.params.iter().map(|p| p.name.clone()).collect();
+            crate::analysis::walk::for_each_route_action(&route.body, |a| {
+                if let RouteAction::Let { pattern, .. } = a {
+                    let mut names = HashSet::new();
+                    collect_pattern_names(pattern, &mut names);
+                    bound.extend(names.into_iter().map(str::to_owned));
+                }
+            });
+            let maps: HashMap<&str, usize> = entity
+                .members
+                .iter()
+                .filter(|m| !bound.contains(m.name.as_str()))
+                .map(|m| (m.name.as_str(), crate::ir::place::map_levels(&m.ty)))
+                .filter(|(_, l)| *l > 0)
+                .collect();
+            if maps.is_empty() {
+                continue;
+            }
+            let cx = MapValueCx { program, maps: &maps };
+            let context = format!("entity '{}' route '{}'", entity.name, route.name);
+            let mut check = |e: &Expr, allowed: bool| {
+                check_map_value_expr(e, allowed, &cx, &context, route.span, diags)
+            };
+            for wc in &route.where_clauses {
+                check(&wc.condition, false);
+            }
+            if let RouteBody::Phased(phases) | RouteBody::Mixed(phases, _) = &route.body {
+                for ph in phases {
+                    for wc in &ph.where_clauses {
+                        check(&wc.condition, false);
+                    }
+                }
+            }
+            crate::analysis::walk::for_each_route_action(&route.body, |a| match a {
+                RouteAction::For { iter, .. } => check(iter, true),
+                _ => crate::analysis::walk::for_each_action_root_expr(a, |e| check(e, false)),
+            });
+        }
+    }
+}
+
 /// Every expression owned by `entity`, paired with the route whose
 /// parameters are in scope (transforms resolve to their route).
 fn for_each_entity_expr<'a>(entity: &'a Entity, f: &mut dyn FnMut(&Expr, Option<&'a Route>)) {
@@ -6434,7 +7099,7 @@ pub(super) fn check_record_literals_pure_fn(
 }
 
 fn check_record_literal(expr: &Expr, records: &[&Record], where_: &str, diags: &mut Vec<Diagnostic>) {
-    let Expr::RecordConstruct(name, fields) = expr else {
+    let ExprKind::RecordConstruct(name, fields) = &expr.kind else {
         return;
     };
     let Some(rec) = records.iter().find(|r| r.name == *name) else {
@@ -6484,7 +7149,7 @@ fn int_signedness(ty: &Type) -> Option<Signedness> {
     };
     match n.as_str() {
         "i8" | "i16" | "i32" | "i64" | "i128" | "I256" | "int8" | "int16" | "int32" | "int64"
-        | "int128" | "int256" => Some(Signedness::Signed),
+        | "int128" | "int256" | "i256" => Some(Signedness::Signed),
         "u8" | "u16" | "u32" | "u64" | "u128" | "U256" | "usize" | "uint8" | "uint16"
         | "uint32" | "uint64" | "uint128" | "uint256" => Some(Signedness::Unsigned),
         _ => None,
@@ -6505,20 +7170,20 @@ impl SignEnv<'_> {
     /// Declared type of `expr` when it is fixed by a declaration; literals
     /// and anything inferred from context yield `None`.
     fn declared_type(&self, expr: &Expr) -> Option<Type> {
-        match expr {
-            Expr::Ident(n) | Expr::TemporalRef(n) => self.vars.get(n).map(|t| self.unfold(t)),
-            Expr::Cast(_, ty) => Some(self.unfold(ty)),
-            Expr::FnCall(name, _) => self
+        match &expr.kind {
+            ExprKind::Ident(n) | ExprKind::TemporalRef(n) => self.vars.get(n).map(|t| self.unfold(t)),
+            ExprKind::Cast(_, ty) => Some(self.unfold(ty)),
+            ExprKind::FnCall(name, _) => self
                 .program
                 .pure_fns
                 .iter()
                 .find(|f| f.name == *name)
                 .map(|f| self.unfold(&f.return_type)),
-            Expr::UnaryOp(UnaryOp::Neg, e) => self.declared_type(e),
-            Expr::BinOp(l, op, r) if is_arith_op(op) => {
+            ExprKind::UnaryOp(UnaryOp::Neg, e) => self.declared_type(e),
+            ExprKind::BinOp(l, op, r) if is_arith_op(op) => {
                 self.declared_type(l).or_else(|| self.declared_type(r))
             }
-            Expr::Index(base, _) => match self.declared_type(base)? {
+            ExprKind::Index(base, _) => match self.declared_type(base)? {
                 Type::Generic(g, ps) if g == "HashMap" && ps.len() == 2 => Some(self.unfold(&ps[1])),
                 Type::Generic(g, ps) if g == "Vec" && ps.len() == 1 => Some(self.unfold(&ps[0])),
                 _ => None,
@@ -6544,7 +7209,7 @@ fn is_arith_op(op: &BinOp) -> bool {
 
 fn check_mixed_sign(expr: &Expr, env: &SignEnv<'_>, where_: &str, diags: &mut Vec<Diagnostic>) {
     visit_expr_deep(expr, &mut |x| {
-        let Expr::BinOp(l, op, r) = x else {
+        let ExprKind::BinOp(l, op, r) = &x.kind else {
             return;
         };
         if !(is_arith_op(op)
@@ -6642,5 +7307,487 @@ pub(super) fn check_transform_arity(entity: &Entity, diags: &mut Vec<Diagnostic>
                 );
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// V72 — numeric throws must stay below the platform range (90000+)
+// V74 — `expect throw platform::Name` must name a known platform throw
+// ---------------------------------------------------------------------------
+
+fn push_v72(ctx: &str, code: u32, diags: &mut Vec<Diagnostic>) {
+    diags.push(Diagnostic::error(
+        "V72",
+        format!(
+            "{ctx}: numeric throw code {code} is reserved for platform failures (use codes < 90000 in author `.cam`; in tests use `expect throw platform::Name`)"
+        ),
+    ));
+}
+
+fn push_v74(ctx: &str, name: &str, diags: &mut Vec<Diagnostic>) {
+    let known = crate::platform_throw::known_platform_names().collect::<Vec<_>>().join(", ");
+    diags.push(Diagnostic::error(
+        "V74",
+        format!(
+            "{ctx}: unknown platform throw `platform::{name}` (known: {known})"
+        ),
+    ));
+}
+
+fn check_numeric_throw_v72(ctx: &str, code: u32, diags: &mut Vec<Diagnostic>) {
+    if crate::platform_throw::is_reserved_platform_code(code) {
+        push_v72(ctx, code, diags);
+    }
+}
+
+fn walk_actions_platform_throw(
+    actions: &[RouteAction],
+    ctx: &str,
+    diags: &mut Vec<Diagnostic>,
+) {
+    for action in actions {
+        match action {
+            RouteAction::Throw { error_code } => {
+                check_numeric_throw_v72(ctx, *error_code, diags);
+            }
+            RouteAction::Conditional {
+                then_actions,
+                else_actions,
+                ..
+            } => {
+                walk_actions_platform_throw(then_actions, ctx, diags);
+                walk_actions_platform_throw(else_actions, ctx, diags);
+            }
+            RouteAction::For { body, .. } => walk_actions_platform_throw(body, ctx, diags),
+            RouteAction::OnRevert { action: inner, throw } => {
+                walk_actions_platform_throw(std::slice::from_ref(inner.as_ref()), ctx, diags);
+                walk_actions_platform_throw(std::slice::from_ref(throw.as_ref()), ctx, diags);
+            }
+            RouteAction::Rescue { action: inner, .. } => {
+                walk_actions_platform_throw(std::slice::from_ref(inner.as_ref()), ctx, diags);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn walk_test_steps_platform_throw(steps: &[TestStep], ctx: &str, diags: &mut Vec<Diagnostic>) {
+    for step in steps {
+        if let TestStep::ExpectThrow { target } = step {
+            match target {
+                ExpectThrowRef::Numeric(code) => check_numeric_throw_v72(ctx, *code, diags),
+                ExpectThrowRef::Platform(name) => {
+                    if crate::platform_throw::code_for_platform_name(name).is_none() {
+                        push_v74(ctx, name, diags);
+                    }
+                }
+                ExpectThrowRef::Custom { .. } | ExpectThrowRef::Panic(_) => {}
+            }
+        }
+    }
+}
+
+/// Reject author numeric throws in the platform range; validate platform expect names.
+pub fn check_platform_throw_codes(program: &Program, diags: &mut Vec<Diagnostic>) {
+    for entity in &program.entities {
+        for route in &entity.routes {
+            let ctx = format!("entity '{}' route '{}'", entity.name, route.name);
+            for fc in &route.from_clauses {
+                if fc.error_name.is_none() {
+                    if let Some(code) = fc.error_code {
+                        check_numeric_throw_v72(&ctx, code, diags);
+                    }
+                }
+            }
+            for wc in &route.where_clauses {
+                if wc.error_name.is_none() {
+                    check_numeric_throw_v72(&ctx, wc.error_code, diags);
+                }
+            }
+            match &route.body {
+                RouteBody::Unphased(actions) => walk_actions_platform_throw(actions, &ctx, diags),
+                RouteBody::Phased(phases) => {
+                    for ph in phases {
+                        for wc in &ph.where_clauses {
+                            if wc.error_name.is_none() {
+                                check_numeric_throw_v72(&ctx, wc.error_code, diags);
+                            }
+                        }
+                        walk_actions_platform_throw(&ph.actions, &ctx, diags);
+                    }
+                }
+                RouteBody::Mixed(phases, actions) => {
+                    for ph in phases {
+                        for wc in &ph.where_clauses {
+                            if wc.error_name.is_none() {
+                                check_numeric_throw_v72(&ctx, wc.error_code, diags);
+                            }
+                        }
+                        walk_actions_platform_throw(&ph.actions, &ctx, diags);
+                    }
+                    walk_actions_platform_throw(actions, &ctx, diags);
+                }
+            }
+        }
+    }
+    for test in &program.tests {
+        walk_test_steps_platform_throw(
+            &test.body,
+            &format!("test \"{}\"", test.name),
+            diags,
+        );
+    }
+    for fuzz in &program.fuzz_tests {
+        walk_test_steps_platform_throw(
+            &fuzz.body,
+            &format!("fuzz \"{}\"", fuzz.name),
+            diags,
+        );
+    }
+    for prop in &program.properties {
+        walk_test_steps_platform_throw(
+            &prop.body,
+            &format!("property \"{}\"", prop.name),
+            diags,
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Address typing outside the checker (C2, C22): ordered comparison on
+// addresses and `==` against `""` are Y03, and `""` where an address is
+// expected is Y01. Checked `pure fn`s get the same errors from the checker.
+// `==` against `""` on an address member, `msg::sender` or `sys::address` in
+// a route or transform stays V20, which runs on every target.
+// ---------------------------------------------------------------------------
+
+fn is_address_ty(ty: &Type) -> bool {
+    matches!(ty, Type::TypedAddress(_)) || matches!(ty, Type::Simple(n) if n == "address")
+}
+
+impl SignEnv<'_> {
+    fn is_address(&self, expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::MsgField(f) => f == "sender",
+            _ => self.declared_type(expr).is_some_and(|t| is_address_ty(&t)),
+        }
+    }
+}
+
+struct AddressCheck<'a, 'd> {
+    env: SignEnv<'a>,
+    local_records: &'a [Record],
+    owner: String,
+    v20_members: Option<&'a HashSet<&'a str>>,
+    in_v20: bool,
+    diags: &'d mut Vec<Diagnostic>,
+}
+
+impl AddressCheck<'_, '_> {
+    fn push(&mut self, code: &'static str, at: &Expr, message: String) {
+        let d = Diagnostic::error(code, format!("`{}`: {message}", self.owner));
+        self.diags.push(match at.span() {
+            Some(span) => d.with_span(span),
+            None => d,
+        });
+    }
+
+    fn unfold(&self, ty: &Type) -> Type {
+        self.env.unfold(ty)
+    }
+
+    /// `e` is used where an address is expected.
+    fn expect_address(&mut self, e: &Expr) {
+        match &e.kind {
+            ExprKind::StringLiteral(s) if s.is_empty() => {
+                self.push("Y01", e, crate::ir::checked::EMPTY_STRING_ADDRESS.into())
+            }
+            ExprKind::If(_, t, f) => {
+                self.expect_address(t);
+                if let Some(f) = f {
+                    self.expect_address(f);
+                }
+            }
+            ExprKind::Match(_, arms) => {
+                for arm in arms {
+                    self.expect_address(&arm.body);
+                }
+            }
+            ExprKind::Block(items) => {
+                if let Some(last) = items.last() {
+                    self.expect_address(last);
+                }
+            }
+            ExprKind::Let(_, _, body) => self.expect_address(body),
+            _ => {}
+        }
+    }
+
+    fn expect_typed(&mut self, ty: &Type, e: &Expr) {
+        if is_address_ty(&self.unfold(ty)) {
+            self.expect_address(e);
+        }
+    }
+
+    fn expect_args(&mut self, params: &[Type], args: &[Expr]) {
+        for (ty, a) in params.iter().zip(args) {
+            self.expect_typed(ty, a);
+        }
+    }
+
+    fn expr(&mut self, expr: &Expr) {
+        let mut found: Vec<(&'static str, Expr, String)> = Vec::new();
+        visit_expr_deep(expr, &mut |x| match &x.kind {
+            ExprKind::BinOp(l, op @ (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge), r)
+                if self.env.is_address(l) || self.env.is_address(r) =>
+            {
+                found.push(("Y03", x.clone(), crate::ir::checked::address_order_message(op)));
+            }
+            ExprKind::BinOp(l, op @ (BinOp::Eq | BinOp::Ne), r) => {
+                for (a, b) in [(l, r), (r, l)] {
+                    let v20 = self.in_v20 && self.v20_members.is_some_and(|m| is_addr_expr(a, m));
+                    if !v20
+                        && self.env.is_address(a)
+                        && matches!(&b.kind, ExprKind::StringLiteral(s) if s.is_empty())
+                    {
+                        found.push((
+                            "Y03",
+                            x.clone(),
+                            format!(
+                                "`{}` is not defined on an address and `\"\"`; {}",
+                                crate::pretty::fmt_binop(op),
+                                crate::ir::checked::EMPTY_STRING_ADDRESS
+                            ),
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        });
+        for (code, at, message) in found {
+            self.push(code, &at, message);
+        }
+        let program = self.env.program;
+        let mut calls: Vec<(Vec<Type>, Vec<Expr>)> = Vec::new();
+        visit_expr_deep(expr, &mut |x| match &x.kind {
+            ExprKind::FnCall(name, args) => {
+                if let Some(f) = program.pure_fns.iter().find(|f| f.name == *name) {
+                    calls.push((f.params.iter().map(|p| p.ty.clone()).collect(), args.clone()));
+                }
+            }
+            ExprKind::RecordConstruct(name, fields) => {
+                if let Some(rec) = self.record(name) {
+                    let (tys, vals) = fields
+                        .iter()
+                        .filter_map(|(n, v)| {
+                            rec.fields.iter().find(|f| f.name == *n).map(|f| (f.ty.clone(), v.clone()))
+                        })
+                        .unzip();
+                    calls.push((tys, vals));
+                }
+            }
+            _ => {}
+        });
+        for (tys, args) in calls {
+            self.expect_args(&tys, &args);
+        }
+    }
+
+    fn record(&self, name: &str) -> Option<Record> {
+        self.local_records
+            .iter()
+            .chain(&self.env.program.records)
+            .find(|r| r.name == name)
+            .cloned()
+    }
+}
+
+impl AddressCheck<'_, '_> {
+    /// `in_v20` marks the `if` conditions V20 also visits: those of top-level
+    /// conditionals and of conditionals nested only in conditionals.
+    fn actions(&mut self, entity: &Entity, route: &Route, actions: &[RouteAction], in_v20: bool) {
+        for action in actions {
+            if let RouteAction::Conditional {
+                condition,
+                then_actions,
+                else_actions,
+            } = action
+            {
+                self.in_v20 = in_v20;
+                self.expr(condition);
+                self.in_v20 = false;
+                self.actions(entity, route, then_actions, in_v20);
+                self.actions(entity, route, else_actions, in_v20);
+                continue;
+            }
+            walk_action_exprs(action, &mut |e| self.expr(e));
+            self.slots(entity, route, action);
+        }
+    }
+
+    /// Address-typed slots of `action` and of the actions nested in it.
+    fn slots(&mut self, entity: &Entity, route: &Route, action: &RouteAction) {
+        let program = self.env.program;
+        let types = |ps: &[Param]| ps.iter().map(|p| p.ty.clone()).collect::<Vec<_>>();
+        match action {
+            RouteAction::Return { values } if values.len() == 1 => {
+                if let Some(t) = &route.return_type {
+                    self.expect_typed(t, &values[0]);
+                }
+            }
+            RouteAction::Send { dest, .. } | RouteAction::VarCall { dest, .. } => {
+                self.expect_address(dest)
+            }
+            RouteAction::Emit { event_name, args } => {
+                let ev = entity.events.iter().chain(&program.events).find(|ev| ev.name == *event_name);
+                if let Some(ev) = ev {
+                    let params: Vec<Type> = ev.params.iter().map(|p| p.ty.clone()).collect();
+                    self.expect_args(&params, args);
+                }
+            }
+            RouteAction::ThrowCustom { name, args } => {
+                let er = entity.errors.iter().chain(&program.errors).find(|er| er.name == *name);
+                if let Some(er) = er {
+                    let params: Vec<Type> = er.params.iter().map(|p| p.ty.clone()).collect();
+                    self.expect_args(&params, args);
+                }
+            }
+            RouteAction::CallRoute { name, args } => {
+                if let Some(r) = entity.routes.iter().find(|r| r.name == *name) {
+                    self.expect_args(&types(&r.params), args);
+                }
+            }
+            RouteAction::Conditional {
+                then_actions,
+                else_actions,
+                ..
+            } => {
+                for a in then_actions.iter().chain(else_actions) {
+                    self.slots(entity, route, a);
+                }
+            }
+            RouteAction::For { body, .. } => {
+                for a in body {
+                    self.slots(entity, route, a);
+                }
+            }
+            RouteAction::Rescue { action, .. } => self.slots(entity, route, action),
+            _ => {}
+        }
+    }
+}
+
+pub(crate) fn check_address_typing(
+    program: &Program,
+    checked: &HashSet<(Option<String>, String)>,
+    checked_routes: &HashSet<(String, String)>,
+    diags: &mut Vec<Diagnostic>,
+) {
+    for entity in &program.entities {
+        let members: HashMap<String, Type> =
+            entity.members.iter().map(|m| (m.name.clone(), m.ty.clone())).collect();
+        let addr_members: HashSet<&str> = entity
+            .members
+            .iter()
+            .filter(|m| is_address_ty(&m.ty))
+            .map(|m| m.name.as_str())
+            .collect();
+        let env_for = |route: Option<&Route>| {
+            let mut vars = members.clone();
+            if let Some(r) = route {
+                for p in &r.params {
+                    vars.insert(p.name.clone(), p.ty.clone());
+                }
+            }
+            SignEnv {
+                vars,
+                local_aliases: &entity.type_aliases,
+                program,
+            }
+        };
+        for route in &entity.routes {
+            if checked_routes.contains(&(entity.name.clone(), route.name.clone())) {
+                continue;
+            }
+            let mut c = AddressCheck {
+                env: env_for(Some(route)),
+                local_records: &entity.records,
+                owner: format!("{}::{}", entity.name, route.name),
+                v20_members: Some(&addr_members),
+                in_v20: true,
+                diags,
+            };
+            for wc in &route.where_clauses {
+                c.expr(&wc.condition);
+            }
+            c.in_v20 = false;
+            if let RouteBody::Phased(phases) | RouteBody::Mixed(phases, _) = &route.body {
+                for ph in phases {
+                    for wc in &ph.where_clauses {
+                        c.expr(&wc.condition);
+                    }
+                }
+            }
+            let actions: Vec<RouteAction> = route.body.all_actions().into_iter().cloned().collect();
+            c.actions(entity, route, &actions, true);
+        }
+        for member in &entity.members {
+            for t in &member.transforms {
+                if checked_routes.contains(&(entity.name.clone(), t.route_name.clone())) {
+                    continue;
+                }
+                let route = entity.routes.iter().find(|r| r.name == t.route_name);
+                let mut c = AddressCheck {
+                    env: env_for(route),
+                    local_records: &entity.records,
+                    owner: format!("{}::{}", entity.name, member.name),
+                    v20_members: Some(&addr_members),
+                    in_v20: true,
+                    diags,
+                };
+                c.expr(&t.body);
+                c.expect_typed(&member.ty, &t.body);
+            }
+            if let Some(d) = &member.default_value {
+                let mut c = AddressCheck {
+                    env: env_for(None),
+                    local_records: &entity.records,
+                    owner: format!("{}::{}", entity.name, member.name),
+                    v20_members: None,
+                    in_v20: false,
+                    diags,
+                };
+                c.expr(d);
+                c.expect_typed(&member.ty, d);
+            }
+        }
+    }
+    let fns = program.pure_fns.iter().map(|f| (None, f)).chain(
+        program
+            .libraries
+            .iter()
+            .flat_map(|l| l.pure_fns.iter().map(move |f| (Some(l.name.clone()), f))),
+    );
+    for (library, pf) in fns {
+        if checked.contains(&(library.clone(), pf.name.clone())) {
+            continue;
+        }
+        let mut c = AddressCheck {
+            env: SignEnv {
+                vars: pf.params.iter().map(|p| (p.name.clone(), p.ty.clone())).collect(),
+                local_aliases: &[],
+                program,
+            },
+            local_records: &[],
+            owner: match &library {
+                Some(l) => format!("{l}::{}", pf.name),
+                None => pf.name.clone(),
+            },
+            v20_members: None,
+            in_v20: false,
+            diags,
+        };
+        c.expr(&pf.body);
+        c.expect_typed(&pf.return_type, &pf.body);
     }
 }

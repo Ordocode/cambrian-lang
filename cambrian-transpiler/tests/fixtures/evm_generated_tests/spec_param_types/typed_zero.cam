@@ -1,0 +1,28 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+// NEW isolating source: no multi-peer invariant/helper-placement dependency.
+entity NormalizationPeer {
+    identity m_id: u8
+    routes {
+        #[factory_only]
+        constructor() => []
+    }
+}
+
+entity NormalizationGate {
+    routes {
+        #[factory_only]
+        constructor() => []
+        probe(peer: Address<NormalizationPeer>)
+            where (peer as address) != 0x0000000000000000000000000000000000000000 : throw 2
+        => []
+    }
+}
+
+property "typed zero property retains actual code2" (peer: Address<NormalizationPeer>) for NormalizationGate {
+    assume (peer as address) == 0x0000000000000000000000000000000000000000
+    call constructor()
+    call probe(peer)
+    expect throw 2
+    fuzz { peer in 0x0000000000000000000000000000000000000000..=0x0000000000000000000000000000000000000000 }
+}

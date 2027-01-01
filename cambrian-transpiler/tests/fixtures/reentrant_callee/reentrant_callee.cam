@@ -1,0 +1,65 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// C29 under re-entry: the caller commits before the call, the callee calls
+// back and writes the caller's state, the caller does not write back over it,
+// a read after the call in the same phase is the entry value, and the next
+// phase reads the reentrant write.
+
+entity Vault {
+    routes {
+        #[factory_only]
+        constructor() => []
+        bump() => []
+        pokeFlat() -> U256 => [
+            ping() ~> Hook.address()
+            return(m_count)
+        ]
+        pokePhased() -> U256 => [
+            out: [
+                ping() ~> Hook.address()
+            ]
+            after: [
+                return(m_count)
+            ]
+        ]
+        view count() -> U256 => [
+            return(m_count)
+        ]
+    }
+
+    m_count: U256 {
+        in constructor() => 0
+        in bump() => m_count + 1
+        in pokeFlat() => m_count + 10
+        in pokePhased() => out: m_count + 10
+    }
+}
+
+entity Hook {
+    routes {
+        #[factory_only]
+        constructor() => []
+        ping() => [
+            bump() ~> Vault.address()
+        ]
+    }
+}
+
+test "a read after a reentrant call in the same phase is the entry value" for Vault {
+    call constructor()
+    deploy h = Hook()
+    call pokeFlat()
+    expect return 0
+    call count()
+    expect return 11
+}
+
+test "the next phase reads the reentrant write" for Vault {
+    call constructor()
+    deploy h = Hook()
+    call pokePhased()
+    expect return 11
+    call count()
+    expect return 11
+}

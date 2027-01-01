@@ -1,0 +1,35 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// P3a (SL-06 / SL-28 / SL-29): conversion helpers and `std::math` edges on EVM.
+// Results outside the carrier `T` and failed narrowing casts revert with
+// Panic(0x11); a zero divisor reverts with Panic(0x12); in-range edges must
+// not overflow an intermediate. `f_*` go through the checked pure-function
+// path, the `route*` twins through the route printer.
+
+pure fn f_muldiv(x: u64, y: u64, z: u64) -> u64 { std::math::muldiv(x, y, z) }
+pure fn f_abs(x: i64) -> i64 { std::math::abs(x) }
+pure fn f_pow(base: u8, exp: u8) -> u8 { std::math::pow(base, exp) }
+
+entity StdCarrierEdges {
+    routes {
+        #[factory_only]
+        constructor() => []
+
+        narrowU8(x: u64) -> u8 => [ return(x as u8) ]
+        negToU64(x: i64) -> u64 => [ return(x as u64) ]
+        narrowI8(x: i64) -> i8 => [ return(x as i8) ]
+
+        pureMuldiv(x: u64, y: u64, z: u64) -> u64 => [ return(f_muldiv(x, y, z)) ]
+        routeMuldiv(x: u64, y: u64, z: u64) -> u64 => [ return(std::math::muldiv(x, y, z)) ]
+        pureAbs(x: i64) -> i64 => [ return(f_abs(x)) ]
+        purePow(base: u8, exp: u8) -> u8 => [ return(f_pow(base, exp)) ]
+        routePow(base: u8, exp: u8) -> u8 => [ return(std::math::pow(base, exp)) ]
+
+        muldivWide(x: U256, y: U256, z: U256) -> U256 => [ return(std::math::muldiv(x, y, z)) ]
+        divcWide(a: U256, b: U256) -> U256 => [ return(std::math::divc(a, b)) ]
+        divrWide(a: U256, b: U256) -> U256 => [ return(std::math::divr(a, b)) ]
+        powWide(base: U256, exp: U256) -> U256 => [ return(std::math::pow(base, exp)) ]
+        modpow2Wide(x: U256, k: U256) -> U256 => [ return(std::math::modpow2(x, k)) ]
+    }
+}

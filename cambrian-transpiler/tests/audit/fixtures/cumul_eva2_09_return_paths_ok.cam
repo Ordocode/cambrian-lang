@@ -1,0 +1,42 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// PoC EVA2-09 (negative side): statement `if` without `else` is a guard, not
+// a missing value. These routes are valid and must keep their meaning on EVM:
+// the untaken branch falls through to the rest of the body.
+entity ReturnPaths {
+    routes {
+        #[factory_only]
+        constructor() => []
+
+        bump(n: U256) => [
+            if n > 10 => [ throw 7 ]
+        ]
+
+        both(a: bool) -> U256 => [
+            if a => [ return(1) ] else [ return(2) ]
+        ]
+
+        guardThenReturn(n: U256) -> U256 => [
+            if n > 10 => [ throw 7 ]
+            return(n)
+        ]
+
+        elseIfAll(a: bool, b: bool) -> U256 => [
+            if a => [
+                return(1)
+            ] else [
+                if b => [ return(2) ] else [ return(3) ]
+            ]
+        ]
+
+        throwElse(a: bool) -> U256 => [
+            if a => [ return(1) ] else [ throw 9 ]
+        ]
+    }
+
+    m_c: U256 {
+        in constructor() => 0
+        in bump(n) => m_c + n
+    }
+}

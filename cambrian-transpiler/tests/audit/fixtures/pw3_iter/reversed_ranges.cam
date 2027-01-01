@@ -1,0 +1,27 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// P3c (C31): a half-open range `a..b` with `a >= b` traverses zero times, in
+// value (`.fold`) and action (`for`) contexts, for unsigned and signed items.
+// Signed ranges count through order-preserving ranks, so spans near the type
+// limits neither overflow nor lose values.
+
+pure fn f_sum(a: u64, b: u64) -> u64 { (a..b).fold(0, |acc, i| acc + i) }
+pure fn f_count(a: i32, b: i32) -> u64 { (a..b).fold(0, |acc, i| acc + 1) }
+
+event Tick(i: u64);
+event STick(i: i64);
+
+entity ReversedRanges {
+    routes {
+        #[factory_only]
+        constructor() => []
+
+        pureSum(a: u64, b: u64) -> u64 => [ return(f_sum(a, b)) ]
+        pureCount(a: i32, b: i32) -> u64 => [ return(f_count(a, b)) ]
+        sum(a: u64, b: u64) -> u64 => [ return((a..b).fold(0, |acc, i| acc + i)) ]
+        scount(a: i64, b: i64) -> u64 => [ return((a..b).fold(0, |acc, i| acc + 1)) ]
+        ticks(a: u64, b: u64) => [ for i in a..b => [ emit Tick(i); ] ]
+        sticks(a: i64, b: i64) => [ for i in a..b => [ emit STick(i); ] ]
+    }
+}

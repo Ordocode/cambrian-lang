@@ -6,6 +6,9 @@
 //! Plan: `docs/plans/evm-lean-architecture-audit-wave2.md`
 //! Registry: `docs/AUDIT_ARCHITECTURE_WAVE2.md`
 
+#[path = "harness/tools.rs"]
+mod tools;
+use tools::{has_forge, has_lake};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -16,7 +19,6 @@ use cambrian_transpiler::analysis::route_can_fail_evm_lean;
 use cambrian_transpiler::ast::{Expr, RouteAction};
 use cambrian_transpiler::codegen::{EvmSolidityBackend, LeanBackend, OutputBackend};
 use cambrian_transpiler::codegen::lean::{expr_forces_fail_surface, member_transform_body_checked};
-use cambrian_transpiler::codegen::solidity::materialize_typed_expr;
 use cambrian_transpiler::ir::{lower_expr, CoerceKind, LowerCtx, ResolvedType, TypedExpr, TypedExprKind};
 use cambrian_transpiler::project::Project;
 use cambrian_transpiler::validate::{validate, Severity};
@@ -122,22 +124,6 @@ fn unique_out_dir(tag: &str) -> PathBuf {
         std::process::id(),
         n
     ))
-}
-
-fn has_forge() -> bool {
-    Command::new("forge")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
-
-fn has_lake() -> bool {
-    Command::new("lake")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
 }
 
 fn lean_build_enabled() -> bool {
@@ -327,7 +313,7 @@ import Cambrian.Generated.LetDivZeroRoutes
   let inst : LetDivZero.Identity := {}
   let ctx := Cambrian.MsgCtx.default
   let s0 := LetDivZero.State.default
-  match LetDivZero.Local.split s0 ctx inst with
+  match LetDivZero.Routes.split (Cambrian.Generated.World.withLetDivZero Cambrian.Generated.World.default inst s0) inst ctx with
   | Except.error _ => pure true
   | Except.ok _ => pure false
 "#;
@@ -494,8 +480,8 @@ fn arch_ax04_02_emission_evm_deal_and_call_value_lean_one_shot_ctx() {
         "T-ARCH-003 EVM harness must vm.deal and pass {{value: N}} on next call (H-AX-04-02):\n{forge_test}"
     );
     assert!(
-        spec.contains("let ctx_call := { ctx with value := 42 }")
-            && !spec.contains("let ctx := { ctx with value := 42 }"),
+        spec.contains("let ctx_call := { ctx with value := (42 : Cambrian.U256) }")
+            && !spec.contains("let ctx := { ctx with value := (42 : Cambrian.U256) }"),
         "T-ARCH-003 Lean spec must one-shot ctx_call.value for next call only (H-AX-04-02):\n{spec}"
     );
 }
@@ -753,7 +739,7 @@ import Cambrian.Generated.ForDivZeroRoutes
   let inst : ForDivZero.Identity := {}
   let ctx := Cambrian.MsgCtx.default
   let s0 := ForDivZero.State.default
-  match ForDivZero.Local.foldDiv s0 ctx inst with
+  match ForDivZero.Routes.foldDiv (Cambrian.Generated.World.withForDivZero Cambrian.Generated.World.default inst s0) inst ctx with
   | Except.error _ => pure true
   | Except.ok _ => pure false
 "#;
@@ -810,8 +796,8 @@ import Cambrian.Generated.MatchDivZeroRoutes
   let inst : MatchDivZero.Identity := {}
   let ctx := Cambrian.MsgCtx.default
   let s0 := MatchDivZero.State.default
-  let mode := DivMode.zero
-  match MatchDivZero.Local.pick s0 ctx inst mode with
+  let mode := Cambrian.Generated.Types.DivMode.zero
+  match MatchDivZero.Routes.pick (Cambrian.Generated.World.withMatchDivZero Cambrian.Generated.World.default inst s0) inst ctx mode with
   | Except.error _ => pure true
   | Except.ok _ => pure false
 "#;
@@ -1328,7 +1314,7 @@ fn arch_ax01_02_lean_emission_call_credits_nonpayable_callee() {
         "T-ARCH-013 EVM must emit non-payable interface + value call (H-AX-01-02):\n{project}"
     );
     assert!(
-        send_body.contains("ThrowCode.ofNat 13"),
+        send_body.contains("ThrowCode.ofNat 90005"),
         "T-ARCH-013 Lean send must reject value to non-payable callee (H-AX-01-02):\n{send_body}"
     );
 }
@@ -1398,8 +1384,9 @@ fn arch_ax04_03_emission_evm_vm_store_vs_lean_apply_mapping_pin() {
         "T-ARCH-014 EVM harness must seed mapping pin via vm.store (H-AX-04-03):\n{forge_test}"
     );
     assert!(
-        spec.contains("m_balances := ({ SEED := 10 }")
-            || spec.contains("m_balances := ({ seed := 10 }"),
+        // P11b-6f: the checked spec prints the pin as a map with its rows
+        // inserted (the legacy `({ SEED := 10 } : __HashMap)` did not elaborate).
+        spec.contains("m_balances := (Cambrian.AddressMap.insert Cambrian.AddressMap.empty SEED 10)"),
         "T-ARCH-014 Lean spec must apply mapping pin in world init (H-AX-04-03):\n{spec}"
     );
 }
@@ -1471,7 +1458,7 @@ fn arch_ax01_04_lean_emission_deploy_uses_factory_sender() {
         .expect("ParentSpawnerRoutes.lean");
     let spawn_body = routes.split("def spawn").nth(1).unwrap_or(routes.as_str());
     assert!(
-        project.contains("address next_m_owner = msg.sender"),
+        project.contains("m_owner = msg.sender"),
         "T-ARCH-015 EVM child init must bind msg.sender (H-AX-01-04):\n{project}"
     );
     assert!(
@@ -1722,7 +1709,7 @@ import Cambrian.Generated.LetAddProbeRoutes
   let inst : LetAddProbe.Identity := {}
   let s0 := LetAddProbe.State.default
   let ctx := Cambrian.MsgCtx.default
-  match LetAddProbe.Local.addViaLet s0 ctx inst (BitVec.allOnes 64) 1 with
+  match LetAddProbe.Routes.addViaLet (Cambrian.Generated.World.withLetAddProbe Cambrian.Generated.World.default inst s0) inst ctx (BitVec.allOnes 64) 1 with
   | Except.error _ => pure true
   | Except.ok _ => pure false
 "#;
@@ -1790,7 +1777,7 @@ import Cambrian.Generated.DivMemberProbeRoutes
   let inst : DivMemberProbe.Identity := {}
   let s0 := DivMemberProbe.State.default
   let ctx := Cambrian.MsgCtx.default
-  match DivMemberProbe.Local.split s0 ctx inst 0 with
+  match DivMemberProbe.Routes.split (Cambrian.Generated.World.withDivMemberProbe Cambrian.Generated.World.default inst s0) inst ctx 0 with
   | Except.error _ => pure true
   | Except.ok _ => pure false
 "#;
@@ -1941,64 +1928,6 @@ fn route_return_expr(yaml_rel: &Path, entity: &str, route_name: &str) -> Expr {
         })
 }
 
-#[test]
-fn arch_ax05_03_ir_widen_coerce_lost_after_materialize_roundtrip() {
-    let yaml = yaml("ax05_03_coerce_widen_evm.yaml");
-    let project = Project::load(&yaml).expect("load project");
-    let entity = project
-        .merged
-        .entities
-        .iter()
-        .find(|e| e.name == "CoerceWidenProbe")
-        .expect("CoerceWidenProbe entity");
-    let route = entity
-        .routes
-        .iter()
-        .find(|r| r.name == "mix")
-        .expect("mix route");
-    let return_expr = route_return_expr(&yaml, "CoerceWidenProbe", "mix");
-    let ctx = LowerCtx::new(&project.merged, entity, route);
-    let typed = lower_expr(&return_expr, &ctx);
-    assert!(
-        typed_has_widen_coerce(&typed),
-        "T-ARCH-022 setup: mixed-width binop must carry widen Coerce in IR (H-AX-05-03)"
-    );
-    let materialized = materialize_typed_expr(&typed);
-    let retyped = lower_expr(&materialized, &ctx);
-    assert!(
-        typed_has_widen_coerce(&retyped),
-        "T-ARCH-022: widen Coerce must survive IR→materialize→lower round-trip (H-AX-05-03):\ninitial={typed:?}\nretyped={retyped:?}"
-    );
-}
-
-#[test]
-fn arch_ax05_03_ir_hex_literal_kind_lost_after_materialize_roundtrip() {
-    let yaml = yaml("ax05_03_coerce_widen_evm.yaml");
-    let project = Project::load(&yaml).expect("load project");
-    let entity = project
-        .merged
-        .entities
-        .iter()
-        .find(|e| e.name == "CoerceWidenProbe")
-        .expect("CoerceWidenProbe entity");
-    let route = entity
-        .routes
-        .iter()
-        .find(|r| r.name == "mix")
-        .expect("mix route");
-    let ctx = LowerCtx::new(&project.merged, entity, route);
-    let hex_ir = TypedExpr {
-        ty: ResolvedType::simple("u64"),
-        kind: TypedExprKind::HexLiteral("ff".into()),
-    };
-    let materialized = materialize_typed_expr(&hex_ir);
-    let retyped = lower_expr(&materialized, &ctx);
-    assert!(
-        matches!(retyped.kind, TypedExprKind::HexLiteral(_)),
-        "T-ARCH-022: HexLiteral IR kind must survive materialize round-trip (H-AX-05-03):\nmaterialized={materialized:?}\nretyped={retyped:?}"
-    );
-}
-
 const AX03_05_LEAN_EVAL: &str = r#"
 import Cambrian.Prelude
 import Cambrian.Generated.ThrowProbe
@@ -2008,7 +1937,7 @@ import Cambrian.Generated.ThrowProbeRoutes
   let inst : ThrowProbe.Identity := {}
   let s0 := ThrowProbe.State.default
   let ctx := Cambrian.MsgCtx.default
-  match ThrowProbe.Local.bail s0 ctx inst with
+  match ThrowProbe.Routes.bail (Cambrian.Generated.World.withThrowProbe Cambrian.Generated.World.default inst s0) inst ctx with
   | Except.error _ => pure true
   | Except.ok _ => pure false
 "#;
@@ -2584,7 +2513,7 @@ fn arch_ax01_05_emission_lean_self_transfer_dispatches_receive() {
         .unwrap_or(routes.as_str());
     assert!(
         project.contains("predictSelfReceiver()")
-            && project.contains(".call{value: amount}"),
+            && project.contains(".call{value: uint256(amount)}"),
         "T-ARCH-031 EVM: paySelf must call predicted self address with value (H-AX-01-05):\n{project}"
     );
     assert!(
@@ -2604,6 +2533,36 @@ fn arch_ax01_05_lean_pay_self_credits_receive_like_evm() {
     assert!(
         ok,
         "T-ARCH-031 Lean: paySelf must credit receive transform like EVM (H-AX-01-05):\n{detail}"
+    );
+}
+
+const AX01_05_LEAN_OVER_BALANCE_EVAL: &str = r#"
+import Cambrian.Prelude
+import Cambrian.Generated.SelfReceiver
+import Cambrian.Generated.SelfReceiverRoutes
+import Cambrian.Generated.World
+
+#eval Id.run do
+  let inst : SelfReceiver.Identity := {}
+  let w0 := Cambrian.Generated.World.withSelfReceiver
+    Cambrian.Generated.World.default inst SelfReceiver.State.default
+  let addr := SelfReceiver.address inst
+  let w0 := { w0 with balances := fun a => if a = addr then (3 : BitVec 256) else 0 }
+  match SelfReceiver.Routes.paySelf w0 inst Cambrian.MsgCtx.default (5 : BitVec 128) with
+  | Except.error _ => pure true
+  | Except.ok _ => pure false
+"#;
+
+#[test]
+fn arch_ax01_05_lean_pay_self_over_balance_fails() {
+    let (ok, detail) = eval_lean(
+        &yaml("ax01_05_self_transfer_lean.yaml"),
+        AX01_05_LEAN_OVER_BALANCE_EVAL,
+        "T-ARCH-031-balance",
+    );
+    assert!(
+        ok,
+        "Lean: a self-transfer above the balance must fail like an EVM CALL with value:\n{detail}"
     );
 }
 
@@ -2655,7 +2614,10 @@ fn arch_ax10_04_emission_evm_expect_emit_vs_lean_events_predicate() {
         "T-ARCH-032 EVM: test must lower expect emit to vm.expectEmit (H-AX-10-04):\n{forge_test}"
     );
     assert!(
-        spec.contains("w.events.getLast?")
+        // Land audit B: the expectation matches the events the next call
+        // appends (an ordered subsequence), not the world's last event.
+        spec.contains("List.Sublist [")
+            && spec.contains("(w.events.drop events_0)")
             && spec.contains("EmitProbe_Logged")
             && !spec.contains("observability deferred on Lean target"),
         "T-ARCH-032 Lean: expect emit must assert on w.events (H-AX-10-04):\n{spec}"
@@ -2771,6 +2733,7 @@ import Cambrian.Prelude
 import Cambrian.Generated.Vault
 import Cambrian.Generated.VaultRoutes
 import Cambrian.Generated.World
+import Cambrian.Generated.Host
 
 #eval Id.run do
   let inst : Vault.Identity := { m_id := 1 }
@@ -2780,7 +2743,7 @@ import Cambrian.Generated.World
     Cambrian.Generated.World.default inst ({ Vault.State.default with m_bal := 5 })
   let w0 := { w0 with balances := fun a => if a = vaultAddr then (100 : BitVec 256) else 0 }
   let ctx : Cambrian.MsgCtx := { Cambrian.MsgCtx.default with sender := sender }
-  match Vault.Routes.withdraw w0 inst ctx 1 with
+  match Vault.Routes.withdraw (default : Cambrian.Generated.Host) w0 inst ctx 1 with
   | Except.ok w1 => pure ((w1.storage.vault inst).m_bal == 4)
   | Except.error _ => pure false
 "#;
@@ -2819,10 +2782,10 @@ fn arch_ax02_01_emission_evm_phased_blocks_vs_lean_atomic_world_step() {
         "T-ARCH-036 EVM: phased route must emit explicit phase blocks (H-AX-02-01):\n{project}"
     );
     assert!(
-        routes.contains("def bump_prep")
-            && routes.contains("def bump_inc")
-            && routes.contains("SnapProbe.Local.bump_prep")
-            && routes.contains("SnapProbe.Local.bump_inc")
+        routes.contains("def bump (w : Cambrian.Generated.World)")
+            && routes.contains("m_x := SnapProbe.Members.M_m_x.bump_inc s ctx w.block inst")
+            && !routes.contains("def bump_prep")
+            && !routes.contains("def bump_inc")
             && !routes.contains("external"),
         "T-ARCH-036 Lean: phases chain inside one Routes.bump World step (H-AX-02-01):\n{routes}"
     );
@@ -2889,4 +2852,58 @@ fn arch_ax09_01_active_ctx_sequential_gen_isolated() {
         b_alone, b_after_a,
         "T-ARCH-037 REFUTED/ALIGNED: sequential gen must not leak ACTIVE_CTX into later output (H-AX-09-01)"
     );
+}
+
+/// P11b-6f (owner decision 3b): an `expect` predicate and a `let` value host
+/// the evaluation-order temporaries their value needs. The temporaries come
+/// right before the line that uses them, and the suite passes under Foundry.
+#[test]
+fn p11b_expect_and_let_host_evaluation_order_temporaries() {
+    let files = transpile_evm(&yaml("p11b_hosted_temporaries_evm.yaml")).expect("evm transpile");
+    let sol = files
+        .iter()
+        .find(|(p, _)| p.ends_with(".t.sol"))
+        .map(|(_, s)| s.as_str())
+        .expect("test contract");
+    let pred = sol.find("uint64 _cam_tmp1 = dec(4);").expect("temporary for the predicate");
+    // Inside the call step's own block (land audit H).
+    assert!(sol[pred..].starts_with("uint64 _cam_tmp1 = dec(4);\n            assertTrue((_cam_tmp0 == (_cam_tmp1 + dec(4)))"), "{sol}");
+    assert!(sol.contains("uint64 _cam_tmp0 = dec(4);\n        uint64 z = (_cam_tmp0 + dec(4));"), "{sol}");
+    if !has_forge() {
+        eprintln!("skip p11b hosted temporaries forge: forge not on PATH");
+        return;
+    }
+    let (ok, log) = run_forge_transpiled(&yaml("p11b_hosted_temporaries_evm.yaml"), "test_", "p11b-hosted");
+    assert!(ok, "hosted temporaries must compile and pass:\n{log}");
+}
+
+/// P11b-6f: a map-literal pin seeds the member's sidecars (EVM: `_exists`,
+/// `_keys`, `_keys_index` through `vm.store`; Lean: `<m>_keys`), and the EVM
+/// harness layout counts the sidecars, so a later member's pin lands in its
+/// own slot. Before, a keys fold over a pinned map saw no keys and the
+/// `m_n` pin wrote the `m_exists` slot.
+#[test]
+fn p11b_keyed_map_pins_seed_their_sidecars() {
+    let lean = transpile_lean(&yaml("p11b_keyed_map_pin_lean.yaml")).expect("lean transpile");
+    let spec = lean.get("Cambrian/Generated/KeyedPinSpec.lean").expect("KeyedPinSpec.lean");
+    assert!(
+        spec.contains("m_keys := (Cambrian.AddressMap.pushKeyIfNew (Cambrian.AddressMap.pushKeyIfNew (Cambrian.AddressMap.pushKeyIfNew [] (1 : Cambrian.Address)) (2 : Cambrian.Address)) (1 : Cambrian.Address))"),
+        "{spec}"
+    );
+    let (ok, log) = eval_lean(
+        &yaml("p11b_keyed_map_pin_lean.yaml"),
+        "import Cambrian.Generated.KeyedPinSpec\n\
+         example : type_of% @KeyedPin.Spec.Tests.keys_fold_over_a_pinned_map_repeated_key_once := by decide\n\
+         example : type_of% @KeyedPin.Spec.Tests.length_of_a_pinned_map := by decide\n\
+         example : type_of% @KeyedPin.Spec.Tests.member_after_a_keyed_map := by decide\n\
+         #eval true\n",
+        "p11b-keyed-pin-lean",
+    );
+    assert!(ok, "the pinned specs must hold:\n{log}");
+    if !has_forge() {
+        eprintln!("skip p11b keyed map pins forge: forge not on PATH");
+        return;
+    }
+    let (ok, log) = run_forge_transpiled(&yaml("p11b_keyed_map_pin_evm.yaml"), "test_", "p11b-keyed-pin");
+    assert!(ok, "pinned keyed maps must read back on EVM:\n{log}");
 }

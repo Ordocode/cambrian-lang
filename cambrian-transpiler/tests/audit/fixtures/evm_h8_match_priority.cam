@@ -9,7 +9,7 @@ entity Matcher {
         constructor() => []
         setCode(code: u64) => []
         classify() -> u64 => [
-            return(m_result)
+            return(^m_result)
         ]
     }
 

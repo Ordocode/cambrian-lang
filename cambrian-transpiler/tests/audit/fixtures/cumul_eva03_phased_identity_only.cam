@@ -1,0 +1,24 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// PoC EVA-03 (identity-only follow-up): a phased constructor on an entity with
+// no non-identity init params must still run its phase actions. Lean models it.
+// Two phases touching the same member: cumul_eva03_phased_two_phases.cam.
+entity Child {
+    routes {
+        #[factory_only]
+        constructor() => []
+    }
+    identity m_x: U256
+}
+
+entity ParentPhased {
+    routes {
+        #[factory_only]
+        constructor() => [
+            boot: [ deploy Child(42) ]
+        ]
+        view getN() -> U256 => [ return(m_n) ]
+    }
+    m_n: U256 { in constructor() => boot: m_n + 1 }
+}

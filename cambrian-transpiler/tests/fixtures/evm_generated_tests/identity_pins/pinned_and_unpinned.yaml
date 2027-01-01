@@ -1,0 +1,8 @@
+# Copyright (C) 2025-2026 The Cambrian Authors
+# SPDX-License-Identifier: GPL-3.0-only
+
+name: pinned_and_unpinned
+target: evm
+deterministic_addresses: true
+sources: [pinned_and_unpinned.cam]
+output_dir: out_pinned_and_unpinned

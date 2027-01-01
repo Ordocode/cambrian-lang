@@ -879,21 +879,21 @@ fn n4_entity_w4_deprecated_on_deploy_bounce_route() {
 }
 
 #[test]
-fn n4_entity_call_route_action_is_not_w6() {
+fn n4_entity_call_route_updatecode_warns_w6() {
     let prog = parse(
         r#"
         entity E {
             routes {
-                go() => [ call onUpgrade() ]
-                onUpgrade() => []
+                go() => [ call updateCode() ]
+                updateCode() => []
             }
-            m_x: u64 { in onUpgrade() => 0 }
+            m_x: u64 { in updateCode() => 0 }
         }
     "#,
     );
     assert!(
-        !has_warning(&diag_codes_with_severity(&prog), "W6"),
-        "`call` to a route is a supported in-contract call, not a deprecated form"
+        has_warning(&diag_codes_with_severity(&prog), "W6"),
+        "deprecated TVM updateCode call route action must warn W6"
     );
 }
 

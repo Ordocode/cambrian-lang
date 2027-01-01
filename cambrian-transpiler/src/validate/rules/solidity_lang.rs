@@ -9,7 +9,8 @@
 //! E17 (HashMap transform shapes), E18 (tuple erasure), E19 (unsupported
 //! generics), E20 (unresolvable bare types), E21 (unsupported casts),
 //! E23 (mixed-type tuple destructure inference), E29 (effects in a `view`),
-//! T39 (`expect state` on a member with no public getter).
+//! T39 (`expect state` on a member with no public getter), T40 (`assume`
+//! the Foundry harness cannot lower).
 
 use super::super::registry::ValidateCtx;
 use super::super::Diagnostic;
@@ -17,7 +18,7 @@ use super::family_runners;
 use super::tvm_constructs::collect_evm_compat;
 
 #[allow(dead_code)]
-pub const CODES: &[&str] = &["E07", "E08", "E17", "E18", "E19", "E20", "E21", "E23", "E29"];
+pub const CODES: &[&str] = &["E07", "E08", "E17", "E18", "E19", "E20", "E21", "E29", "X02"];
 
 pub fn run_e29(ctx: &ValidateCtx<'_>, diags: &mut Vec<Diagnostic>) {
     for entity in &ctx.program.entities {
@@ -39,5 +40,5 @@ family_runners! {
     run_e19 => "E19",
     run_e20 => "E20",
     run_e21 => "E21",
-    run_e23 => "E23",
+    run_x02 => "X02",
 }

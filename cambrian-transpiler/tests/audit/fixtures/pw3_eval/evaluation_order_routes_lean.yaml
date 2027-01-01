@@ -1,0 +1,11 @@
+# Copyright (C) 2025-2026 The Cambrian Authors
+# SPDX-License-Identifier: GPL-3.0-only
+
+name: evaluation-order-routes-lean
+target: lean
+deterministic_addresses: true
+output_dir: build-lean/
+sources:
+  - evaluation_order_routes.cam
+lean:
+  numerics: overflow-panic

@@ -5,6 +5,9 @@
 //!
 //! Reuses conformance fixture `tests/fixtures/std_lean.cam`. See `docs/AUDIT_EVM_LEAN.md` §6 Phase L.
 
+#[path = "harness/tools.rs"]
+mod tools;
+use tools::has_lake;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -42,14 +45,6 @@ fn unique_out_dir() -> PathBuf {
 
 fn lean_build_enabled() -> bool {
     std::env::var("CAMBRIAN_TEST_LEAN_BUILD").as_deref() == Ok("1")
-}
-
-fn has_lake() -> bool {
-    Command::new("lake")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
 }
 
 fn blocking_codes(prog: &cambrian_transpiler::ast::Program) -> Vec<String> {

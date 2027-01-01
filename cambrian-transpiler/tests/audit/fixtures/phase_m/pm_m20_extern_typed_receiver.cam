@@ -1,0 +1,20 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// T-X-EXT-001 / PM-020: Labelled positive: a declared Address<Token> owns the selected external call.
+
+extern entity Token {
+    route transfer(to: address, amount: U256);
+}
+
+entity Wallet {
+    routes {
+        #[factory_only]
+        init create() => []
+        pay(token: Address<Token>, to: address, amt: U256) => [
+            transfer(to, amt) ~> token
+        ]
+    }
+
+    m_x: u64 {}
+}

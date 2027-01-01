@@ -7,7 +7,6 @@ test "constructor sets initial state" for PaymentChannel {
     let party_a = 0x0000000000000000000000000000000000000000000000000000000000000001
     let party_b = 0x0000000000000000000000000000000000000000000000000000000000000002
 
-    msg { sender: party_a }
     call constructor(party_a, party_b)
     expect state { m_state: ChannelState::Open, m_nonce: 0 }
 }
@@ -16,8 +15,8 @@ test "deposit zero throws" for PaymentChannel {
     let party_a = 0x0000000000000000000000000000000000000000000000000000000000000001
     let party_b = 0x0000000000000000000000000000000000000000000000000000000000000002
 
-    msg { sender: party_a }
     call constructor(party_a, party_b)
+    msg { sender: party_a }
 
     call deposit(0)
     expect throw 6
@@ -27,8 +26,8 @@ test "deposit transitions to Funded" for PaymentChannel {
     let party_a = 0x0000000000000000000000000000000000000000000000000000000000000001
     let party_b = 0x0000000000000000000000000000000000000000000000000000000000000002
 
-    msg { sender: party_a }
     call constructor(party_a, party_b)
+    msg { sender: party_a }
 
     msg { value: 1000 }
     call deposit(1000)
@@ -39,8 +38,8 @@ test "updateState transitions to Active" for PaymentChannel {
     let party_a = 0x0000000000000000000000000000000000000000000000000000000000000001
     let party_b = 0x0000000000000000000000000000000000000000000000000000000000000002
 
-    msg { sender: party_a }
     call constructor(party_a, party_b)
+    msg { sender: party_a }
 
     call updateState(1, 600, 400)
     expect state { m_state: ChannelState::Active, m_nonce: 1, m_balance_a: 600, m_balance_b: 400 }
@@ -50,8 +49,8 @@ test "updateState with stale nonce throws" for PaymentChannel {
     let party_a = 0x0000000000000000000000000000000000000000000000000000000000000001
     let party_b = 0x0000000000000000000000000000000000000000000000000000000000000002
 
-    msg { sender: party_a }
     call constructor(party_a, party_b)
+    msg { sender: party_a }
 
     call updateState(1, 500, 500)
     call updateState(1, 300, 700)
@@ -62,8 +61,8 @@ test "challenge transitions to Challenged with deadline" for PaymentChannel {
     let party_a = 0x0000000000000000000000000000000000000000000000000000000000000001
     let party_b = 0x0000000000000000000000000000000000000000000000000000000000000002
 
-    msg { sender: party_a }
     call constructor(party_a, party_b)
+    msg { sender: party_a }
 
     msg { sender: party_a, timestamp: 10000 }
     call challenge(1, 700, 300)
@@ -74,8 +73,8 @@ test "disputeChallenge returns to Active" for PaymentChannel {
     let party_a = 0x0000000000000000000000000000000000000000000000000000000000000001
     let party_b = 0x0000000000000000000000000000000000000000000000000000000000000002
 
-    msg { sender: party_a }
     call constructor(party_a, party_b)
+    msg { sender: party_a }
 
     msg { sender: party_a, timestamp: 10000 }
     call challenge(1, 700, 300)
@@ -90,8 +89,8 @@ test "settle before deadline throws" for PaymentChannel {
     let party_a = 0x0000000000000000000000000000000000000000000000000000000000000001
     let party_b = 0x0000000000000000000000000000000000000000000000000000000000000002
 
-    msg { sender: party_a }
     call constructor(party_a, party_b)
+    msg { sender: party_a }
 
     msg { sender: party_a, timestamp: 10000 }
     call challenge(1, 700, 300)
@@ -105,8 +104,8 @@ test "settle after deadline transitions to Settled" for PaymentChannel {
     let party_a = 0x0000000000000000000000000000000000000000000000000000000000000001
     let party_b = 0x0000000000000000000000000000000000000000000000000000000000000002
 
-    msg { sender: party_a }
     call constructor(party_a, party_b)
+    msg { sender: party_a }
 
     msg { sender: party_a, timestamp: 10000 }
     call challenge(1, 700, 300)
@@ -120,8 +119,8 @@ test "close transitions to Closed" for PaymentChannel {
     let party_a = 0x0000000000000000000000000000000000000000000000000000000000000001
     let party_b = 0x0000000000000000000000000000000000000000000000000000000000000002
 
-    msg { sender: party_a }
     call constructor(party_a, party_b)
+    msg { sender: party_a }
 
     call close()
     expect state { m_state: ChannelState::Closed }
@@ -131,8 +130,8 @@ test "getChannelState returns state code" for PaymentChannel {
     let party_a = 0x0000000000000000000000000000000000000000000000000000000000000001
     let party_b = 0x0000000000000000000000000000000000000000000000000000000000000002
 
-    msg { sender: party_a }
     call constructor(party_a, party_b)
+    msg { sender: party_a }
 
     call getChannelState()
     expect return 0
@@ -148,8 +147,8 @@ test "getBalanceA returns zero initially" for PaymentChannel {
     let party_a = 0x0000000000000000000000000000000000000000000000000000000000000001
     let party_b = 0x0000000000000000000000000000000000000000000000000000000000000002
 
-    msg { sender: party_a }
     call constructor(party_a, party_b)
+    msg { sender: party_a }
 
     call getBalanceA()
     expect return 0
@@ -159,8 +158,8 @@ test "deposit with msg value transitions to Funded" for PaymentChannel {
     let party_a = 0x0000000000000000000000000000000000000000000000000000000000000001
     let party_b = 0x0000000000000000000000000000000000000000000000000000000000000002
 
-    msg { sender: party_a }
     call constructor(party_a, party_b)
+    msg { sender: party_a }
 
     msg { value: 5000 }
     call deposit(5000)

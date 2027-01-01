@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 
-use crate::ast::{Entity, Expr, Pattern, Program, Route, RouteAction, RouteBody, Type};
+use crate::ast::{Entity, Expr, ExprKind, Pattern, Program, Route, RouteAction, RouteBody, Type};
 
 use super::route_facts::route_can_fail_evm_lean;
 
@@ -63,7 +63,7 @@ pub fn classify_dest(
             id_args,
         };
     }
-    if let Expr::Ident(name) = dest {
+    if let ExprKind::Ident(name) = &dest.kind {
         if let Some(ty) = ident_type(name, self_entity, route) {
             match ty {
                 Type::TypedAddress(ent) if program.entities.iter().any(|e| e.name == ent) => {
@@ -99,8 +99,8 @@ pub fn classify_message_dest(
     program: &Program,
     let_env: &HashMap<String, Expr>,
 ) -> SendTarget {
-    let resolved_dest = match dest {
-        Expr::Ident(name) => let_env.get(name).unwrap_or(dest),
+    let resolved_dest = match &dest.kind {
+        ExprKind::Ident(name) => let_env.get(name).unwrap_or(dest),
         _ => dest,
     };
     let target = classify_dest(resolved_dest, self_entity, route, program);
@@ -171,6 +171,10 @@ fn actions_have_dynamic_dispatch(
                 actions_have_dynamic_dispatch(then_actions, program, entity, route)
                     || actions_have_dynamic_dispatch(else_actions, program, entity, route)
             }
+            RouteAction::OnRevert { action: inner, throw } => {
+                actions_have_dynamic_dispatch(std::slice::from_ref(inner), program, entity, route)
+                    || actions_have_dynamic_dispatch(std::slice::from_ref(throw), program, entity, route)
+            }
             RouteAction::Rescue { action: inner, .. } => {
                 actions_have_dynamic_dispatch(std::slice::from_ref(inner), program, entity, route)
             }
@@ -186,24 +190,6 @@ fn actions_have_dynamic_dispatch(
     false
 }
 
-/// True when `route` contains an unrescued typed `Send` / `VarCall` whose
-/// destination classifies as [`SendTarget::ExternEntity`].
-///
-/// Domain-neutral **syntactic** query — does not mean "can fail". The
-/// evm×lean adapter ORs this into fail-mode (high-level ABI revert); other
-/// domains may ignore it. `rescue` bodies are not walked (E26 on EVM/Lean).
-fn callee_route_can_fail(program: &Program, target_entity: &str, message: &str) -> bool {
-    let ent = match program.entities.iter().find(|e| e.name == target_entity) {
-        Some(e) => e,
-        None => return false,
-    };
-    let route = match ent.routes.iter().find(|r| r.name == message) {
-        Some(r) => r,
-        None => return false,
-    };
-    route_can_fail_evm_lean(ent, route)
-}
-
 /// True when `route` contains an unrescued typed cross-entity `Send` /
 /// `VarCall` to an in-program entity route that can fail (EVM/Lean kernel).
 ///
@@ -214,18 +200,28 @@ pub fn route_has_unrescued_failing_cross_send(
     entity: &Entity,
     route: &Route,
 ) -> bool {
+    route_has_unrescued_cross_send_to(program, entity, route, &mut |ent, callee| {
+        route_can_fail_evm_lean(ent, callee)
+    })
+}
+
+/// True when `route` contains an unrescued typed cross-entity `Send` /
+/// `VarCall` whose in-program callee satisfies `callee_fails`.
+pub fn route_has_unrescued_cross_send_to(
+    program: &Program,
+    entity: &Entity,
+    route: &Route,
+    callee_fails: &mut dyn FnMut(&Entity, &Route) -> bool,
+) -> bool {
     let empty = HashMap::new();
+    let mut check = |actions: &[RouteAction]| {
+        actions_have_unrescued_failing_cross(actions, program, entity, route, &empty, callee_fails)
+    };
     match &route.body {
-        RouteBody::Unphased(actions) => {
-            actions_have_unrescued_failing_cross(actions, program, entity, route, &empty)
-        }
-        RouteBody::Phased(phases) => phases.iter().any(|phase| {
-            actions_have_unrescued_failing_cross(&phase.actions, program, entity, route, &empty)
-        }),
+        RouteBody::Unphased(actions) => check(actions),
+        RouteBody::Phased(phases) => phases.iter().any(|phase| check(&phase.actions)),
         RouteBody::Mixed(phases, trailing) => {
-            phases.iter().any(|phase| {
-                actions_have_unrescued_failing_cross(&phase.actions, program, entity, route, &empty)
-            }) || actions_have_unrescued_failing_cross(trailing, program, entity, route, &empty)
+            phases.iter().any(|phase| check(&phase.actions)) || check(trailing)
         }
     }
 }
@@ -236,6 +232,7 @@ fn actions_have_unrescued_failing_cross(
     entity: &Entity,
     route: &Route,
     outer_let_env: &HashMap<String, Expr>,
+    callee_fails: &mut dyn FnMut(&Entity, &Route) -> bool,
 ) -> bool {
     let mut let_env = outer_let_env.clone();
     for action in actions {
@@ -255,7 +252,12 @@ fn actions_have_unrescued_failing_cross(
             ) {
                 SendTarget::CrossEntity {
                     entity: target_ent, ..
-                } => callee_route_can_fail(program, &target_ent, message),
+                } => program
+                    .entities
+                    .iter()
+                    .find(|e| e.name == target_ent)
+                    .and_then(|e| e.routes.iter().find(|r| r.name == *message).map(|r| (e, r)))
+                    .is_some_and(|(e, r)| callee_fails(e, r)),
                 _ => false,
             },
             RouteAction::Conditional {
@@ -263,18 +265,39 @@ fn actions_have_unrescued_failing_cross(
                 else_actions,
                 ..
             } => {
-                actions_have_unrescued_failing_cross(then_actions, program, entity, route, &let_env)
-                    || actions_have_unrescued_failing_cross(
-                        else_actions,
-                        program,
-                        entity,
-                        route,
-                        &let_env,
-                    )
+                actions_have_unrescued_failing_cross(
+                    then_actions,
+                    program,
+                    entity,
+                    route,
+                    &let_env,
+                    callee_fails,
+                ) || actions_have_unrescued_failing_cross(
+                    else_actions,
+                    program,
+                    entity,
+                    route,
+                    &let_env,
+                    callee_fails,
+                )
             }
-            RouteAction::For { body, .. } => {
-                actions_have_unrescued_failing_cross(body, program, entity, route, &let_env)
-            }
+            RouteAction::For { body, .. } => actions_have_unrescued_failing_cross(
+                body,
+                program,
+                entity,
+                route,
+                &let_env,
+                callee_fails,
+            ),
+            // A remapped send still fails the route, with the remapped code.
+            RouteAction::OnRevert { action, .. } => actions_have_unrescued_failing_cross(
+                std::slice::from_ref(action.as_ref()),
+                program,
+                entity,
+                route,
+                &let_env,
+                callee_fails,
+            ),
             RouteAction::Rescue { .. } => false,
             _ => false,
         };
@@ -292,6 +315,12 @@ fn actions_have_unrescued_failing_cross(
     false
 }
 
+/// True when `route` contains an unrescued typed `Send` / `VarCall` whose
+/// destination classifies as [`SendTarget::ExternEntity`].
+///
+/// Domain-neutral **syntactic** query — does not mean "can fail". The
+/// evm×lean adapter ORs this into fail-mode (high-level ABI revert); other
+/// domains may ignore it. `rescue` bodies are not walked (E26 on EVM/Lean).
 pub fn route_has_unrescued_extern_send(
     program: &Program,
     entity: &Entity,
@@ -343,6 +372,13 @@ fn actions_have_unrescued_extern(
             RouteAction::For { body, .. } => {
                 actions_have_unrescued_extern(body, program, entity, route, &let_env)
             }
+            RouteAction::OnRevert { action, .. } => actions_have_unrescued_extern(
+                std::slice::from_ref(action.as_ref()),
+                program,
+                entity,
+                route,
+                &let_env,
+            ),
             RouteAction::Rescue { .. } => false,
             _ => false,
         };
@@ -377,25 +413,25 @@ pub fn ident_type(name: &str, entity: &Entity, route: &Route) -> Option<Type> {
 /// `address_of <E>(...)`, return `(E, id_args)` when `E` is in-program.
 pub fn resolve_entity_address(dest: &Expr, program: &Program) -> Option<(String, Vec<Expr>)> {
     let in_program = |name: &str| program.entities.iter().any(|e| e.name == name);
-    match dest {
-        Expr::MethodCall(base, method, args) if method == "address" => {
-            if let Expr::Ident(name) = base.as_ref() {
+    match &dest.kind {
+        ExprKind::MethodCall(base, method, args) if method == "address" => {
+            if let ExprKind::Ident(name) = &base.as_ref().kind {
                 if in_program(name) {
                     return Some((name.clone(), args.clone()));
                 }
             }
         }
-        Expr::FieldAccess(base, field) if field == "address" => {
-            if let Expr::Ident(name) = base.as_ref() {
+        ExprKind::FieldAccess(base, field) if field == "address" => {
+            if let ExprKind::Ident(name) = &base.as_ref().kind {
                 if in_program(name) {
                     return Some((name.clone(), Vec::new()));
                 }
             }
         }
-        Expr::FnCall(name, args) if name == "addressOf" && args.len() == 1 => {
-            if let Expr::MethodCall(base, method, state_args) = &args[0] {
+        ExprKind::FnCall(name, args) if name == "addressOf" && args.len() == 1 => {
+            if let ExprKind::MethodCall(base, method, state_args) = &args[0].kind {
                 if method == "state" {
-                    if let Expr::Ident(ent_name) = base.as_ref() {
+                    if let ExprKind::Ident(ent_name) = &base.as_ref().kind {
                         if in_program(ent_name) {
                             return Some((ent_name.clone(), state_args.clone()));
                         }
@@ -403,7 +439,7 @@ pub fn resolve_entity_address(dest: &Expr, program: &Program) -> Option<(String,
                 }
             }
         }
-        Expr::AddressOf {
+        ExprKind::AddressOf {
             entity_name, args, ..
         } if in_program(entity_name) => {
             return Some((entity_name.clone(), args.clone()));
@@ -417,8 +453,8 @@ fn send_options_has_value(send_options: Option<&Expr>) -> bool {
     let Some(opts) = send_options else {
         return false;
     };
-    match opts {
-        Expr::RecordConstruct(_, fields) => fields.iter().any(|(k, _)| k == "value"),
+    match &opts.kind {
+        ExprKind::RecordConstruct(_, fields) => fields.iter().any(|(k, _)| k == "value"),
         _ => false,
     }
 }
@@ -475,6 +511,74 @@ pub fn route_has_value_bearing_transfer(_program: &Program, _entity: &Entity, ro
                 .iter()
                 .any(|phase| actions_have_value_bearing_transfer(&phase.actions))
                 || actions_have_value_bearing_transfer(trailing)
+        }
+    }
+}
+
+/// The route a typed `expect effects` send names.
+pub enum EffectMessage<'a> {
+    Entity(&'a Entity, &'a Route),
+    Extern(&'a crate::ast::ExternEntity, &'a crate::ast::ExternRoute),
+}
+
+impl EffectMessage<'_> {
+    pub fn param_types(&self) -> Vec<Type> {
+        match self {
+            Self::Entity(_, r) => r.params.iter().map(|p| p.ty.clone()).collect(),
+            Self::Extern(_, r) => r.params.iter().map(|p| p.ty.clone()).collect(),
+        }
+    }
+}
+
+/// Resolves `message(args) ~> dest` in `expect effects`: the route of the
+/// statically resolved destination entity, else the only route with this
+/// name and arity across the program's entities and extern entities. A
+/// private route is a self-message with no external entry, so it has no
+/// observable calldata.
+pub fn effect_message<'a>(
+    program: &'a Program,
+    dest: &Expr,
+    message: &str,
+    arity: usize,
+) -> Result<EffectMessage<'a>, String> {
+    let entity_routes = |e: &'a Entity| {
+        e.routes.iter().filter(move |r| r.name == message && r.params.len() == arity)
+            .map(move |r| EffectMessage::Entity(e, r))
+    };
+    let mut candidates: Vec<EffectMessage<'a>> = match resolve_entity_address(dest, program) {
+        Some((name, _)) => program.entities.iter().filter(|e| e.name == name).flat_map(entity_routes).collect(),
+        None => program.entities.iter().flat_map(entity_routes)
+            .chain(program.extern_entities.iter().flat_map(|x| {
+                x.routes.iter().filter(|r| r.name == message && r.params.len() == arity)
+                    .map(move |r| EffectMessage::Extern(x, r))
+            }))
+            .collect(),
+    };
+    let owner = |m: &EffectMessage<'_>| match m {
+        EffectMessage::Entity(e, _) => e.name.clone(),
+        EffectMessage::Extern(x, _) => x.name.clone(),
+    };
+    match candidates.len() {
+        0 => Err(format!("no route `{message}` with {arity} argument(s) is declared for this destination")),
+        1 => {
+            let m = candidates.pop().unwrap();
+            if let EffectMessage::Entity(e, r) = &m {
+                if r.is_private {
+                    return Err(format!(
+                        "`{}.{message}` is a private route: a self-message has no external call to observe",
+                        e.name
+                    ));
+                }
+            }
+            Ok(m)
+        }
+        _ => {
+            let owners: Vec<String> = candidates.iter().map(owner).collect();
+            Err(format!(
+                "`{message}` with {arity} argument(s) is declared by {}; write the destination as `{}.address(…)`",
+                owners.join(", "),
+                owners[0]
+            ))
         }
     }
 }

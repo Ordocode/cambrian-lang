@@ -3,15 +3,16 @@
 
 //! Lean P4c — `HashMap<K,V>` expression and member-transform lowering.
 
-use crate::ast::{Entity, Expr, Member};
+use crate::ast::{Entity, Expr, ExprKind, Member, Pattern, Type};
+use crate::ir::place::{lower_map_transform, StorageOp};
 
 use super::super::expr::{gen_expr, LeanExprCtx};
 use super::map_analysis::{member_is_hashmap, member_needs_keys_list};
 
 pub fn map_member_name(expr: &Expr) -> Option<String> {
-    match expr {
-        Expr::Ident(name) => Some(name.clone()),
-        Expr::MethodCall(base, _, _) | Expr::Index(base, _) => map_member_name(base),
+    match &expr.kind {
+        ExprKind::Ident(name) => Some(name.clone()),
+        ExprKind::MethodCall(base, _, _) | ExprKind::Index(base, _) => map_member_name(base),
         _ => None,
     }
 }
@@ -31,11 +32,17 @@ pub(super) fn ident_is_hashmap(name: &str, ctx: &LeanExprCtx<'_>) -> bool {
     ctx.hashmap_idents.contains(name)
 }
 
-fn member_map_access(member: &str, ctx: &LeanExprCtx<'_>) -> String {
-    if ctx.in_transform {
-        format!("{}.{}", ctx.state_var, member)
-    } else {
-        format!("{}.{}", ctx.state_var, member)
+/// A lookup selects a different map, whose keys are not the root member's keys.
+/// Only map-preserving method chains retain the top-level member identity.
+fn direct_map_member(expr: &Expr) -> Option<&str> {
+    match &expr.kind {
+        ExprKind::Ident(name) => Some(name),
+        ExprKind::MethodCall(base, method, _)
+            if matches!(method.as_str(), "insert" | "update" | "remove") =>
+        {
+            direct_map_member(base)
+        }
+        _ => None,
     }
 }
 
@@ -50,8 +57,26 @@ pub fn gen_empty_map() -> String {
 
 /// Try to lower `m[k]` when base is a HashMap member or map-typed ident.
 pub fn try_gen_map_index(base: &Expr, idx: &Expr, ctx: &LeanExprCtx<'_>) -> Option<String> {
-    let name = match base {
-        Expr::TemporalRef(name) => name.clone(),
+    let program = ctx.type_ctx.program;
+    let map_result = match &base.kind {
+        ExprKind::FnCall(f, _) => program.pure_fns.iter().find(|p| p.name == *f),
+        ExprKind::EnumVariantWithData(lib, f, _) => program
+            .libraries
+            .iter()
+            .find(|l| l.name == *lib)
+            .and_then(|l| l.pure_fns.iter().find(|p| p.name == *f)),
+        _ => None,
+    }
+    .is_some_and(|p| matches!(&p.return_type, Type::Generic(g, _) if g == "HashMap"));
+    if map_result {
+        return Some(format!(
+            "(Cambrian.AddressMap.lookup ({}) {} |>.get!)",
+            gen_expr(base, ctx),
+            gen_expr(idx, ctx)
+        ));
+    }
+    let name = match &base.kind {
+        ExprKind::TemporalRef(name) => name.clone(),
         _ => map_member_name(base)?,
     };
     if !ident_is_hashmap(&name, ctx) {
@@ -73,10 +98,10 @@ pub fn try_gen_map_method_call(
     ctx: &LeanExprCtx<'_>,
 ) -> Option<String> {
     let mut is_state_member = false;
-    let map = match base {
+    let map = match &base.kind {
         // Chained `{}.insert(k, v)` / `{}.update(...)` shapes in map
         // member transforms: the receiver is a literal empty map.
-        Expr::EmptyCollection => "Cambrian.AddressMap.empty".to_string(),
+        ExprKind::EmptyCollection => "Cambrian.AddressMap.empty".to_string(),
         // Chained `m.update(k1, v1).update(k2, v2)` shapes: the inner
         // method-call also returns a map, so we recurse and use its
         // lowered term as the receiver of the outer call. Without
@@ -84,11 +109,11 @@ pub fn try_gen_map_method_call(
         // survives the lowering — earlier updates get silently
         // dropped, which corrupts every transfer/burn/delegate that
         // touches two map entries.
-        Expr::MethodCall(inner_base, inner_method, inner_args) => {
+        ExprKind::MethodCall(inner_base, inner_method, inner_args) => {
             if let Some(inner_term) =
                 try_gen_map_method_call(inner_base, inner_method, inner_args, ctx)
             {
-                let name = map_member_name(base).unwrap_or_default();
+                let name = direct_map_member(base).unwrap_or_default();
                 is_state_member = ctx
                     .entity
                     .members
@@ -104,20 +129,14 @@ pub fn try_gen_map_method_call(
             if !ident_is_hashmap(&name, ctx) {
                 return None;
             }
-            // For state members we use the `s.<name>` projection (so
-            // unphased transform threading stays correct); for plain
-            // idents (pure-fn params, `let` bindings) we use the
-            // ident name directly.
+            // Classify by the root, but lower the complete receiver. Replacing
+            // an indexed receiver by its root loses the selected inner map.
             is_state_member = ctx
                 .entity
                 .members
                 .iter()
-                .any(|m| m.name == name && member_is_hashmap(m));
-            if is_state_member {
-                member_map_access(&name, ctx)
-            } else {
-                gen_expr(base, ctx)
-            }
+                .any(|m| Some(m.name.as_str()) == direct_map_member(base) && member_is_hashmap(m));
+            gen_expr(base, ctx)
         }
     };
     // Bind a name to thread the existing `member_needs_keys_list`
@@ -187,92 +206,103 @@ fn keys_update_term(
     ctx: &LeanExprCtx<'_>,
     keys: &str,
 ) -> Option<String> {
-    if matches!(body, Expr::EmptyCollection) {
-        return Some("[]".to_string());
-    }
-    if let Expr::If(cond, then_body, else_body) = body {
-        let then_update = keys_update_term(member, then_body, ctx, keys);
-        let else_update = else_body
-            .as_deref()
-            .and_then(|body| keys_update_term(member, body, ctx, keys));
-        if then_update.is_none() && else_update.is_none() {
-            return None;
-        }
-        let cond = gen_expr(cond, ctx);
-        return Some(format!(
-            "if {} then {} else {}",
-            cond,
-            then_update.unwrap_or_else(|| keys.to_string()),
-            else_update.unwrap_or_else(|| keys.to_string()),
-        ));
-    }
-    if let Expr::Block(items) = body {
-        return items
-            .last()
-            .and_then(|tail| keys_update_term(member, tail, ctx, keys));
-    }
-    if let Expr::Let(_, _, tail) = body {
-        return keys_update_term(member, tail, ctx, keys);
-    }
-    if let Expr::MethodCall(base, method, args) = body {
-        let root = map_member_name(base)?;
-        if root != member.name {
-            return None;
-        }
-        match method.as_str() {
-            "insert" | "update" if args.len() == 2 => {
-                let chain = collect_insert_keys(body, &member.name);
-                if chain.is_empty() {
-                    let k = gen_expr(&args[0], ctx);
-                    return Some(format!("Cambrian.AddressMap.pushKeyIfNew {} {}", keys, k));
-                }
-                let mut term = keys.to_string();
-                for k in chain {
-                    let k_term = gen_expr(k, ctx);
-                    term = format!("Cambrian.AddressMap.pushKeyIfNew ({}) {}", term, k_term);
-                }
-                return Some(term);
-            }
-            "remove" if args.len() == 1 => {
-                let k = gen_expr(&args[0], ctx);
-                return Some(format!("Cambrian.AddressMap.removeKey {} {}", keys, k));
-            }
-            _ => {}
-        }
-    }
-    if let Some(k) = extract_last_remove_key(body, &member.name) {
-        let k_term = gen_expr(&k, ctx);
-        return Some(format!("Cambrian.AddressMap.removeKey {} {}", keys, k_term));
-    }
-    None
+    let in_constructor = true;
+    let ops = lower_map_transform(&member.name, &ctx.entity.members, body, in_constructor)
+        .unwrap_or_else(|e| panic!("L15 admits only map transforms that lower; `{}`: {e:?}", member.name));
+    keys_after(&ops, ctx, keys.to_string(), keys)
 }
 
-fn collect_insert_keys<'a>(expr: &'a Expr, member: &str) -> Vec<&'a Expr> {
-    match expr {
-        Expr::MethodCall(base, method, args)
-            if (method == "insert" || method == "update") && args.len() == 2 =>
-        {
-            let mut keys = collect_insert_keys(base, member);
-            if map_member_name(expr).as_deref() == Some(member) {
-                keys.push(&args[0]);
-            }
-            keys
+/// The member's key list after `ops`, starting from `term`; `None` when the
+/// ops leave it unchanged.
+fn keys_after(ops: &[StorageOp<&Expr>], ctx: &LeanExprCtx<'_>, mut term: String, keys: &str) -> Option<String> {
+    let mut changed = false;
+    for op in ops {
+        if let Some(next) = keys_after_op(op, ctx, &term, keys) {
+            term = next;
+            changed = true;
         }
-        _ => Vec::new(),
+    }
+    changed.then_some(term)
+}
+
+fn keys_after_op(op: &StorageOp<&Expr>, ctx: &LeanExprCtx<'_>, term: &str, keys: &str) -> Option<String> {
+    let operand = |term: &str| if term == keys { term.to_string() } else { format!("({term})") };
+    match op {
+        StorageOp::MapInsert(_, k, _) | StorageOp::MapUpdate(_, k, _) | StorageOp::Entry(_, k, _) => {
+            Some(format!("Cambrian.AddressMap.pushKeyIfNew ({}) {}", term, gen_expr(k, ctx)))
+        }
+        StorageOp::MapRemove(_, k) => {
+            Some(format!("Cambrian.AddressMap.removeKey {} {}", operand(term), gen_expr(k, ctx)))
+        }
+        StorageOp::MapClear(_) => Some("[]".to_string()),
+        StorageOp::If(cond, then_ops, else_ops) => {
+            let then_term = keys_after(then_ops, ctx, term.to_string(), keys);
+            let else_term = else_ops.as_ref().and_then(|ops| keys_after(ops, ctx, term.to_string(), keys));
+            if then_term.is_none() && else_term.is_none() {
+                return None;
+            }
+            Some(format!(
+                "if {} then {} else {}",
+                gen_expr(cond, ctx),
+                then_term.unwrap_or_else(|| term.to_string()),
+                else_term.unwrap_or_else(|| term.to_string()),
+            ))
+        }
+        StorageOp::Alias(name, value, inner) => {
+            let inner_term = keys_after(inner, ctx, term.to_string(), keys)?;
+            Some(bind_if_used(&Pattern::Ident(name.clone()), value, inner, inner_term, ctx))
+        }
+        StorageOp::Let(pattern, value, inner) => {
+            let inner_term = keys_after(inner, ctx, term.to_string(), keys)?;
+            Some(bind_if_used(pattern, value, inner, inner_term, ctx))
+        }
     }
 }
 
-fn extract_last_remove_key<'a>(expr: &'a Expr, member: &str) -> Option<&'a Expr> {
-    match expr {
-        Expr::MethodCall(base, method, args) if method == "remove" && args.len() == 1 => {
-            if map_member_name(base).as_deref() == Some(member) {
-                Some(&args[0])
-            } else {
-                extract_last_remove_key(base, member)
-            }
-        }
-        Expr::MethodCall(base, _, _) => extract_last_remove_key(base, member),
-        _ => None,
+/// `term` under `let pattern := value` when a key or condition of `inner`
+/// mentions a name the pattern binds.
+fn bind_if_used(
+    pattern: &Pattern,
+    value: &Expr,
+    inner: &[StorageOp<&Expr>],
+    term: String,
+    ctx: &LeanExprCtx<'_>,
+) -> String {
+    let mut names = Vec::new();
+    pattern_names(pattern, &mut names);
+    let mut used = false;
+    for op in inner {
+        op.walk(&mut |op| {
+            let read: Vec<&Expr> = match op {
+                StorageOp::MapInsert(_, k, _)
+                | StorageOp::MapUpdate(_, k, _)
+                | StorageOp::Entry(_, k, _)
+                | StorageOp::MapRemove(_, k) => vec![k],
+                StorageOp::If(cond, ..) => vec![cond],
+                StorageOp::Alias(_, value, _) | StorageOp::Let(_, value, _) => vec![value],
+                StorageOp::MapClear(_) => Vec::new(),
+            };
+            used |= read.iter().any(|e| names.iter().any(|n| crate::ast::expr_mentions_ident(e, n)));
+        });
+    }
+    if !used {
+        return term;
+    }
+    const HOLE: &str = "__cam_keys_term__";
+    let binding = Expr::new(ExprKind::Let(
+        pattern.clone(),
+        Box::new(value.clone()),
+        Box::new(Expr::new(ExprKind::Ident(HOLE.to_string()))),
+    ));
+    gen_expr(&binding, ctx).replace(HOLE, &format!("({term})"))
+}
+
+fn pattern_names(pattern: &Pattern, out: &mut Vec<String>) {
+    match pattern {
+        Pattern::Ident(name) => out.push(name.clone()),
+        Pattern::Tuple(items) => items.iter().for_each(|p| pattern_names(p, out)),
+        Pattern::Deref(p) | Pattern::Some(p) => pattern_names(p, out),
+        _ => {}
     }
 }
 
@@ -288,10 +318,21 @@ pub fn hashmap_transform_fields(
 ) -> Vec<String> {
     let phase_suffix = phase.map(|p| format!("_{}", p)).unwrap_or_default();
     let map_val = format!(
-        "{} := {}.Members.M_{}.{}{} {} ctx inst{}",
-        member.name, entity.name, member.name, route_name, phase_suffix, ctx.state_var, route_args,
+        "{} := {}.Members.M_{}.{}{} {} ctx{} inst{}",
+        member.name,
+        entity.name,
+        member.name,
+        route_name,
+        phase_suffix,
+        ctx.state_var,
+        if ctx.type_ctx.use_predictable_profile { "" } else { " w.block" },
+        route_args,
     );
     let mut fields = vec![map_val];
+    // The default profile prints the key list from the checked IR (P11b-6f).
+    if !ctx.type_ctx.use_predictable_profile {
+        return fields;
+    }
     if let Some(keys_field) = keys_update_for_transform_body(member, body, ctx) {
         fields.push(keys_field);
     }

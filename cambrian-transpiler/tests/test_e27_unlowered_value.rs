@@ -61,31 +61,36 @@ fn transpile_evm(stem: &str, source: &str) -> Transpiled {
     }
 }
 
-/// The shape that produced the finding: a `fold` whose accumulator is a tuple,
-/// projected with `.0`. Reduced from the binary search in `sqrt_product`.
-const TUPLE_FOLD: &str = r#"
-pure fn wide(a: U256) -> U256 {
-    (0..8).fold((0, a), |(lo, hi), _| {
-        let mid = (lo + hi + 1) / 2;
-        if mid < a { (mid, hi) } else { (lo, mid - 1) }
-    }).0
+/// A shape the checked printer still declines: a `pure fn` that iterates the
+/// keys of a map row. (The original finding, a `fold` over a tuple
+/// accumulator, now lowers.)
+const ROW_KEYS: &str = r#"
+pure fn count(r: HashMap<address, U256>) -> U256 {
+    r.keys().fold(0 as U256, |n, _| n + 1)
+}
+
+pure fn row_count(m: HashMap<address, HashMap<address, U256>>, k: address) -> U256 {
+    count(m[k])
 }
 
 entity F {
     routes {
         constructor() => []
-        poke(a: U256) => []
+        poke(k: address) => []
+    }
+    m_m: HashMap<address, HashMap<address, U256>> {
+        in constructor() => {}
     }
     m_v: U256 {
         in constructor() => 0
-        in poke(a) => wide(a)
+        in poke(k) => row_count(m_m, k)
     }
 }
 "#;
 
 #[test]
 fn an_unlowered_value_fails_the_transpile() {
-    let run = transpile_evm("tuple-fold", TUPLE_FOLD);
+    let run = transpile_evm("row-keys", ROW_KEYS);
     assert_ne!(
         run.status, 0,
         "a substituted value must not exit 0; stderr:\n{}",
@@ -100,19 +105,21 @@ fn an_unlowered_value_fails_the_transpile() {
 
 #[test]
 fn the_failure_names_the_generated_line() {
-    let run = transpile_evm("tuple-fold-report", TUPLE_FOLD);
+    let run = transpile_evm("row-keys-report", ROW_KEYS);
     assert!(
         run.stderr.contains(".sol:"),
         "E27 must point at file:line in the generated output, otherwise there is\n\
          nothing to look at; stderr:\n{}",
         run.stderr
     );
-    // The artifact stays on disk: it is the evidence a fix needs, and the exit
-    // code is what keeps it from being treated as a build.
-    let sol = run.solidity.expect("generated Solidity is written before the check");
     assert!(
-        sol.contains("[unlowered-value]"),
-        "the marker must survive into the artifact the report cites"
+        run.stderr.contains("[unlowered-value]"),
+        "the report quotes the generated line with its marker; stderr:\n{}",
+        run.stderr
+    );
+    assert!(
+        run.solidity.is_none(),
+        "a refused program must leave no output that could be mistaken for a build"
     );
 }
 

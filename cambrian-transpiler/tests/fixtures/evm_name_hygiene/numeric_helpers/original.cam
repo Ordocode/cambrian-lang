@@ -1,0 +1,5 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+pure fn _toUint64(value:U256)->u64 {7}
+entity Probe { routes {run(value:U256)->u64=>[return(_toUint64(value))]} }

@@ -1,0 +1,46 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+record Row { after: u64, _after: u64, after_: u64 }
+record Envelope { inner: Row }
+pure fn build_row(a:u64,b:u64,c:u64)->Row {
+ Row{_after:b,after_:c,after:a}
+}
+entity Probe {
+ routes {
+  #[factory_only] constructor()=>[]
+  view make(a:u64,b:u64,c:u64)->Row => [return(build_row(a,b,c))]
+  view revise(row:Row,next:u64)->Row => [let updated={row{after:next}};return(updated)]
+  view read(row:Row)->u64 => [return(row.after*100+row._after)]
+  view nested(value:Envelope)->u64 => [return(value.inner.after)]
+  view first(rows:Vec<Row>)->u64 => [return((rows[0])._after)]
+  view snapshot()->Row => [return(m_row)]
+  change(a:u64,b:u64,c:u64)=>[]
+ }
+ m_row:Row {
+  in change(a,b,c)=>{m_row{after:a,_after:b,after_:c}}
+ }
+}
+entity Scoped {
+ record Row { after: u8, _after: u8 }
+ record Lexical { bytes32:u64, _bytes32:u64, fixed128x18:u64 }
+ type Input = Row
+ routes {
+  view revise(row:Input,next:u8)->Row => [let updated={row{after:next}};return(updated)]
+  view bytesEcho(value:Lexical)->Lexical => [return(value)]
+ }
+}
+test "native_record_fields" for Probe {
+ let expected:Row=build_row(11,29,43)
+ call make(11,29,43)
+ expect return expected
+}
+enum Mode {Off,On}
+record Flags {after:Mode,_after:u64}
+entity FlagProbe {routes {view echo(value:Flags)->Flags=>[return(value)]}}
+property "flag_echo"(input:Flags,seed:u64) for FlagProbe {
+ assume seed<=16
+ call echo(input)
+ expect return input
+ #[runs(16)] fuzz "record_field_adapter" {seed in 0..16}
+}

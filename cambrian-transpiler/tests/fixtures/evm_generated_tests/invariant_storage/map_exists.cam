@@ -1,0 +1,26 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+entity MapExistsInv {
+    routes {
+        #[factory_only]
+        constructor() => []
+        freeze(account: address) => []
+        unfreeze(account: address) => []
+        view isFrozen(account: address) -> bool => [ return(m_frozen[account]) ]
+    }
+
+    m_frozen: HashMap<address, bool> {
+        in constructor() => {}
+        in freeze(account) => m_frozen.update(account, true)
+        in unfreeze(account) => m_frozen.remove(account)
+    }
+}
+
+invariant "INV map exists check" for MapExistsInv {
+    action freeze(account: address) { }
+    action unfreeze(account: address) { }
+
+    check isFrozen(0x0000000000000000000000000000000000000000000000000000000000000a01)
+        == m_frozen.exists(0x0000000000000000000000000000000000000000000000000000000000000a01)
+}

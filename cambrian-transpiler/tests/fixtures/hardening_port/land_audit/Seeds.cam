@@ -1,0 +1,15 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Lean gold-vesting regression (fbdb0b1d): an empty storage-map pin `{}` in a property's `with`.
+entity Seeds {
+    routes {
+        read(who: address) -> U256 => [return(m_balances[who])]
+    }
+    m_balances: HashMap<address, U256> {}
+}
+property "empty seed reads zero" (who: address) for Seeds
+    with { m_balances: {} } {
+    call read(who)
+    expect return 0
+}

@@ -1,0 +1,8 @@
+# Copyright (C) 2025-2026 The Cambrian Authors
+# SPDX-License-Identifier: GPL-3.0-only
+
+name: identity
+target: evm
+deterministic_addresses: true
+sources: [identity.cam]
+output_dir: out_identity

@@ -1,0 +1,44 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Iteration and value forms the Lean route printer lowers (P11b-6a): map
+// keys / values / entries in key-array order (swap-pop on remove, as on EVM),
+// `enumerate` and `take` behind a stage that can fail, `collect`, records and
+// bytes in a hash, an extern send with a value. The Lean oracle decides the
+// EVM results of `P11bIterationResiduals.t.sol`.
+
+extern entity Ext {
+    accept route ping(x: U256);
+}
+
+record Pair { a: U256, b: bool }
+record Named { v: U256, n: String }
+
+entity IterProbe {
+    routes {
+        #[factory_only]
+        constructor() => []
+        put(k: u64, v: U256) => []
+        drop(k: u64) => []
+        view first_key() -> u64 => [ return(m.keys().fold(0, |acc, k| if acc == 0 { k } else { acc })) ]
+        view key_count() -> usize => [ return(m.keys().len()) ]
+        view value_digits() -> U256 => [ return(m.values().fold(0, |acc, v| acc * 10 + v)) ]
+        view entry_digits() -> U256 => [ return(m.iter().fold(0, |acc, (k, v)| acc * 100 + (k as U256) * 10 + v)) ]
+        view key_list() -> Vec<u64> => [ return(m.keys()) ]
+        view enum_div(xs: Vec<U256>, d: U256) -> U256 => [
+            return(xs.map(|x| x / d).enumerate().fold(0, |acc, (i, x)| acc + (i as U256) * 100 + x))
+        ]
+        view take_filter(xs: Vec<U256>, d: U256) -> U256 => [
+            return(xs.take(2).filter(|x| x / d > 0).fold(0, |acc, x| acc + x))
+        ]
+        view pair_hash(x: U256) -> bool => [ return(hashOf(Pair { a: x, b: true }) == hashOf(x, true)) ]
+        view named_hash(x: U256, s: String) -> U256 => [ return(hashOf(Named { v: x, n: s })) ]
+        view bytes_hash() -> U256 => [ return(hashOf(b"ab")) ]
+        accept pay(a: Address<Ext>) => [ ping(1) ~> a with { value: 1 } ]
+    }
+    m: HashMap<u64, U256> {
+        in constructor() => HashMap::new()
+        in put(k, v) => m.insert(k, v)
+        in drop(k) => m.remove(k)
+    }
+}

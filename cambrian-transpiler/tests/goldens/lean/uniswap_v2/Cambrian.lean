@@ -7,7 +7,7 @@ import Cambrian.Generated.ERC20
 import Cambrian.Generated.UniswapV2Pair
 import Cambrian.Generated.UniswapV2Factory
 import Cambrian.Generated.World
-import Cambrian.Generated.Dispatch
+import Cambrian.Generated.Host
 import Cambrian.Generated.ERC20Routes
 import Cambrian.Generated.UniswapV2PairRoutes
 import Cambrian.Generated.UniswapV2FactoryRoutes

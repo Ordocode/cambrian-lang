@@ -4,6 +4,9 @@
 //! INT-004 follow-up — bare `call route()` after `deploy sut = Entity(...)` must
 //! use the deployed instance var, not the prefix `inst`.
 
+#[path = "harness/tools.rs"]
+mod tools;
+use tools::has_lake;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -55,14 +58,6 @@ fn prop_fragment<'a>(spec: &'a str, slug: &str) -> &'a str {
 
 fn lean_build_enabled() -> bool {
     std::env::var("CAMBRIAN_TEST_LEAN_BUILD").as_deref() == Ok("1")
-}
-
-fn has_lake() -> bool {
-    Command::new("lake")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
 }
 
 fn unique_out_dir(prefix: &str) -> PathBuf {

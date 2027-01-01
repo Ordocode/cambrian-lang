@@ -4,6 +4,7 @@
 //! Typed diagnostic protocol (human + JSON) shared by parse, project-load,
 //! validation, and target-compat.
 
+use crate::ast::ParseActionError;
 use crate::sourcemap::SourceMapper;
 use crate::validate::{Diagnostic, Phase, Severity, SourceSpan};
 use lalrpop_util::ParseError;
@@ -31,15 +32,14 @@ pub fn span_from_source(source: &str, byte_start: usize, byte_end: usize) -> Sou
     }
 }
 
-pub fn diagnostic_from_parse_error<T, E>(
-    err: &ParseError<usize, T, E>,
+pub fn diagnostic_from_parse_error<T>(
+    err: &ParseError<usize, T, ParseActionError>,
     path: &str,
     source: &str,
     base: usize,
 ) -> Diagnostic
 where
     T: std::fmt::Display,
-    E: std::fmt::Display,
 {
     let mut d = match err {
         ParseError::InvalidToken { location } => {
@@ -93,7 +93,11 @@ where
             d
         }
         ParseError::User { error } => {
-            Diagnostic::error("PARSE_USER", format!("{error}"))
+            let mut d = Diagnostic::error("PARSE_USER", format!("{error}"));
+            d.span = error
+                .span
+                .map(|(start, end)| span_from_source(source, start + base, end + base));
+            d
         }
     };
     d.phase = Phase::Parse;

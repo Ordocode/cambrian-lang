@@ -1,0 +1,21 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// The length of an inner map (Lean only: on Solidity only a member map keeps
+// a key array, so this is X01 there).
+
+entity NestedLen {
+    routes {
+        #[factory_only]
+        constructor() => []
+        set(o: address, k: u64, v: U256) => []
+        unset(o: address, k: u64) => []
+        view count(o: address) -> usize => [ return(m[o].len()) ]
+        view empty(o: address) -> bool => [ return(m[o].is_empty()) ]
+    }
+    m: HashMap<address, HashMap<u64, U256>> {
+        in constructor() => {}
+        in set(o, k, v) => m.insert(o, m[o].insert(k, v))
+        in unset(o, k) => m.insert(o, m[o].remove(k))
+    }
+}

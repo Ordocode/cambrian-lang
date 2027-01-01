@@ -27,8 +27,8 @@ entity OwnerProbe {
 }
 
 test "msg ctor fusion owner" for OwnerProbe {
-    msg { sender: ALICE }
     call constructor(ALICE)
+    msg { sender: ALICE }
     call getOwner()
     expect return ALICE
 }

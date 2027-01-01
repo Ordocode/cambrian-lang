@@ -155,7 +155,7 @@ impl Target {
     }
 
     /// Whether multi-entity invariants (I7) are a hard error.
-    /// TVM hosts (Acki Nacki) block them; Foundry / revm / Lean accept them.
+    /// TVM hosts (Acki Nacki) block them; Foundry / Lean accept them.
     ///
     /// Since the P7 classification review this is redundant with the I7
     /// `Domains([Tvm])` rule binding (the rule only fires where it errors),

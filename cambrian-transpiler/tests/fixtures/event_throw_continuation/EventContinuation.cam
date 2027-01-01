@@ -1,0 +1,24 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+entity EventContinuation {
+    event Observed(value: U256);
+    routes {
+        #[factory_only]
+        constructor() => []
+        observe() => [ emit Observed(m_value); ]
+        reject() where false : throw 104 => []
+        view value() -> U256 => [ return(m_value) ]
+    }
+    m_value: U256 { in constructor() => 3 }
+}
+
+test "event survives a rejected call and later observation" for EventContinuation {
+    call constructor()
+    expect emit Observed(3)
+    call observe()
+    call reject()
+    expect throw 104
+    call value()
+    expect return 3
+}

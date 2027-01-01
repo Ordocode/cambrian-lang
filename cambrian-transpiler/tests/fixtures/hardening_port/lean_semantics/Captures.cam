@@ -1,0 +1,74 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// A value captured by `var x = r() ~> dest` takes the return type of the
+// route it calls: an extern route (`source`, `decoy`), the entity itself, or
+// a peer entity, never another entity's route of the same name.
+
+record Observation { approved: bool, owner: address }
+type Owner = address
+extern entity Source {
+    view route ownerOf() -> Owner;
+    view route enabled() -> bool;
+    view route count() -> u64;
+    view route selector() -> bytes4;
+    view route observation() -> Observation;
+}
+extern entity Decoy {
+    view route ownerOf() -> bool;
+}
+entity Unrelated {
+    routes { constructor() => [] view ownerOf() -> U256 => [ return(0) ] }
+}
+entity Concrete {
+    identity count: u64
+    routes {
+        #[factory_only] constructor() => []
+        view ownerOf() -> u64 => [ return(count) ]
+    }
+}
+entity Captures {
+    identity source: Address<Source>
+    identity decoy: Address<Decoy>
+    routes {
+        #[factory_only] constructor() => []
+        view ownerOf() -> bool => [ return(true) ]
+        readSelf() where true : throw 1 => [
+            read: [ var selfFlag = ownerOf() ~> Captures.address(source, decoy); ]
+            apply where selfFlag : throw 2: []
+        ]
+        readConcrete(expected: u64) where true : throw 1 => [
+            read: [ var concreteCount = ownerOf() ~> Concrete.address(expected); ]
+            apply where concreteCount == expected : throw 2: []
+        ]
+        readOwner(expected: address) where true : throw 1 => [
+            read: [ var owner = ownerOf() ~> source; ]
+            apply where owner == expected : throw 2: []
+        ]
+        readDecoy() where true : throw 1 => [
+            read: [ var enabled = ownerOf() ~> decoy; ]
+            apply where enabled : throw 2: []
+        ]
+        readFlag() where true : throw 1 => [
+            read: [ var enabled = enabled() ~> source; ]
+            apply where enabled : throw 2: []
+        ]
+        readCount() where true : throw 1 => [
+            read: [ var count = count() ~> source; ]
+            apply where count > 0 : throw 2: []
+        ]
+        readSelector(expected: bytes4) where true : throw 1 => [
+            read: [ var selector = selector() ~> source; ]
+            apply where selector == expected : throw 2: []
+        ]
+        readObservation(expected: address) where true : throw 1 => [
+            read: [ var observation = observation() ~> source; ]
+            apply where observation.approved && observation.owner == expected : throw 2: []
+        ]
+    }
+    m_owner: address { in readOwner(expected) => apply: owner }
+    m_flag: bool { in readFlag() => apply: enabled in readDecoy() => apply: enabled in readSelf() => apply: selfFlag }
+    m_count: u64 { in readCount() => apply: count in readConcrete(expected) => apply: concreteCount }
+    m_selector: bytes4 { in readSelector(expected) => apply: selector }
+    m_observation: Observation { in readObservation(expected) => apply: observation }
+}

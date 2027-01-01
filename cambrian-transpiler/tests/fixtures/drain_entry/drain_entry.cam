@@ -1,0 +1,62 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// C28: in a route action a plain `m` reads the phase-entry value and `^m` the
+// committed one, whether or not the value is named first or read after a call.
+
+entity Token {
+    routes {
+        #[factory_only]
+        constructor() => []
+        transfer(amount: U256) => []
+        view received() -> U256 => [
+            return(m_received)
+        ]
+    }
+
+    m_received: U256 {
+        in constructor() => 0
+        in transfer(amount) => m_received + amount
+    }
+}
+
+entity Vault {
+    routes {
+        #[factory_only]
+        constructor(amount: U256) => []
+
+        drain() -> U256 where (m_total > 0) : throw 1 => [
+            let viaLet = m_total;
+            transfer(m_total) ~> Token.address()
+            transfer(viaLet) ~> Token.address()
+            return(^m_total)
+        ]
+
+        drainEntry() -> U256 where (m_total > 0) : throw 1 => [
+            transfer(m_total) ~> Token.address()
+            return(m_total)
+        ]
+    }
+
+    m_total: U256 {
+        in constructor(amount) => amount
+        in drain() => 0
+        in drainEntry() => 0
+    }
+}
+
+test "both sends carry the entry value and ^m_total is the committed one" for Vault {
+    call constructor(10)
+    deploy t = Token()
+    call drain()
+    expect return 0
+    call t.received()
+    expect return 20
+}
+
+test "a plain read after a call is the entry value" for Vault {
+    call constructor(10)
+    deploy t = Token()
+    call drainEntry()
+    expect return 10
+}

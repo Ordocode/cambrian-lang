@@ -1,0 +1,29 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// `std::str::format` (P11b-6b): the Rust subset `{}` / `{:w}` / `{:0w}` /
+// `{{` / `}}` over integers and strings, any number of values. Integers align
+// right (zero padding goes after the sign), strings align left by character.
+// The Lean oracles decide the EVM results of `P11bFormatResiduals.t.sol`.
+
+entity FormatProbe {
+    routes {
+        #[factory_only]
+        constructor() => []
+        set_name(s: String) => []
+        view plain(a: U256) -> String => [ return(std::str::format("{}", a)) ]
+        view signed(a: i64) -> String => [ return(std::str::format("x{}", a)) ]
+        view padded(a: i64) -> String => [ return(std::str::format("{:06}", a)) ]
+        view spaced(a: i64) -> String => [ return(std::str::format("[{:5}]", a)) ]
+        view around(a: u8) -> String => [ return(std::str::format("[{:06}] wei", a)) ]
+        view suffix(a: i128) -> String => [ return(std::str::format("{} q", a)) ]
+        view pair(a: u64, b: i64) -> String => [ return(std::str::format("{},{:03}", a, b)) ]
+        view text(s: String) -> String => [ return(std::str::format("<{:4}|{}>", s, s)) ]
+        view named(n: u64) -> String => [ return(std::str::format("{}#{}", name, n)) ]
+        view braces(a: u64) -> String => [ return(std::str::format("{{{}}}", a)) ]
+        view bare() -> String => [ return(std::str::format("none")) ]
+    }
+    name: String {
+        in set_name(s) => s
+    }
+}

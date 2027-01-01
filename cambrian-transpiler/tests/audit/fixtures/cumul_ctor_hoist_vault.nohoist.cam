@@ -1,0 +1,23 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// CI-D-004 follow-up: a ctor call with other args breaks the shared pattern,
+// so `setUp` does not hoist; the same negative tests must still hold.
+test "boot other cap" for Vault {
+    let admin: address = 0x0000000000000000000000000000000000000000000000000000000000000a01
+    let treasury: address = 0x0000000000000000000000000000000000000000000000000000000000000a02
+
+    call constructor(admin, treasury, 50)
+    expect m_cap == 50
+}
+
+property "reinit fuzz" (cap: U256) for Vault {
+    let admin: address = 0x0000000000000000000000000000000000000000000000000000000000000a01
+    let treasury: address = 0x0000000000000000000000000000000000000000000000000000000000000a02
+
+    call constructor(admin, treasury, 100)
+    msg { sender: admin }
+    call constructor(admin, treasury, cap)
+    expect throw platform::AlreadyInitialized
+    fuzz { cap in 1..1000 }
+}

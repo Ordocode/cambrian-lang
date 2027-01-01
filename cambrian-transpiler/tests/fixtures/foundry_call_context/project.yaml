@@ -1,0 +1,8 @@
+# Copyright (C) 2025-2026 The Cambrian Authors
+# SPDX-License-Identifier: GPL-3.0-only
+
+name: foundry_call_context
+target: evm
+deterministic_addresses: true
+sources: [foundry_call_context.cam]
+output_dir: build

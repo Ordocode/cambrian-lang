@@ -3,260 +3,20 @@
 
 //! EVM codegen — pure functions, macros, stdlib helper free functions.
 
-use super::ctx::{EmitScope, EvmCtx};
-use super::expr::gen_expr_hoisted;
-use super::iter::gen_for_scalar_reduce;
+use super::checked::{gen_checked_pure_fn, Frame};
+use super::ctx::EvmCtx;
+use crate::ir::checked::TypedProgram;
 use super::scratch::EmitScratch;
-use super::types::*;
-use crate::ast::{Entity, Expr, Macro, Member, Pattern, Program, PureFn, RouteAction, Type};
+use crate::ast::{Expr, ExprKind, Program, PureFn, RouteAction};
 use std::cell::RefCell;
 
 // ---------------------------------------------------------------------------
 // Pure function and macro lowering (Phase EVM-5)
 // ---------------------------------------------------------------------------
 
-pub(crate) fn gen_pure_fn_body_hoisted(
-    pf: &PureFn,
-    synthetic: &Entity,
-    ctx: &EvmCtx,
-    scratch: &RefCell<EmitScratch>,
-) -> (Vec<String>, String) {
-    let scope = EmitScope::for_entity(synthetic).with_expected_ty(Some(&pf.return_type));
-    if let Expr::For(pat, iter, body) = &pf.body {
-        if is_scalar_numeric_type(&pf.return_type) {
-            return gen_for_scalar_reduce(
-                pat,
-                iter,
-                body,
-                synthetic,
-                ctx,
-                &scope,
-                scratch,
-                Some(&pf.return_type),
-            );
-        }
-    }
-    let bound: std::collections::HashSet<String> =
-        pf.params.iter().map(|p| p.name.clone()).collect();
-    let body = rename_rebound_lets(&pf.body, &bound);
-    gen_expr_hoisted(&body, synthetic, ctx, &scope, scratch)
-}
-
-/// Solidity rejects redeclaring a name in one scope, so a `let x` that
-/// rebinds a parameter or an earlier `let x` on the same spine is renamed
-/// to a fresh `x_<n>`. Inner rebindings are renamed first, so a chain of
-/// `let x = …;` bindings resolves fully.
-fn rename_rebound_lets(expr: &Expr, bound: &std::collections::HashSet<String>) -> Expr {
-    let Expr::Let(Pattern::Ident(x), value, body) = expr else {
-        return expr.clone();
-    };
-    let mut inner_bound = bound.clone();
-    inner_bound.insert(x.clone());
-    let mut body = rename_rebound_lets(body, &inner_bound);
-    if !bound.contains(x) || expr_binds_name(&body, x) {
-        return Expr::Let(Pattern::Ident(x.clone()), value.clone(), Box::new(body));
-    }
-    let fresh = (1..)
-        .map(|n| format!("{x}_{n}"))
-        .find(|c| !bound.contains(c) && !crate::ast::expr_mentions_ident(expr, c))
-        .expect("unbounded candidates");
-    crate::ast::rename_ident(&mut body, x, &fresh);
-    Expr::Let(Pattern::Ident(fresh), value.clone(), Box::new(body))
-}
-
-fn pattern_binds(p: &Pattern, name: &str) -> bool {
-    match p {
-        Pattern::Ident(n) => n == name,
-        Pattern::Tuple(ps) => ps.iter().any(|p| pattern_binds(p, name)),
-        Pattern::Deref(p) | Pattern::Some(p) => pattern_binds(p, name),
-        Pattern::Wildcard | Pattern::None => false,
-    }
-}
-
-fn expr_binds_name(expr: &Expr, name: &str) -> bool {
-    let mut found = false;
-    let mut probe = expr.clone();
-    crate::ast::map_expr(&mut probe, &mut |e| {
-        found |= match e {
-            Expr::Let(p, _, _) | Expr::For(p, _, _) => pattern_binds(p, name),
-            Expr::Closure(ps, _) => ps.iter().any(|p| pattern_binds(p, name)),
-            Expr::Match(_, arms) => arms.iter().any(|a| match &a.pattern {
-                crate::ast::MatchPattern::Ident(n) => n == name,
-                crate::ast::MatchPattern::EnumVariantWithData(_, _, ps) => {
-                    ps.iter().any(|p| pattern_binds(p, name))
-                }
-                crate::ast::MatchPattern::Some(p) => pattern_binds(p, name),
-                _ => false,
-            }),
-            _ => false,
-        };
-    });
-    found
-}
-
-pub(crate) fn gen_pure_fn(pf: &PureFn, ctx: &EvmCtx, scratch: &RefCell<EmitScratch>) -> String {
-    // Solidity does not allow `mapping(...)` as a memory parameter — the
-    // only legal location is `storage`. When a Cambrian `pure fn` takes a
-    // `HashMap<K,V>` we therefore emit it as a `storage` reference and
-    // demote the function to `view` (storage reads are not pure in
-    // Solidity's sense). The Cambrian-level purity contract is preserved
-    // by the validator, which rejects mutating ops in pure-fn bodies.
-    let has_mapping_param = pf.params.iter().any(|p| is_mapping_type(&p.ty));
-
-    // EVM-3 Batch G1: track which HashMap params have `.exists()`
-    // calls in the body. For each such param we synthesise a parallel
-    // `mapping(K => bool) storage <param>_exists` parameter so the
-    // body's `<param>_exists[k]` references resolve. Call sites
-    // (`Expr::FnCall`) thread the corresponding `<member>_exists`
-    // sidecar as the matching actual.
-    let exists_params = ctx
-        .lookup_pure_fn_exists_params(&pf.name, None)
-        .unwrap_or_default();
-    let exists_param_set: std::collections::HashSet<&str> =
-        exists_params.iter().map(|(_, n)| n.as_str()).collect();
-    let keys_params = ctx
-        .lookup_pure_fn_keys_params(&pf.name, None)
-        .unwrap_or_default();
-    let keys_param_set: std::collections::HashSet<&str> =
-        keys_params.iter().map(|(_, n)| n.as_str()).collect();
-
-    // Synthesize a stand-in entity whose `members` mirror the function's
-    // parameters. This lets `infer_let_type_entity` and
-    // `infer_iter_elem_type_entity` resolve `Ident` references to a
-    // parameter back to its declared type — required so that
-    // `for x in xs { ... }` over a `Vec<T>` parameter knows the element
-    // type `T` for the generated Solidity loop binding.
-    let synthetic = Entity {
-        name: format!("pure_fn_{}", pf.name),
-        records: vec![],
-        enums: vec![],
-        type_aliases: vec![],
-        constants: vec![],
-        events: vec![],
-        errors: vec![],
-        macros: vec![],
-        routes: vec![],
-        members: pf
-            .params
-            .iter()
-            .map(|p| Member {
-                name: p.name.clone(),
-                ty: p.ty.clone(),
-                is_identity: false,
-                default_value: None,
-                transforms: vec![],
-                span: crate::ast::Span::none(),
-            })
-            .collect(),
-        span: crate::ast::Span::none(),
-    };
-    let (stmts, val) = gen_pure_fn_body_hoisted(&pf, &synthetic, ctx, scratch);
-    let ret = match &pf.return_type {
-        Type::Tuple(items) => items
-            .iter()
-            .map(|t| {
-                if is_mapping_type(t) {
-                    format!(
-                        "{} storage",
-                        sol_type_entity(&synthetic, t, false, ctx)
-                    )
-                } else {
-                    sol_type_entity(&synthetic, t, true, ctx)
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(", "),
-        _ if is_mapping_type(&pf.return_type) => format!(
-            "{} storage",
-            sol_type_entity(&synthetic, &pf.return_type, false, ctx)
-        ),
-        _ => sol_type_entity(&synthetic, &pf.return_type, true, ctx),
-    };
-    // Free functions in Solidity cannot have visibility modifiers — only
-    // mutability (`pure` / `view` / `payable`). Storage-mapping params
-    // demote the function from `pure` to `view`.
-    let purity = if has_mapping_param { "view" } else { "pure" };
-    // Phase EVM-15 H2 (Cluster A): coerce a bare empty-string literal
-    // (`""`) at a return position whose Solidity type is `address` to
-    // `address(0)`. The Cambrian source idiom `pure fn zero_address()
-    // -> address { "" }` (where `address` aliases `String` for Acki
-    // Nacki) is otherwise rejected by solc.
-    let return_val = coerce_return_value(&ret, val, &pf.body, &synthetic, ctx, scratch);
-    let body_src = format!("{}\n{}", stmts.join("\n"), return_val);
-    let mut params: Vec<String> = Vec::new();
-    for p in &pf.params {
-        let p_name = sol_sanitize_ident(&p.name);
-        if is_mapping_type(&p.ty) {
-            params.extend(format_hashmap_storage_params(
-                &p.ty,
-                &p_name,
-                &body_src,
-                exists_param_set.contains(p.name.as_str()),
-                keys_param_set.contains(p.name.as_str()),
-            ));
-        } else {
-            params.push(format!(
-                "{} {}",
-                sol_type_entity(&synthetic, &p.ty, true, ctx),
-                p_name
-            ));
-        }
-    }
-    let mut out = format!(
-        "function {}({}) {} returns ({}) {{\n",
-        pf.name,
-        params.join(", "),
-        purity,
-        ret
-    );
-    for s in &stmts {
-        out.push_str(&format!("    {}\n", s));
-    }
-    if !stmts
-        .iter()
-        .any(|s| s.trim_start().starts_with("revert("))
-    {
-        out.push_str(&format!("    return {};\n", return_val));
-    }
-    out.push_str("}\n");
-    out
-}
-
-pub(crate) fn gen_macro_fn(
-    mac: &Macro,
-    entity: &Entity,
-    ctx: &EvmCtx,
-    scratch: &RefCell<EmitScratch>,
-) -> String {
-    let scope = EmitScope::for_entity(entity);
-    let params: Vec<String> = mac
-        .params
-        .iter()
-        .map(|p| {
-            format!(
-                "{} {}",
-                sol_type_entity(entity, &p.ty, true, ctx),
-                sol_sanitize_ident(&p.name)
-            )
-        })
-        .collect();
-    let ret = sol_type_entity(entity, &mac.return_type, false, ctx);
-    let (stmts, val) = gen_expr_hoisted(&mac.body, entity, ctx, &scope, scratch);
-    let mut out = format!(
-        "    function macro_{}({}) internal view returns ({}) {{\n",
-        mac.name,
-        params.join(", "),
-        ret
-    );
-    for s in &stmts {
-        out.push_str(&format!("        {}\n", s));
-    }
-    out.push_str(&format!("        return {};\n    }}\n", val));
-    out
-}
-
 pub(crate) fn gen_program_pure_fns(
     program: &Program,
+    typed: &TypedProgram,
     ctx: &EvmCtx,
     scratch: &RefCell<EmitScratch>,
 ) -> String {
@@ -265,10 +25,43 @@ pub(crate) fn gen_program_pure_fns(
     }
     let mut out = String::new();
     for pf in &program.pure_fns {
-        out.push_str(&gen_pure_fn(pf, ctx, scratch));
+        out.push_str(&gen_selected(pf, None, typed, ctx, scratch));
         out.push('\n');
     }
     out
+}
+
+/// A pure function is printed from the checked IR. One the checker rejects
+/// (a checker error, see `validate/rules/checked.rs`) or does not select (X01
+/// / V78) becomes an unlowered-value marker, which fails the transpile at the
+/// write boundary.
+pub(crate) fn gen_selected(
+    pf: &PureFn,
+    library: Option<&str>,
+    typed: &TypedProgram,
+    ctx: &EvmCtx,
+    scratch: &RefCell<EmitScratch>,
+) -> String {
+    let frame = match library {
+        Some(_) => Frame::Library,
+        None => Frame::Free,
+    };
+    if let Some(f) = typed.pure_fn(library, &pf.name) {
+        return gen_checked_pure_fn(f, frame, &typed.total_fns, ctx, scratch);
+    }
+    let owner = match library {
+        Some(l) => format!("{l}::{}", pf.name),
+        None => pf.name.clone(),
+    };
+    let indent = if frame == Frame::Library { "    " } else { "" };
+    let (code, message) = match typed.errors.iter().find(|e| e.owner == owner) {
+        Some(e) => (e.code, e.message.clone()),
+        None => ("X01", "this `pure fn` has no Solidity lowering".to_owned()),
+    };
+    format!(
+        "{indent}// {code}: `{owner}`: {message} {}\n",
+        crate::codegen::solidity::unlowered::UNLOWERED_VALUE_MARKER
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -296,39 +89,39 @@ pub(crate) const STDLIB_FN_NAMES: &[&str] =
 pub(crate) const STD_MATH_PREFIXED: &[&str] = &["min", "max", "clamp", "divc", "divr", "divmod"];
 
 pub(crate) fn stdlib_fn_used_in_expr(expr: &Expr, name: &str) -> bool {
-    match expr {
-        Expr::FnCall(n, args) => n == name || args.iter().any(|a| stdlib_fn_used_in_expr(a, name)),
-        Expr::BinOp(l, _, r) => stdlib_fn_used_in_expr(l, name) || stdlib_fn_used_in_expr(r, name),
-        Expr::UnaryOp(_, e) => stdlib_fn_used_in_expr(e, name),
-        Expr::Index(b, k) => stdlib_fn_used_in_expr(b, name) || stdlib_fn_used_in_expr(k, name),
-        Expr::FieldAccess(b, _) => stdlib_fn_used_in_expr(b, name),
-        Expr::MethodCall(b, _, args) => {
+    match &expr.kind {
+        ExprKind::FnCall(n, args) => n == name || args.iter().any(|a| stdlib_fn_used_in_expr(a, name)),
+        ExprKind::BinOp(l, _, r) => stdlib_fn_used_in_expr(l, name) || stdlib_fn_used_in_expr(r, name),
+        ExprKind::UnaryOp(_, e) => stdlib_fn_used_in_expr(e, name),
+        ExprKind::Index(b, k) => stdlib_fn_used_in_expr(b, name) || stdlib_fn_used_in_expr(k, name),
+        ExprKind::FieldAccess(b, _) => stdlib_fn_used_in_expr(b, name),
+        ExprKind::MethodCall(b, _, args) => {
             stdlib_fn_used_in_expr(b, name) || args.iter().any(|a| stdlib_fn_used_in_expr(a, name))
         }
-        Expr::NamespacedCall { args, .. } => args.iter().any(|a| stdlib_fn_used_in_expr(a, name)),
-        Expr::If(c, t, e) => {
+        ExprKind::NamespacedCall { args, .. } => args.iter().any(|a| stdlib_fn_used_in_expr(a, name)),
+        ExprKind::If(c, t, e) => {
             stdlib_fn_used_in_expr(c, name)
                 || stdlib_fn_used_in_expr(t, name)
                 || e.as_ref()
                     .map_or(false, |x| stdlib_fn_used_in_expr(x, name))
         }
-        Expr::Let(_, v, b) => stdlib_fn_used_in_expr(v, name) || stdlib_fn_used_in_expr(b, name),
-        Expr::Match(s, arms) => {
+        ExprKind::Let(_, v, b) => stdlib_fn_used_in_expr(v, name) || stdlib_fn_used_in_expr(b, name),
+        ExprKind::Match(s, arms) => {
             stdlib_fn_used_in_expr(s, name)
                 || arms.iter().any(|a| stdlib_fn_used_in_expr(&a.body, name))
         }
-        Expr::Tuple(items) | Expr::ArrayLit(items) => {
+        ExprKind::Tuple(items) | ExprKind::ArrayLit(items) => {
             items.iter().any(|i| stdlib_fn_used_in_expr(i, name))
         }
-        Expr::RecordConstruct(_, fields) | Expr::RecordUpdate(_, fields) => {
+        ExprKind::RecordConstruct(_, fields) | ExprKind::RecordUpdate(_, fields) => {
             fields.iter().any(|(_, v)| stdlib_fn_used_in_expr(v, name))
         }
-        Expr::Cast(e, _) | Expr::Some(e) => stdlib_fn_used_in_expr(e, name),
-        Expr::Range(a, b) => stdlib_fn_used_in_expr(a, name) || stdlib_fn_used_in_expr(b, name),
-        Expr::For(_, iter, body) => {
+        ExprKind::Cast(e, _) | ExprKind::Some(e) => stdlib_fn_used_in_expr(e, name),
+        ExprKind::Range(a, b) => stdlib_fn_used_in_expr(a, name) || stdlib_fn_used_in_expr(b, name),
+        ExprKind::For(_, iter, body) => {
             stdlib_fn_used_in_expr(iter, name) || stdlib_fn_used_in_expr(body, name)
         }
-        Expr::EnumVariantWithData(_, _, args) => {
+        ExprKind::EnumVariantWithData(_, _, args) => {
             args.iter().any(|a| stdlib_fn_used_in_expr(a, name))
         }
         _ => false,
@@ -377,6 +170,7 @@ pub(crate) fn stdlib_fn_used_in_action(action: &RouteAction, name: &str) -> bool
                     .iter()
                     .any(|a| stdlib_fn_used_in_expr(a, name))
         }
+        RouteAction::OnRevert { action, throw } => stdlib_fn_used_in_action(action, name) || stdlib_fn_used_in_action(throw, name),
         RouteAction::Rescue { action, .. } => stdlib_fn_used_in_action(action, name),
         RouteAction::CallRoute { args, .. } => args.iter().any(|a| stdlib_fn_used_in_expr(a, name)),
         RouteAction::VarCall {
@@ -442,12 +236,15 @@ pub(crate) fn stdlib_fn_used_in_program(program: &Program, name: &str) -> bool {
             }
         }
     }
-    for pf in &program.pure_fns {
-        if stdlib_fn_used_in_expr(&pf.body, name) {
-            return true;
-        }
-    }
-    false
+    // Macro bodies are inlined at their use sites; library functions are
+    // emitted beside the program's.
+    let macros = program.entities.iter().flat_map(|e| e.macros.iter().map(|m| &m.body));
+    let fns = program
+        .pure_fns
+        .iter()
+        .chain(program.libraries.iter().flat_map(|l| l.pure_fns.iter()))
+        .map(|pf| &pf.body);
+    macros.chain(fns).any(|body| stdlib_fn_used_in_expr(body, name))
 }
 
 /// `std::crypto::sha256` lowers to `bytes`; a `Vec<u8>` (`uint8[]`) slot
@@ -462,9 +259,9 @@ pub(crate) fn stdlib_helper_solidity(name: &str) -> Option<&'static str> {
         // `floor(a * b / z)` with a 512-bit intermediate (`cam_muldiv`).
         "muldiv" => CAM_STD_MULDIV_WIDE_HELPER,
         // Ceiling division — semantics match TVM Solidity `divc`.
-        "divc" => "function divc(uint256 a, uint256 b) pure returns (uint256) { return (a + b - 1) / b; }\n",
+        "divc" => "function divc(uint256 a, uint256 b) pure returns (uint256) { return a / b + (a % b == 0 ? 0 : 1); }\n",
         // Rounding division — semantics match TVM Solidity `divr`.
-        "divr" => "function divr(uint256 a, uint256 b) pure returns (uint256) { return (a + (b / 2)) / b; }\n",
+        "divr" => "function divr(uint256 a, uint256 b) pure returns (uint256) { uint256 r = a % b; return a / b + (r >= b - r ? 1 : 0); }\n",
         "divmod" => "function divmod(uint256 a, uint256 b) pure returns (uint256, uint256) { return (a / b, a % b); }\n",
         _ => return None,
     })
@@ -526,12 +323,45 @@ pub(crate) fn gen_stdlib_helpers(program: &Program) -> String {
     if !out.is_empty() {
         out.push('\n');
     }
-    out
+    super::types::rename_helper_defs(&out)
+}
+
+/// Every `std` helper definition `gen_stdlib_helpers` can print, named as it
+/// prints them: the candidates a generated test file may call.
+pub(crate) fn all_stdlib_helper_defs() -> String {
+    let mut out = String::new();
+    for &name in STDLIB_FN_NAMES {
+        if let Some(body) = stdlib_helper_solidity(name) {
+            out.push_str(body);
+        }
+    }
+    for name in STD_MATH_PREFIXED {
+        if let Some(body) = stdlib_helper_solidity(name) {
+            out.push_str(&body.replacen(&format!("function {}(", name), &format!("function _cam_std_{}(", name), 1));
+        }
+    }
+    for body in [
+        CAM_STRING_SPLIT_HELPER,
+        CAM_BYTES_TO_U8S_HELPER,
+        CAM_STD_POW_HELPER,
+        CAM_STD_MODPOW2_HELPER,
+        CAM_STD_ABS_HELPER,
+        CAM_STD_SIGN_HELPER,
+        CAM_STD_MULDIVMOD_HELPER,
+        CAM_STD_TRY_PARSE_RADIX_HELPER,
+        CAM_STD_TRY_PARSE_RADIX_SIGNED_HELPER,
+        CAM_STD_ITOA_HELPER,
+        CAM_STD_FMT_HELPER,
+        CAM_STD_FORMAT_PAD6_HELPER,
+    ] {
+        out.push_str(body);
+    }
+    super::types::rename_helper_defs(&out)
 }
 
 fn std_ns_call_used_in_expr(expr: &Expr, namespace: &str, name: &str) -> bool {
-    match expr {
-        Expr::NamespacedCall {
+    match &expr.kind {
+        ExprKind::NamespacedCall {
             namespace: ns,
             name: n,
             args,
@@ -542,54 +372,54 @@ fn std_ns_call_used_in_expr(expr: &Expr, namespace: &str, name: &str) -> bool {
                     .iter()
                     .any(|a| std_ns_call_used_in_expr(a, namespace, name))
         }
-        Expr::BinOp(l, _, r) => {
+        ExprKind::BinOp(l, _, r) => {
             std_ns_call_used_in_expr(l, namespace, name)
                 || std_ns_call_used_in_expr(r, namespace, name)
         }
-        Expr::UnaryOp(_, e) | Expr::FieldAccess(e, _) | Expr::Cast(e, _) | Expr::Some(e) => {
+        ExprKind::UnaryOp(_, e) | ExprKind::FieldAccess(e, _) | ExprKind::Cast(e, _) | ExprKind::Some(e) => {
             std_ns_call_used_in_expr(e, namespace, name)
         }
-        Expr::Index(b, k) => {
+        ExprKind::Index(b, k) => {
             std_ns_call_used_in_expr(b, namespace, name)
                 || std_ns_call_used_in_expr(k, namespace, name)
         }
-        Expr::MethodCall(b, _, args) => {
+        ExprKind::MethodCall(b, _, args) => {
             std_ns_call_used_in_expr(b, namespace, name)
                 || args
                     .iter()
                     .any(|a| std_ns_call_used_in_expr(a, namespace, name))
         }
-        Expr::If(c, t, e) => {
+        ExprKind::If(c, t, e) => {
             std_ns_call_used_in_expr(c, namespace, name)
                 || std_ns_call_used_in_expr(t, namespace, name)
                 || e.as_ref()
                     .map_or(false, |x| std_ns_call_used_in_expr(x, namespace, name))
         }
-        Expr::Let(_, v, b) | Expr::For(_, v, b) => {
+        ExprKind::Let(_, v, b) | ExprKind::For(_, v, b) => {
             std_ns_call_used_in_expr(v, namespace, name)
                 || std_ns_call_used_in_expr(b, namespace, name)
         }
-        Expr::Match(s, arms) => {
+        ExprKind::Match(s, arms) => {
             std_ns_call_used_in_expr(s, namespace, name)
                 || arms
                     .iter()
                     .any(|a| std_ns_call_used_in_expr(&a.body, namespace, name))
         }
-        Expr::Tuple(items) | Expr::ArrayLit(items) | Expr::Block(items) => items
+        ExprKind::Tuple(items) | ExprKind::ArrayLit(items) | ExprKind::Block(items) => items
             .iter()
             .any(|i| std_ns_call_used_in_expr(i, namespace, name)),
-        Expr::RecordConstruct(_, fields) | Expr::RecordUpdate(_, fields) => fields
+        ExprKind::RecordConstruct(_, fields) | ExprKind::RecordUpdate(_, fields) => fields
             .iter()
             .any(|(_, v)| std_ns_call_used_in_expr(v, namespace, name)),
-        Expr::Range(a, b) => {
+        ExprKind::Range(a, b) => {
             std_ns_call_used_in_expr(a, namespace, name)
                 || std_ns_call_used_in_expr(b, namespace, name)
         }
-        Expr::Closure(_, body) => std_ns_call_used_in_expr(body, namespace, name),
-        Expr::MacroRef(_, args) | Expr::EnumVariantWithData(_, _, args) => args
+        ExprKind::Closure(_, body) => std_ns_call_used_in_expr(body, namespace, name),
+        ExprKind::MacroRef(_, args) | ExprKind::EnumVariantWithData(_, _, args) => args
             .iter()
             .any(|a| std_ns_call_used_in_expr(a, namespace, name)),
-        Expr::FnCall(_, args) => args
+        ExprKind::FnCall(_, args) => args
             .iter()
             .any(|a| std_ns_call_used_in_expr(a, namespace, name)),
         _ => false,
@@ -649,6 +479,7 @@ fn std_ns_call_used_in_action(action: &RouteAction, namespace: &str, name: &str)
                     .iter()
                     .any(|a| std_ns_call_used_in_expr(a, namespace, name))
         }
+        RouteAction::OnRevert { action, throw } => std_ns_call_used_in_action(action, namespace, name) || std_ns_call_used_in_action(throw, namespace, name),
         RouteAction::Rescue { action, .. } => std_ns_call_used_in_action(action, namespace, name),
         RouteAction::CallRoute { args, .. }
         | RouteAction::Emit { args, .. }
@@ -706,59 +537,62 @@ fn std_ns_call_used_in_program(program: &Program, namespace: &str, name: &str) -
             }
         }
     }
-    for pf in &program.pure_fns {
-        if std_ns_call_used_in_expr(&pf.body, namespace, name) {
-            return true;
-        }
-    }
-    false
+    // Macro bodies are inlined at their use sites; library functions are
+    // emitted beside the program's.
+    let macros = program.entities.iter().flat_map(|e| e.macros.iter().map(|m| &m.body));
+    let fns = program
+        .pure_fns
+        .iter()
+        .chain(program.libraries.iter().flat_map(|l| l.pure_fns.iter()))
+        .map(|pf| &pf.body);
+    macros.chain(fns).any(|body| std_ns_call_used_in_expr(body, namespace, name))
 }
 
 fn std_format_pad6_used_in_expr(expr: &Expr) -> bool {
-    match expr {
-        Expr::NamespacedCall {
+    match &expr.kind {
+        ExprKind::NamespacedCall {
             namespace,
             name,
             args,
             ..
         } if namespace == "std::str" && name == "format" => {
             args.first()
-                .is_some_and(|fmt| matches!(fmt, Expr::StringLiteral(s) if s == "{:06}"))
+                .is_some_and(|fmt| matches!(&fmt.kind, ExprKind::StringLiteral(s) if s == "{:06}"))
                 || args.iter().any(std_format_pad6_used_in_expr)
         }
-        Expr::BinOp(l, _, r) => std_format_pad6_used_in_expr(l) || std_format_pad6_used_in_expr(r),
-        Expr::UnaryOp(_, e) | Expr::FieldAccess(e, _) | Expr::Cast(e, _) | Expr::Some(e) => {
+        ExprKind::BinOp(l, _, r) => std_format_pad6_used_in_expr(l) || std_format_pad6_used_in_expr(r),
+        ExprKind::UnaryOp(_, e) | ExprKind::FieldAccess(e, _) | ExprKind::Cast(e, _) | ExprKind::Some(e) => {
             std_format_pad6_used_in_expr(e)
         }
-        Expr::Index(b, k) => std_format_pad6_used_in_expr(b) || std_format_pad6_used_in_expr(k),
-        Expr::MethodCall(b, _, args) => {
+        ExprKind::Index(b, k) => std_format_pad6_used_in_expr(b) || std_format_pad6_used_in_expr(k),
+        ExprKind::MethodCall(b, _, args) => {
             std_format_pad6_used_in_expr(b) || args.iter().any(std_format_pad6_used_in_expr)
         }
-        Expr::If(c, t, e) => {
+        ExprKind::If(c, t, e) => {
             std_format_pad6_used_in_expr(c)
                 || std_format_pad6_used_in_expr(t)
                 || e.as_ref()
                     .map_or(false, |x| std_format_pad6_used_in_expr(x))
         }
-        Expr::Let(_, v, b) | Expr::For(_, v, b) => {
+        ExprKind::Let(_, v, b) | ExprKind::For(_, v, b) => {
             std_format_pad6_used_in_expr(v) || std_format_pad6_used_in_expr(b)
         }
-        Expr::Match(s, arms) => {
+        ExprKind::Match(s, arms) => {
             std_format_pad6_used_in_expr(s)
                 || arms.iter().any(|a| std_format_pad6_used_in_expr(&a.body))
         }
-        Expr::Tuple(items) | Expr::ArrayLit(items) | Expr::Block(items) => {
+        ExprKind::Tuple(items) | ExprKind::ArrayLit(items) | ExprKind::Block(items) => {
             items.iter().any(std_format_pad6_used_in_expr)
         }
-        Expr::RecordConstruct(_, fields) | Expr::RecordUpdate(_, fields) => {
+        ExprKind::RecordConstruct(_, fields) | ExprKind::RecordUpdate(_, fields) => {
             fields.iter().any(|(_, v)| std_format_pad6_used_in_expr(v))
         }
-        Expr::Range(a, b) => std_format_pad6_used_in_expr(a) || std_format_pad6_used_in_expr(b),
-        Expr::Closure(_, body) => std_format_pad6_used_in_expr(body),
-        Expr::MacroRef(_, args) | Expr::EnumVariantWithData(_, _, args) => {
+        ExprKind::Range(a, b) => std_format_pad6_used_in_expr(a) || std_format_pad6_used_in_expr(b),
+        ExprKind::Closure(_, body) => std_format_pad6_used_in_expr(body),
+        ExprKind::MacroRef(_, args) | ExprKind::EnumVariantWithData(_, _, args) => {
             args.iter().any(std_format_pad6_used_in_expr)
         }
-        Expr::FnCall(_, args) => args.iter().any(std_format_pad6_used_in_expr),
+        ExprKind::FnCall(_, args) => args.iter().any(std_format_pad6_used_in_expr),
         _ => false,
     }
 }
@@ -840,6 +674,7 @@ fn std_format_pad6_used_in_action(action: &RouteAction) -> bool {
                 .map_or(false, |e| std_format_pad6_used_in_expr(e))
                 || constructor_args.iter().any(std_format_pad6_used_in_expr)
         }
+        RouteAction::OnRevert { action, throw } => std_format_pad6_used_in_action(action) || std_format_pad6_used_in_action(throw),
         RouteAction::Rescue { action, .. } => std_format_pad6_used_in_action(action),
         RouteAction::CallRoute { args, .. }
         | RouteAction::Emit { args, .. }
@@ -884,6 +719,7 @@ fn gen_std_ns_evm_helpers(program: &Program) -> String {
     }
     if std_ns_call_used_in_program(program, "std::str", "format") {
         out.push_str(CAM_STD_ITOA_HELPER);
+        out.push_str(CAM_STD_FMT_HELPER);
         if std_format_pad6_used_in_program(program) {
             out.push_str(CAM_STD_FORMAT_PAD6_HELPER);
         }
@@ -893,39 +729,39 @@ fn gen_std_ns_evm_helpers(program: &Program) -> String {
 
 /// True when any `.<method>(...)` call appears in the program AST.
 fn method_used_in_expr(expr: &Expr, method: &str) -> bool {
-    match expr {
-        Expr::MethodCall(b, m, args) => {
+    match &expr.kind {
+        ExprKind::MethodCall(b, m, args) => {
             m == method
                 || method_used_in_expr(b, method)
                 || args.iter().any(|a| method_used_in_expr(a, method))
         }
-        Expr::FnCall(_, args) | Expr::NamespacedCall { args, .. } => {
+        ExprKind::FnCall(_, args) | ExprKind::NamespacedCall { args, .. } => {
             args.iter().any(|a| method_used_in_expr(a, method))
         }
-        Expr::BinOp(l, _, r) => method_used_in_expr(l, method) || method_used_in_expr(r, method),
-        Expr::UnaryOp(_, e) | Expr::FieldAccess(e, _) | Expr::Cast(e, _) | Expr::Some(e) => {
+        ExprKind::BinOp(l, _, r) => method_used_in_expr(l, method) || method_used_in_expr(r, method),
+        ExprKind::UnaryOp(_, e) | ExprKind::FieldAccess(e, _) | ExprKind::Cast(e, _) | ExprKind::Some(e) => {
             method_used_in_expr(e, method)
         }
-        Expr::Index(b, k) => method_used_in_expr(b, method) || method_used_in_expr(k, method),
-        Expr::If(c, t, e) => {
+        ExprKind::Index(b, k) => method_used_in_expr(b, method) || method_used_in_expr(k, method),
+        ExprKind::If(c, t, e) => {
             method_used_in_expr(c, method)
                 || method_used_in_expr(t, method)
                 || e.as_ref().map_or(false, |x| method_used_in_expr(x, method))
         }
-        Expr::Let(_, v, b) => method_used_in_expr(v, method) || method_used_in_expr(b, method),
-        Expr::Match(s, arms) => {
+        ExprKind::Let(_, v, b) => method_used_in_expr(v, method) || method_used_in_expr(b, method),
+        ExprKind::Match(s, arms) => {
             method_used_in_expr(s, method)
                 || arms.iter().any(|a| method_used_in_expr(&a.body, method))
         }
-        Expr::Tuple(items) | Expr::Block(items) => {
+        ExprKind::Tuple(items) | ExprKind::Block(items) => {
             items.iter().any(|i| method_used_in_expr(i, method))
         }
-        Expr::RecordConstruct(_, fields) | Expr::RecordUpdate(_, fields) => {
+        ExprKind::RecordConstruct(_, fields) | ExprKind::RecordUpdate(_, fields) => {
             fields.iter().any(|(_, v)| method_used_in_expr(v, method))
         }
-        Expr::Range(a, b) => method_used_in_expr(a, method) || method_used_in_expr(b, method),
-        Expr::Closure(_, body) => method_used_in_expr(body, method),
-        Expr::MacroRef(_, args) | Expr::EnumVariantWithData(_, _, args) => {
+        ExprKind::Range(a, b) => method_used_in_expr(a, method) || method_used_in_expr(b, method),
+        ExprKind::Closure(_, body) => method_used_in_expr(body, method),
+        ExprKind::MacroRef(_, args) | ExprKind::EnumVariantWithData(_, _, args) => {
             args.iter().any(|a| method_used_in_expr(a, method))
         }
         _ => false,
@@ -985,6 +821,7 @@ fn method_used_in_action(action: &RouteAction, method: &str) -> bool {
                     .iter()
                     .any(|a| method_used_in_expr(a, method))
         }
+        RouteAction::OnRevert { action, throw } => method_used_in_action(action, method) || method_used_in_action(throw, method),
         RouteAction::Rescue { action, .. } => method_used_in_action(action, method),
         RouteAction::For { iter, body, .. } => {
             method_used_in_expr(iter, method)
@@ -1034,21 +871,32 @@ fn method_used_in_program(program: &Program, method: &str) -> bool {
     false
 }
 
-/// Byte-scan `String.split` + atoi/itoa for COBOL/CSV pure helpers
-/// (T-EVM-LCC-001 / T-EVM-LCC-002).
-#[allow(dead_code)] // reserved; parse helpers currently use radix scanners instead
-const CAM_STD_ATOI_HELPER: &str = r#"function _cam_atoi(string memory s) pure returns (int256) {
+/// `std::str::format` placeholders, as in Rust: an integer (magnitude `n`)
+/// right-aligned to `width` with spaces or zero-padded after the sign; a
+/// string left-aligned to `width` characters (UTF-8 scalar values).
+const CAM_STD_FMT_HELPER: &str = r#"function _cam_fmt_dec(uint256 n, bool neg, uint256 width, bool zero) pure returns (string memory) {
+    uint256 len = 1;
+    for (uint256 t = n / 10; t > 0; t /= 10) { ++len; }
+    uint256 used = neg ? len + 1 : len;
+    uint256 total = used < width ? width : used;
+    uint256 pad = total - used;
+    bytes memory out = new bytes(total);
+    for (uint256 i = 0; i < total; ++i) { out[i] = (zero || i >= pad) ? bytes1("0") : bytes1(" "); }
+    if (neg) out[zero ? 0 : pad] = "-";
+    for (uint256 i = total; n > 0; n /= 10) { --i; out[i] = bytes1(uint8(48 + n % 10)); }
+    return string(out);
+}
+function _cam_fmt_int(int256 v, uint256 width, bool zero) pure returns (string memory) {
+    return v < 0 ? _cam_fmt_dec(uint256(-(v + 1)) + 1, true, width, zero) : _cam_fmt_dec(uint256(v), false, width, zero);
+}
+function _cam_fmt_str(string memory s, uint256 width) pure returns (string memory) {
     bytes memory b = bytes(s);
-    int256 sign = 1;
-    uint256 i = 0;
-    if (b.length > 0 && b[0] == "-") { sign = -1; i = 1; }
-    int256 n = 0;
-    for (; i < b.length; ++i) {
-        uint8 c = uint8(b[i]);
-        if (c < 48 || c > 57) break;
-        n = n * 10 + int256(uint256(c - 48));
-    }
-    return n * sign;
+    uint256 chars = 0;
+    for (uint256 i = 0; i < b.length; ++i) { if (uint8(b[i]) & 0xC0 != 0x80) ++chars; }
+    if (chars >= width) return s;
+    bytes memory pad = new bytes(width - chars);
+    for (uint256 i = 0; i < pad.length; ++i) { pad[i] = " "; }
+    return string.concat(s, string(pad));
 }
 "#;
 
@@ -1074,11 +922,15 @@ const CAM_STD_ITOA_HELPER: &str = r#"function _cam_itoa(int256 v) pure returns (
 "#;
 
 // Port of `cambrian-core` `u512_mul` + `u512_div_by_u256` (`cam_muldiv`):
-// 128-bit limbs, restoring division. `a==0 || b==0` returns 0 even when
-// `z==0`; otherwise a zero divisor or a quotient that does not fit `uint256`
-// reverts. Named `_cam_muldiv` so it cannot collide with a user `pure fn muldiv`.
+// 128-bit limbs, restoring division. A zero divisor panics `0x12` (even when
+// `a` or `b` is zero), a quotient that does not fit `uint256` panics `0x11`.
+// Named `_cam_muldiv` so it cannot collide with a user `pure fn muldiv`.
 const CAM_STD_MULDIV_WIDE_HELPER: &str = r#"// floor(a * b / z) with a 512-bit intermediate (docs/STDLIB.md).
 function _cam_muldiv(uint256 a, uint256 b, uint256 z) pure returns (uint256) {
+    if (z == 0) {
+        // Division by zero, even when a multiplicand is zero.
+        assembly ("memory-safe") { mstore(0, 0x4e487b71) mstore(0x20, 0x12) revert(0x1c, 0x24) }
+    }
     if (a == 0 || b == 0) return 0;
     (uint256 n_hi, uint256 n_lo) = _cam_u512_mul(a, b);
     return _cam_u512_div_u256(n_hi, n_lo, z);
@@ -1115,6 +967,10 @@ function _cam_u512_mul_hi(uint256 a0, uint256 a1, uint256 b0, uint256 b1, uint25
 }
 function _cam_u512_div_u256(uint256 n_hi, uint256 n_lo, uint256 d) pure returns (uint256 quot) {
     if (n_hi == 0) return n_lo / d;
+    if (n_hi >= d) {
+        // The quotient needs more than 256 bits.
+        assembly ("memory-safe") { mstore(0, 0x4e487b71) mstore(0x20, 0x11) revert(0x1c, 0x24) }
+    }
     uint256 n_lz = _cam_clz(n_hi);
     uint256 d_lz = _cam_clz(d);
     if (n_lz > d_lz + 256) return 0;
@@ -1124,7 +980,6 @@ function _cam_u512_div_u256(uint256 n_hi, uint256 n_lo, uint256 d) pure returns 
         (uint256 dsh_hi, uint256 dsh_lo) = _cam_u512_shl_u256(d, i);
         if (_cam_u512_gte(n_hi, n_lo, dsh_hi, dsh_lo)) {
             (n_hi, n_lo) = _cam_u512_sub(n_hi, n_lo, dsh_hi, dsh_lo);
-            require(i < 256, "wide_muldiv result exceeds U256::MAX");
             quot += uint256(1) << i;
         }
     }
@@ -1180,18 +1035,19 @@ function _cam_sign(int256 x) pure returns (int256) {
 "#;
 
 const CAM_STD_POW_HELPER: &str = r#"function _cam_pow(uint256 base, uint256 exp) pure returns (uint256) {
-    if (exp == 0) return 1;
     uint256 result = 1;
     while (exp > 0) {
         if (exp % 2 == 1) result = result * base;
-        base = base * base;
         exp /= 2;
+        // No square after the last bit: it may overflow without being used.
+        if (exp > 0) base = base * base;
     }
     return result;
 }
 "#;
 
 const CAM_STD_MODPOW2_HELPER: &str = r#"function _cam_modpow2(uint256 x, uint256 n) pure returns (uint256) {
+    if (n >= 256) return x;
     return x & ((uint256(1) << n) - 1);
 }
 "#;

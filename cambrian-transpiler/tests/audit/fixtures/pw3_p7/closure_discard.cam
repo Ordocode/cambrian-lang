@@ -1,0 +1,15 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// An explicit wildcard removes the unrelated unused-binding error, not E07.
+entity ClosureAdmit {
+    routes {
+        #[factory_only]
+        constructor() => []
+        run() -> u64 => [
+            let _ = |x| *x + 1;
+            return(0)
+        ]
+    }
+    m_x: u64 { in constructor() => 0 }
+}

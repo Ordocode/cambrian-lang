@@ -193,7 +193,7 @@ pub struct Program {
     pub properties: Vec<PropertyDecl>,
     /// Derived (and, historically, source) fuzz/property test
     /// declarations. After the desugaring pass these are the lowered
-    /// instances of `properties`. Consumed by the Rust/EVM/revm/cargo-fuzz
+    /// instances of `properties`. Consumed by the Rust/EVM/cargo-fuzz
     /// backends.
     pub fuzz_tests: Vec<FuzzDecl>,
     pub invariants: Vec<InvariantDecl>,
@@ -653,6 +653,16 @@ pub enum RouteAction {
         tag: String,
         action: Box<RouteAction>,
     },
+    /// `<typed send> on revert throw …` (plan `typed-call-failure-remap`): when
+    /// the call itself fails (the callee reverts, funding fails, the target
+    /// has no code, or the reply does not decode), the route aborts with
+    /// `throw` instead of the callee's error. `action` is a typed
+    /// `RouteAction::Send` or `RouteAction::VarCall`; `throw` is a
+    /// `RouteAction::Throw` or `RouteAction::ThrowCustom`.
+    OnRevert {
+        action: Box<RouteAction>,
+        throw: Box<RouteAction>,
+    },
     /// `throw N` — revert transaction with error code N
     Throw { error_code: u32 },
     /// Phase EVM-P0-D: `throw CustomErr(args);` — revert with a
@@ -748,8 +758,113 @@ pub enum Type {
 // Expressions
 // ---------------------------------------------------------------------------
 
+/// Identity of one expression node. Ids are minted once per node (by the
+/// parser, or by the rewrite that synthesises the node) and survive clones;
+/// facts about an expression are keyed by its id, never by its address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ExprId(u32);
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ExprNode {
+    span: Option<Span>,
+    origin: Option<ExprId>,
+}
+
+thread_local! {
+    static EXPR_NODES: RefCell<Vec<ExprNode>> = const { RefCell::new(Vec::new()) };
+}
+
+impl ExprId {
+    fn mint(node: ExprNode) -> Self {
+        EXPR_NODES.with(|t| {
+            let mut t = t.borrow_mut();
+            let id = u32::try_from(t.len()).expect("expression id space exhausted");
+            t.push(node);
+            ExprId(id)
+        })
+    }
+
+    fn node(self) -> ExprNode {
+        EXPR_NODES.with(|t| t.borrow().get(self.0 as usize).copied().unwrap_or_default())
+    }
+
+    pub fn index(self) -> u32 {
+        self.0
+    }
+
+    /// A fresh id for a node synthesised from `origin` outside the AST.
+    pub fn derived_from(origin: ExprId) -> Self {
+        Self::mint(ExprNode { span: None, origin: Some(origin) })
+    }
+
+    /// Source span of this node or, for a synthesised node, of the nearest
+    /// node it was derived from that has one.
+    pub fn span(self) -> Option<Span> {
+        let mut id = self;
+        loop {
+            let node = id.node();
+            if node.span.is_some() {
+                return node.span;
+            }
+            id = node.origin?;
+        }
+    }
+
+    /// The node this one was synthesised from, if any.
+    pub fn origin(self) -> Option<ExprId> {
+        self.node().origin
+    }
+}
+
+/// An expression node. Equality and `Debug` look at `kind` only, so
+/// structural comparisons and dumps do not depend on node identity.
+#[derive(Clone)]
+pub struct Expr {
+    pub id: ExprId,
+    pub kind: ExprKind,
+}
+
+impl Expr {
+    /// A node with no source position (tests, codegen helpers).
+    pub fn new(kind: ExprKind) -> Self {
+        Expr { id: ExprId::mint(ExprNode::default()), kind }
+    }
+
+    /// A parsed node covering `span`.
+    pub fn at(kind: ExprKind, span: Span) -> Self {
+        Expr { id: ExprId::mint(ExprNode { span: Some(span), origin: None }), kind }
+    }
+
+    /// A node synthesised by a rewrite of `origin`.
+    pub fn derived(kind: ExprKind, origin: &Expr) -> Self {
+        Expr { id: ExprId::mint(ExprNode { span: None, origin: Some(origin.id) }), kind }
+    }
+
+    pub fn span(&self) -> Option<Span> {
+        self.id.span()
+    }
+}
+
+impl From<ExprKind> for Expr {
+    fn from(kind: ExprKind) -> Self {
+        Expr::new(kind)
+    }
+}
+
+impl PartialEq for Expr {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind
+    }
+}
+
+impl std::fmt::Debug for Expr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.kind.fmt(f)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
-pub enum Expr {
+pub enum ExprKind {
     /// Decimal (`42`), hex (`0xFF`), or binary (`0b1010`) — canonical `U256` value.
     IntLiteral(U256),
     /// String literal: `"hello"`
@@ -922,9 +1037,9 @@ pub fn normalize_type(ty: &Type) -> Type {
     }
 }
 
-/// Rewrite `U256::MAX` / `uint256::ZERO` style enum paths to [`Expr::IntLiteral`].
+/// Rewrite `U256::MAX` / `uint256::ZERO` style enum paths to [`ExprKind::IntLiteral`].
 fn desugar_primitive_type_literal(expr: &mut Expr) {
-    if let Expr::EnumVariant(ty, name) = expr {
+    if let ExprKind::EnumVariant(ty, name) = &mut expr.kind {
         let value = match (ty.as_str(), name.as_str()) {
             ("U256" | "uint256", "MAX") => Some(U256::MAX),
             ("U256" | "uint256", "ZERO") => Some(U256::ZERO),
@@ -932,12 +1047,43 @@ fn desugar_primitive_type_literal(expr: &mut Expr) {
             _ => None,
         };
         if let Some(v) = value {
-            *expr = Expr::IntLiteral(v);
+            *expr = Expr::new(ExprKind::IntLiteral(v));
         }
     }
 }
 
 /// Bottom-up rewrite of every expression subtree in `program`.
+/// Drops `x as Address<I>` (C37) from specification declarations. The cast
+/// keeps the address, and the legacy Lean spec printers recognise a peer only
+/// as a bare name; 6e-4 prints Lean specifications from the checked IR instead.
+pub fn erase_spec_address_casts(program: &mut Program) {
+    fn erase(e: &mut Expr) {
+        map_expr(e, &mut |x: &mut Expr| {
+            if let ExprKind::Cast(inner, Type::TypedAddress(_)) = &x.kind {
+                *x = (**inner).clone();
+            }
+        });
+    }
+    let entities = std::mem::take(&mut program.entities);
+    let pure_fns = std::mem::take(&mut program.pure_fns);
+    let libraries = std::mem::take(&mut program.libraries);
+    map_program_exprs(program, |x| {
+        if let ExprKind::Cast(inner, Type::TypedAddress(_)) = &x.kind {
+            *x = (**inner).clone();
+        }
+    });
+    for inv in &mut program.invariants {
+        for inst in &mut inv.instances {
+            inst.init.iter_mut().for_each(|(_, v)| erase(v));
+        }
+        inv.constructions.iter_mut().flatten().for_each(erase);
+        inv.exclude_senders.iter_mut().for_each(erase);
+    }
+    program.entities = entities;
+    program.pure_fns = pure_fns;
+    program.libraries = libraries;
+}
+
 pub fn map_program_exprs(program: &mut Program, mut f: impl FnMut(&mut Expr)) {
     for fun in &mut program.pure_fns {
         map_expr(&mut fun.body, &mut f);
@@ -1045,7 +1191,7 @@ pub fn map_program_exprs(program: &mut Program, mut f: impl FnMut(&mut Expr)) {
     }
 }
 
-fn map_route_body(body: &mut RouteBody, f: &mut impl FnMut(&mut Expr)) {
+pub(crate) fn map_route_body(body: &mut RouteBody, f: &mut impl FnMut(&mut Expr)) {
     match body {
         RouteBody::Unphased(actions) => {
             for a in actions {
@@ -1118,6 +1264,10 @@ fn map_route_action(action: &mut RouteAction, f: &mut impl FnMut(&mut Expr)) {
             }
         }
         RouteAction::Rescue { action, .. } => map_route_action(action, f),
+        RouteAction::OnRevert { action, throw } => {
+            map_route_action(action, f);
+            map_route_action(throw, f);
+        }
         RouteAction::Throw { .. } => {}
         RouteAction::ThrowCustom { args, .. } => {
             for a in args {
@@ -1183,7 +1333,15 @@ fn map_test_step(step: &mut TestStep, f: &mut impl FnMut(&mut Expr)) {
                 map_expr(v, f);
             }
         }
-        TestStep::ExpectThrow { .. } => {}
+        TestStep::ExpectThrow { target } => match target {
+            ExpectThrowRef::Custom { args, .. } => {
+                for a in args {
+                    map_expr(a, f);
+                }
+            }
+            ExpectThrowRef::Panic(code) => map_expr(code, f),
+            ExpectThrowRef::Numeric(_) | ExpectThrowRef::Platform(_) => {}
+        },
         TestStep::ExpectReturn { value, .. } => map_expr(value, f),
         TestStep::ExpectReturnTuple { values, .. } => {
             for v in values {
@@ -1233,7 +1391,10 @@ fn map_test_effect(effect: &mut TestEffect, f: &mut impl FnMut(&mut Expr)) {
                 map_expr(opts, f);
             }
         }
-        TestEffect::Deploy { send_options, .. } => {
+        TestEffect::Deploy { args, send_options, .. } => {
+            for a in args {
+                map_expr(a, f);
+            }
             if let Some(opts) = send_options {
                 map_expr(opts, f);
             }
@@ -1247,88 +1408,88 @@ fn map_test_effect(effect: &mut TestEffect, f: &mut impl FnMut(&mut Expr)) {
 }
 
 pub fn map_expr(expr: &mut Expr, f: &mut impl FnMut(&mut Expr)) {
-    match expr {
-        Expr::BinOp(l, _, r) => {
+    match &mut expr.kind {
+        ExprKind::BinOp(l, _, r) => {
             map_expr(l, f);
             map_expr(r, f);
         }
-        Expr::UnaryOp(_, inner) => map_expr(inner, f),
-        Expr::FieldAccess(inner, _) => map_expr(inner, f),
-        Expr::Index(inner, idx) => {
+        ExprKind::UnaryOp(_, inner) => map_expr(inner, f),
+        ExprKind::FieldAccess(inner, _) => map_expr(inner, f),
+        ExprKind::Index(inner, idx) => {
             map_expr(inner, f);
             map_expr(idx, f);
         }
-        Expr::MethodCall(inner, _, args) => {
+        ExprKind::MethodCall(inner, _, args) => {
             map_expr(inner, f);
             for a in args {
                 map_expr(a, f);
             }
         }
-        Expr::FnCall(_, args) => {
+        ExprKind::FnCall(_, args) => {
             for a in args {
                 map_expr(a, f);
             }
         }
-        Expr::If(cond, then_e, else_e) => {
+        ExprKind::If(cond, then_e, else_e) => {
             map_expr(cond, f);
             map_expr(then_e, f);
             if let Some(e) = else_e {
                 map_expr(e, f);
             }
         }
-        Expr::Let(_, val, body) => {
+        ExprKind::Let(_, val, body) => {
             map_expr(val, f);
             map_expr(body, f);
         }
-        Expr::Block(items) => {
+        ExprKind::Block(items) => {
             for e in items {
                 map_expr(e, f);
             }
         }
-        Expr::RecordConstruct(_, fields) => {
+        ExprKind::RecordConstruct(_, fields) => {
             for (_, v) in fields {
                 map_expr(v, f);
             }
         }
-        Expr::RecordUpdate(inner, fields) => {
+        ExprKind::RecordUpdate(inner, fields) => {
             map_expr(inner, f);
             for (_, v) in fields {
                 map_expr(v, f);
             }
         }
-        Expr::Closure(_, body) => map_expr(body, f),
-        Expr::Cast(inner, _) => map_expr(inner, f),
-        Expr::Tuple(items) => {
+        ExprKind::Closure(_, body) => map_expr(body, f),
+        ExprKind::Cast(inner, _) => map_expr(inner, f),
+        ExprKind::Tuple(items) => {
             for e in items {
                 map_expr(e, f);
             }
         }
-        Expr::Match(inner, arms) => {
+        ExprKind::Match(inner, arms) => {
             map_expr(inner, f);
             for arm in arms {
                 map_expr(&mut arm.body, f);
             }
         }
-        Expr::EnumVariantWithData(_, _, args) => {
+        ExprKind::EnumVariantWithData(_, _, args) => {
             for a in args {
                 map_expr(a, f);
             }
         }
-        Expr::Some(inner) => map_expr(inner, f),
-        Expr::Range(lo, hi) => {
+        ExprKind::Some(inner) => map_expr(inner, f),
+        ExprKind::Range(lo, hi) => {
             map_expr(lo, f);
             map_expr(hi, f);
         }
-        Expr::For(_, iter, body) => {
+        ExprKind::For(_, iter, body) => {
             map_expr(iter, f);
             map_expr(body, f);
         }
-        Expr::NamespacedCall { args, .. } => {
+        ExprKind::NamespacedCall { args, .. } => {
             for a in args {
                 map_expr(a, f);
             }
         }
-        Expr::AddressOf { args, with_params, .. } => {
+        ExprKind::AddressOf { args, with_params, .. } => {
             for a in args {
                 map_expr(a, f);
             }
@@ -1336,13 +1497,13 @@ pub fn map_expr(expr: &mut Expr, f: &mut impl FnMut(&mut Expr)) {
                 map_expr(v, f);
             }
         }
-        Expr::Encode { value, .. } => map_expr(value, f),
-        Expr::ArrayLit(items) => {
+        ExprKind::Encode { value, .. } => map_expr(value, f),
+        ExprKind::ArrayLit(items) => {
             for e in items {
                 map_expr(e, f);
             }
         }
-        Expr::MacroRef(_, args) => {
+        ExprKind::MacroRef(_, args) => {
             for a in args {
                 map_expr(a, f);
             }
@@ -1442,6 +1603,135 @@ pub fn normalize_program_types(program: &mut Program) {
     }
     for ud in &mut program.using_decls {
         ud.target_type = normalize_type(&ud.target_type);
+    }
+    fn normalize_signals(events: &mut [EventDecl], errors: &mut [ErrorDecl]) {
+        for ev in events {
+            for p in &mut ev.params {
+                p.ty = normalize_type(&p.ty);
+            }
+        }
+        for er in errors {
+            normalize_params(&mut er.params);
+        }
+    }
+    normalize_signals(&mut program.events, &mut program.errors);
+    for entity in &mut program.entities {
+        normalize_signals(&mut entity.events, &mut entity.errors);
+    }
+    // Specification parameters and typed `let`s (`Address<E>` is a typed
+    // address there as everywhere else).
+    fn normalize_params(params: &mut [Param]) {
+        for p in params {
+            p.ty = normalize_type(&p.ty);
+        }
+    }
+    fn normalize_lets(body: &mut [TestStep]) {
+        for step in body {
+            if let TestStep::Let { ty: Some(ty), .. } = step {
+                *ty = normalize_type(ty);
+            }
+        }
+    }
+    for t in &mut program.tests {
+        normalize_lets(&mut t.body);
+    }
+    for f in &mut program.fuzz_tests {
+        normalize_params(&mut f.params);
+        normalize_lets(&mut f.body);
+    }
+    for p in &mut program.properties {
+        normalize_params(&mut p.params);
+        normalize_lets(&mut p.body);
+    }
+    for inv in &mut program.invariants {
+        for a in &mut inv.actions {
+            normalize_params(&mut a.params);
+            normalize_lets(&mut a.body);
+        }
+        for q in &mut inv.derived {
+            normalize_params(&mut q.params);
+            q.return_type = normalize_type(&q.return_type);
+            normalize_lets(&mut q.body);
+        }
+    }
+    expand_map_aliases(program);
+    // `m.cam_get(k)` is the method spelling of `m[k]`.
+    map_program_exprs(program, |x| {
+        if let ExprKind::MethodCall(recv, name, args) = &x.kind {
+            if name == "cam_get" && args.len() == 1 {
+                x.kind = ExprKind::Index(recv.clone(), Box::new(args[0].clone()));
+            }
+        }
+    });
+    crate::desugar::bind_pin_lets(program);
+    crate::match_arms::resolve_bare_variant_arms(program);
+}
+
+/// `type Book = HashMap<K, V>`: a member or `pure fn` parameter typed `Book` is
+/// the map itself. Storage maps are classified by their written type (no
+/// Solidity type can name a mapping), so an alias naming a map is replaced by
+/// the map; other aliases stay as written.
+fn expand_map_aliases(program: &mut Program) {
+    fn mentions_map(ty: &Type) -> bool {
+        match ty {
+            Type::Generic(name, params) => name == "HashMap" || params.iter().any(mentions_map),
+            Type::Tuple(parts) => parts.iter().any(mentions_map),
+            Type::Simple(_) | Type::TypedAddress(_) => false,
+        }
+    }
+    // `scopes[0]` is the innermost; an alias's target resolves in the scope
+    // that declares it and the outer ones (an entity's `type Ledger = bool`
+    // does not change what a program alias naming `Ledger` means).
+    fn expand(ty: &Type, scopes: &[&[TypeAlias]], depth: usize) -> Type {
+        if depth > 64 {
+            return ty.clone();
+        }
+        match ty {
+            Type::Simple(name) => {
+                let found = scopes
+                    .iter()
+                    .enumerate()
+                    .find_map(|(i, s)| s.iter().find(|a| a.name == *name).map(|a| (i, a)));
+                match found {
+                    Some((i, a)) => {
+                        let target = expand(&a.ty, &scopes[i..], depth + 1);
+                        if mentions_map(&target) {
+                            target
+                        } else {
+                            ty.clone()
+                        }
+                    }
+                    None => ty.clone(),
+                }
+            }
+            Type::Generic(name, params) => {
+                Type::Generic(name.clone(), params.iter().map(|p| expand(p, scopes, depth + 1)).collect())
+            }
+            Type::Tuple(parts) => Type::Tuple(parts.iter().map(|p| expand(p, scopes, depth + 1)).collect()),
+            Type::TypedAddress(_) => ty.clone(),
+        }
+    }
+    fn expand_fn(f: &mut PureFn, scopes: &[&[TypeAlias]]) {
+        f.return_type = expand(&f.return_type, scopes, 0);
+        for p in &mut f.params {
+            p.ty = expand(&p.ty, scopes, 0);
+        }
+    }
+    let program_aliases = program.type_aliases.clone();
+    for f in &mut program.pure_fns {
+        expand_fn(f, &[&program_aliases]);
+    }
+    for entity in &mut program.entities {
+        let local = entity.type_aliases.clone();
+        for m in &mut entity.members {
+            m.ty = expand(&m.ty, &[&local, &program_aliases], 0);
+        }
+    }
+    for lib in &mut program.libraries {
+        let local = lib.type_aliases.clone();
+        for f in &mut lib.pure_fns {
+            expand_fn(f, &[&local, &program_aliases]);
+        }
     }
 }
 
@@ -1832,6 +2122,8 @@ pub enum InvariantEmitPolicy {
 #[derive(Debug, Clone, PartialEq)]
 pub struct InvariantDecl {
     pub name: String,
+    /// Explicit constructor arguments. Keep duplicate clauses for validation.
+    pub constructions: Vec<Vec<Expr>>,
     pub instances: Vec<InvariantInstance>,
     pub skip_from: bool,
     pub senders: Vec<Expr>,
@@ -1909,6 +2201,11 @@ pub struct InvariantQuery {
 }
 
 impl InvariantDecl {
+    pub fn constructor_args(&self) -> Option<&[Expr]> {
+        assert!(self.constructions.len() <= 1, "I19: duplicate construct clauses");
+        self.constructions.first().map(Vec::as_slice)
+    }
+
     /// True when this invariant addresses a single, implicit `_self` instance
     /// (i.e. it was parsed in the single-entity surface form).
     pub fn is_single_entity(&self) -> bool {
@@ -1968,6 +2265,7 @@ pub struct InvariantAction {
 /// `action` and one `check`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum InvariantBodyItem {
+    Construct(Vec<Expr>),
     /// Single-entity `init { field: value, ... }` block (pins + forall spec).
     Init(Vec<(String, Expr)>, ForallSpec),
     /// Per-instance `init <inst> { field: value, ... }` clause used in the
@@ -2000,6 +2298,7 @@ pub enum InvariantBodyItem {
 /// from the surface form (single vs system).
 #[derive(Debug, Clone, Default)]
 pub struct InvariantBody {
+    pub constructions: Vec<Vec<Expr>>,
     pub init: Vec<(String, Expr)>,
     /// Single-entity `init { ... }` was present in the source (may be empty).
     pub init_specified: bool,
@@ -2030,6 +2329,7 @@ pub fn collect_invariant_body(items: Vec<InvariantBodyItem>) -> InvariantBody {
     let mut body = InvariantBody::default();
     for it in items {
         match it {
+            InvariantBodyItem::Construct(args) => body.constructions.push(args),
             InvariantBodyItem::Init(i, forall) => {
                 body.init = i;
                 body.init_forall = forall;
@@ -2174,6 +2474,7 @@ pub fn build_invariant_single(
     InvariantDecl {
         name,
         instances: vec![self_inst],
+        constructions: body.constructions,
         skip_from: false,
         senders: body.senders,
         deploy: body.deploy,
@@ -2233,6 +2534,7 @@ pub fn build_invariant_system_with_instances(
     InvariantDecl {
         name,
         instances,
+        constructions: body.constructions,
         skip_from: false,
         senders: body.senders,
         deploy: body.deploy,
@@ -2251,6 +2553,43 @@ pub fn build_invariant_system_with_instances(
         exclude_senders: body.exclude_senders,
         exclude_selectors: body.exclude_selectors,
         span,
+    }
+}
+
+/// `expect throw` target — user numeric code or platform SSOT name.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExpectThrowRef {
+    Numeric(u32),
+    Platform(String),
+    /// `expect throw Name(args)`: the exact custom error and its arguments.
+    Custom { name: String, args: Vec<Expr> },
+    /// `expect panic <code>`: a Solidity `Panic(uint256)` with this code.
+    Panic(Expr),
+}
+
+impl ExpectThrowRef {
+    /// Resolved numeric code for codegen / harness (`platform::` names mapped
+    /// via SSOT). Unknown platform names are rejected by V74 before codegen.
+    pub fn resolved_code(&self) -> u32 {
+        match self {
+            ExpectThrowRef::Numeric(c) => *c,
+            ExpectThrowRef::Platform(name) => crate::platform_throw::code_for_platform_name(name)
+                .unwrap_or_else(|| panic!("unknown `platform::{name}` must be rejected by V74")),
+            ExpectThrowRef::Custom { .. } | ExpectThrowRef::Panic(_) => {
+                panic!("typed revert assertions have no numeric code and must be rejected by T42")
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for ExpectThrowRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ExpectThrowRef::Numeric(c) => write!(f, "{c}"),
+            ExpectThrowRef::Platform(name) => write!(f, "platform::{name}"),
+            ExpectThrowRef::Custom { name, .. } => write!(f, "{name}(...)"),
+            ExpectThrowRef::Panic(_) => write!(f, "panic"),
+        }
     }
 }
 
@@ -2313,8 +2652,8 @@ pub enum TestStep {
     /// `expect state { m_field.sub[key]: value }` — with lens paths
     ExpectState { fields: Vec<(FieldPath, Expr)> },
 
-    /// `expect throw 100`
-    ExpectThrow { code: u32 },
+    /// `expect throw 100` or `expect throw platform::FactoryUnauthorized`
+    ExpectThrow { target: ExpectThrowRef },
 
     /// `expect return expr` — scalar return value
     ExpectReturn { value: Expr },
@@ -2358,7 +2697,7 @@ pub enum TestStep {
 
     /// `skip if <cond>;` — early-return-without-rejection inside an
     /// invariant action body. Lowers to `if (!cond) return;` on Foundry
-    /// handlers; no-op on revm / Acki Nacki backends.
+    /// handlers; no-op on Acki Nacki backends.
     SkipIf { cond: Expr },
 
     /// `advanceTime(<secs>);` — built-in action available inside
@@ -2373,7 +2712,7 @@ pub const EXPECT_RESULT_NAME: &str = "result";
 
 /// `Ident("result")` — the return value of the call an `expect` predicate follows.
 pub fn expect_result_expr() -> Expr {
-    Expr::Ident(EXPECT_RESULT_NAME.to_string())
+    Expr::new(ExprKind::Ident(EXPECT_RESULT_NAME.to_string()))
 }
 
 /// Apply a return-lens path to `root` (`result.field`, `result[i]`, `result.0`).
@@ -2381,9 +2720,9 @@ pub fn expr_from_field_path(root: Expr, path: &[PathSegment]) -> Expr {
     let mut e = root;
     for seg in path {
         e = match seg {
-            PathSegment::Field(name) => Expr::FieldAccess(Box::new(e), name.clone()),
-            PathSegment::TupleIndex(i) => Expr::FieldAccess(Box::new(e), i.to_string()),
-            PathSegment::Index(idx) => Expr::Index(Box::new(e), Box::new(idx.clone())),
+            PathSegment::Field(name) => Expr::new(ExprKind::FieldAccess(Box::new(e), name.clone())),
+            PathSegment::TupleIndex(i) => Expr::new(ExprKind::FieldAccess(Box::new(e), i.to_string())),
+            PathSegment::Index(idx) => Expr::new(ExprKind::Index(Box::new(e), Box::new(idx.clone()))),
         };
     }
     e
@@ -2400,22 +2739,32 @@ pub fn expect_pred_rel(
     ands: Vec<Expr>,
     ors: Vec<Expr>,
 ) -> TestStep {
-    let mut cond = Expr::BinOp(Box::new(lhs), op, Box::new(rhs));
+    let binop = |l: Expr, op: BinOp, r: Expr| {
+        let span = l.span().zip(r.span()).map(|(a, b)| Span { end: b.end, ..a });
+        let kind = ExprKind::BinOp(Box::new(l), op, Box::new(r));
+        match span {
+            Some(span) => Expr::at(kind, span),
+            None => Expr::new(kind),
+        }
+    };
+    let mut cond = binop(lhs, op, rhs);
     for rhs in ands {
-        cond = Expr::BinOp(Box::new(cond), BinOp::And, Box::new(rhs));
+        cond = binop(cond, BinOp::And, rhs);
     }
     for rhs in ors {
-        cond = Expr::BinOp(Box::new(cond), BinOp::Or, Box::new(rhs));
+        cond = binop(cond, BinOp::Or, rhs);
     }
     TestStep::ExpectPred { cond }
 }
 
 /// `expect return == E` is the same equality step as `expect return E`.
 pub fn expect_return_eq(value: Expr) -> TestStep {
-    match value {
-        Expr::Tuple(values) => TestStep::ExpectReturnTuple { values },
-        other => TestStep::ExpectReturn { value: other },
+    // The value keeps its parsed id, so diagnostics on it point at the source.
+    if !matches!(value.kind, ExprKind::Tuple(_)) {
+        return TestStep::ExpectReturn { value };
     }
+    let ExprKind::Tuple(values) = value.kind else { unreachable!() };
+    TestStep::ExpectReturnTuple { values }
 }
 
 /// True when `expr` contains an identifier `name` (not a field name).
@@ -2423,7 +2772,7 @@ pub fn expr_mentions_ident(expr: &Expr, name: &str) -> bool {
     let mut found = false;
     let mut cloned = expr.clone();
     map_expr(&mut cloned, &mut |node| {
-        if let Expr::Ident(n) = node {
+        if let ExprKind::Ident(n) = &mut node.kind {
             if n == name {
                 found = true;
             }
@@ -2435,7 +2784,7 @@ pub fn expr_mentions_ident(expr: &Expr, name: &str) -> bool {
 /// Rename identifier `from` to `to` everywhere in `expr`.
 pub fn rename_ident(expr: &mut Expr, from: &str, to: &str) {
     map_expr(expr, &mut |node| {
-        if let Expr::Ident(n) = node {
+        if let ExprKind::Ident(n) = &mut node.kind {
             if n == from {
                 *n = to.to_string();
             }
@@ -2461,9 +2810,11 @@ pub enum TestEffect {
         dest: Expr,
         send_options: Option<Expr>,
     },
-    /// `deploy Entity with { ... }`
+    /// `deploy Entity(args)`: the route deployed `Entity` with these
+    /// constructor arguments (identity values, then init-route arguments).
     Deploy {
         entity: String,
+        args: Vec<Expr>,
         send_options: Option<Expr>,
     },
     /// `rawReserve(value, flags)` — named platform effect
@@ -2473,38 +2824,88 @@ pub enum TestEffect {
 /// Parse error when an integer literal exceeds `U256::MAX`.
 pub const U256_LITERAL_OVERFLOW: &str = "integer literal exceeds U256::MAX";
 
-/// `IntLitVal` helper — returns a structured parse error instead of panicking.
-pub fn parse_int_literal_u256(lit: &str) -> Result<U256, &'static str> {
-    U256::from_decimal_str(lit).map_err(|_| U256_LITERAL_OVERFLOW)
+/// Error raised by a fallible grammar action. `span` holds the byte range of
+/// the offending source when the action can locate it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParseActionError {
+    pub message: &'static str,
+    pub span: Option<(usize, usize)>,
 }
 
-/// `HexLitVal` helper — 1–64 hex digits after `0x`.
-pub fn parse_hex_literal_u256(lit: &str) -> Result<U256, &'static str> {
-    U256::from_hex_digits(&lit[2..]).map_err(|_| U256_LITERAL_OVERFLOW)
-}
-
-/// `BinLitVal` helper — returns a structured parse error instead of panicking.
-pub fn parse_bin_literal_u256(lit: &str) -> Result<U256, &'static str> {
-    U256::from_binary_digits(lit).map_err(|_| U256_LITERAL_OVERFLOW)
-}
-
-/// Narrow a literal to `u128` when the AST slot still uses a primitive (throw codes, tuple indices).
-pub fn int_literal_to_u128(v: U256) -> Result<u128, &'static str> {
-    if v.fits_u128() {
-        Ok(v.lo)
-    } else {
-        Err(U256_LITERAL_OVERFLOW)
+impl ParseActionError {
+    pub fn at(message: &'static str, start: usize, end: usize) -> Self {
+        Self { message, span: Some((start, end)) }
     }
 }
 
-pub fn int_literal_to_u32(v: U256) -> Result<u32, &'static str> {
-    let n = int_literal_to_u128(v)?;
-    u32::try_from(n).map_err(|_| U256_LITERAL_OVERFLOW)
+impl From<&'static str> for ParseActionError {
+    fn from(message: &'static str) -> Self {
+        Self { message, span: None }
+    }
 }
 
-pub fn int_literal_to_usize(v: U256) -> Result<usize, &'static str> {
+impl std::fmt::Display for ParseActionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message)
+    }
+}
+
+/// `IntLitVal` helper — returns a structured parse error instead of panicking.
+pub fn parse_int_literal_u256(lit: &str) -> Result<U256, ParseActionError> {
+    U256::from_decimal_str(lit).map_err(|_| U256_LITERAL_OVERFLOW.into())
+}
+
+/// `HexLitVal` helper — 1–64 hex digits after `0x`.
+pub fn parse_hex_literal_u256(lit: &str) -> Result<U256, ParseActionError> {
+    U256::from_hex_digits(&lit[2..]).map_err(|_| U256_LITERAL_OVERFLOW.into())
+}
+
+/// `BinLitVal` helper — returns a structured parse error instead of panicking.
+pub fn parse_bin_literal_u256(lit: &str) -> Result<U256, ParseActionError> {
+    U256::from_binary_digits(lit).map_err(|_| U256_LITERAL_OVERFLOW.into())
+}
+
+/// Narrow a literal to `u128` when the AST slot still uses a primitive (throw codes, tuple indices).
+pub fn int_literal_to_u128(v: U256) -> Result<u128, ParseActionError> {
+    if v.fits_u128() {
+        Ok(v.lo)
+    } else {
+        Err(U256_LITERAL_OVERFLOW.into())
+    }
+}
+
+pub fn int_literal_to_u32(v: U256) -> Result<u32, ParseActionError> {
     let n = int_literal_to_u128(v)?;
-    usize::try_from(n).map_err(|_| U256_LITERAL_OVERFLOW)
+    u32::try_from(n).map_err(|_| U256_LITERAL_OVERFLOW.into())
+}
+
+pub fn int_literal_to_usize(v: U256) -> Result<usize, ParseActionError> {
+    let n = int_literal_to_u128(v)?;
+    usize::try_from(n).map_err(|_| U256_LITERAL_OVERFLOW.into())
+}
+
+pub const TEST_MAP_KEY_UNSUPPORTED: &str =
+    "test map keys must be integer literals or identifiers; bind a complex key to a `let` first";
+
+/// Test-map literals store each key as source text: an identifier or a
+/// decimal integer. Any other key is rejected at its own span.
+pub fn encode_test_map_key(key: Expr) -> Result<String, ParseActionError> {
+    match &key.kind {
+        ExprKind::Ident(name) => Ok(name.clone()),
+        ExprKind::IntLiteral(value) => Ok(value.to_display_decimal()),
+        _ => Err(match key.span() {
+            Some(span) => ParseActionError::at(TEST_MAP_KEY_UNSUPPORTED, span.start, span.end),
+            None => TEST_MAP_KEY_UNSUPPORTED.into(),
+        }),
+    }
+}
+
+/// Inverse of [`encode_test_map_key`], shared by every test-map consumer.
+pub fn decode_test_map_key(key: &str) -> Expr {
+    match U256::from_decimal_str(key) {
+        Ok(value) => Expr::new(ExprKind::IntLiteral(value)),
+        Err(_) => Expr::new(ExprKind::Ident(key.to_string())),
+    }
 }
 
 /// Canonical 64-nibble lowercase hex (no `0x` prefix).
@@ -2523,8 +2924,8 @@ pub fn u256_is_address_shaped(v: &U256) -> bool {
 }
 
 pub fn int_literal_as_u256(expr: &Expr) -> Option<U256> {
-    match expr {
-        Expr::IntLiteral(v) => Some(*v),
+    match &expr.kind {
+        ExprKind::IntLiteral(v) => Some(*v),
         _ => None,
     }
 }
@@ -2591,4 +2992,15 @@ pub fn parse_bytes_literal(s: &str) -> Vec<u8> {
         }
     }
     out
+}
+
+impl RouteAction {
+    /// `action`, wrapped in [`RouteAction::OnRevert`] when the source gave an
+    /// `on revert throw …` clause.
+    pub fn with_on_revert(action: RouteAction, throw: Option<RouteAction>) -> RouteAction {
+        match throw {
+            Some(throw) => RouteAction::OnRevert { action: Box::new(action), throw: Box::new(throw) },
+            None => action,
+        }
+    }
 }

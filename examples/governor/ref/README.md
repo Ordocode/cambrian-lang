@@ -11,6 +11,7 @@ to diff, audit, and re-run alongside the generated Cambrian output.
 
 ```
 ref/
+  LICENSE                     (MIT — OpenZeppelin Contracts v5.0.2)
   governor/
     Governor.sol              (OZ v5.0.2 contracts/governance/Governor.sol)
     TimelockController.sol    (OZ v5.0.2 contracts/governance/TimelockController.sol)
@@ -27,7 +28,7 @@ git clone https://github.com/OpenZeppelin/openzeppelin-contracts.git
 git checkout v5.0.2
 ```
 
-The vendored files are unmodified.
+The vendored files are unmodified, and `LICENSE` is the one of that release.
 
 ## Note
 

@@ -269,7 +269,7 @@ fn cells() -> Vec<ExprCell> {
         id: "T-LEAN-EX-008",
         hypothesis: "LEAN-EX-H1",
         program: map_exists_program(),
-        expect: Expect::Faithful(&["AddressMap.contains"]),
+        expect: Expect::Faithful(&["AddressMap.keyExists s.m_map k"]),
     });
 
     // ---- Match in let -----------------------------------------------------
@@ -293,7 +293,7 @@ fn cells() -> Vec<ExprCell> {
     v.push(ExprCell {
         id: "T-LEAN-EX-011",
         hypothesis: "LEAN-EX-H1",
-        program: program("", "now() -> u64 => [ let t = sys::timestamp; return(t) ]"),
+        program: program("", "now() -> U256 => [ let t = sys::timestamp; return(t) ]"),
         expect: Expect::Faithful(&["block.timestamp"]),
     });
 
@@ -322,7 +322,7 @@ fn cells() -> Vec<ExprCell> {
         id: "T-LEAN-EX-015",
         hypothesis: "LEAN-EX-H1",
         program: record_program(),
-        expect: Expect::Faithful(&["(s.m_pair).a"]),
+        expect: Expect::Faithful(&["(s₀.m_pair).a"]),
     });
     v.push(ExprCell {
         id: "T-LEAN-EX-016",
@@ -330,7 +330,7 @@ fn cells() -> Vec<ExprCell> {
         program: derived_program(),
         expect: Expect::FaithfulWithSpec {
             code: &[],
-            spec: &["def total", "≤ 1000"],
+            spec: &["def total", "≤ (1000"],
         },
     });
     v.push(ExprCell {
@@ -370,7 +370,9 @@ fn cells() -> Vec<ExprCell> {
         id: "T-STD-LEAN-EXPR-001a",
         hypothesis: "STD-H-PLAC-1",
         program: program("", "add(n: u64) -> u64 => [ let t = std::math::min(m_count, n); return(t) ]"),
-        expect: Expect::Faithful(&["s.m_count < n"]),
+        expect: Expect::Faithful(&[
+            "let __x := (Cambrian.castWidth 256 s₀.m_count); let __y := (Cambrian.castWidth 256 n); if __x < __y then __x else __y",
+        ]),
     });
     v.push(ExprCell {
         id: "T-STD-LEAN-EXPR-001b",
@@ -379,7 +381,9 @@ fn cells() -> Vec<ExprCell> {
             "m_total: u64 { in constructor() => 0 in add(n) => add: std::math::min(m_total, n) }",
             "add(n: u64) => [ add: [] ]",
         ),
-        expect: Expect::Faithful(&["s.m_total < n"]),
+        expect: Expect::Faithful(&[
+            "(Cambrian.castWidth 64 (let __x := (Cambrian.castWidth 256 s.m_total); let __y := (Cambrian.castWidth 256 n); if __x < __y then __x else __y))",
+        ]),
     });
 
     v
@@ -417,12 +421,19 @@ fn transpile(cell: &ExprCell) -> (PathBuf, String, String) {
     let cam = dir.join("input.cam");
     std::fs::write(&cam, &cell.program).expect("write cam");
     let out = dir.join("out");
+    // The oracles pin the BitVec lowering; single-file mode is `nat`.
+    let yaml = dir.join("project.yaml");
+    std::fs::write(
+        &yaml,
+        format!(
+            "name: cell\nsources: [input.cam]\noutput_dir: {}\ntarget: lean\nlean:\n  numerics: overflow-wrap\n",
+            out.display()
+        ),
+    )
+    .expect("write project.yaml");
     let result = Command::new(transpiler_bin())
-        .arg(&cam)
-        .arg("-o")
-        .arg(&out)
-        .arg("--target")
-        .arg("lean")
+        .arg("--project")
+        .arg(&yaml)
         .output()
         .expect("invoke transpiler");
     assert!(

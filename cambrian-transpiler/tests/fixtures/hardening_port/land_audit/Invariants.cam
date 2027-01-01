@@ -1,0 +1,49 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Land audit D (fbdb0b1d), owner ruling: a multi-entity invariant's Lean step
+// honours `skip if` and state-dependent `bound`s as its run condition, and
+// `assume` restricts the traces (`traceValid`), as single-entity invariants
+// and both Foundry handlers do. ProofsInvariants.lean observes them.
+entity LeftBox {
+    routes {
+        #[factory_only] constructor() => []
+        put(v: U256) => []
+    }
+    m_value: U256 { in put(v) => v }
+}
+entity RightBox {
+    routes {
+        #[factory_only] constructor() => []
+        ping() => []
+    }
+}
+invariant "skip system" for { a: LeftBox, b: RightBox } {
+    action a.put(v: U256) { skip if v > 0 }
+    action b.ping() {}
+    check a.m_value == 0
+}
+invariant "assume system" for { a: LeftBox, b: RightBox } {
+    action a.put(v: U256) { assume v != 1 }
+    action b.ping() {}
+    check a.m_value != 1
+}
+entity Cap {
+    routes {
+        #[factory_only] constructor() => []
+        raise(n: U256) => []
+    }
+    m_cap: U256 { in raise(n) => m_cap + n }
+}
+entity Pot {
+    routes {
+        #[factory_only] constructor() => []
+        put(v: U256) => []
+    }
+    m_value: U256 { in put(v) => v }
+}
+invariant "bounded" for { c: Cap, p: Pot } {
+    action c.raise(n: U256) { assume n <= 5 }
+    action p.put(v: U256) { bound v in 0..c.m_cap skip if v == 3 }
+    check p.m_value <= c.m_cap
+}

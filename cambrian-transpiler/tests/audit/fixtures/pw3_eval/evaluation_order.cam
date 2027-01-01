@@ -1,0 +1,110 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// P3d (C1): strict operands are evaluated left to right, each exactly once;
+// `&&` / `||` and branches are lazy. `checked(0)` panics 0x12 and
+// `checked_extra(1)` panics 0x11, so a call with both failing shows which
+// operand ran first. Routes cover the single-evaluation sites with fixed
+// types: send destinations and `take(n)` limits.
+
+pure fn checked(d: U256) -> U256 { 1 / d }
+pure fn checked_extra(e: u8) -> U256 { ((255 as u8) + e) as U256 }
+pure fn add_pair(a: U256, b: U256) -> U256 { a + b }
+
+record StrictPair { first: U256, second: U256 }
+enum StrictPayload { Pair(U256, U256) }
+
+pure fn p_binary(d: U256, e: u8) -> U256 { checked(d) + checked_extra(e) }
+pure fn p_call(d: U256, e: u8) -> U256 { add_pair(checked(d), checked_extra(e)) }
+pure fn p_record(d: U256, e: u8) -> U256 {
+    let p = StrictPair { first: checked(d), second: checked_extra(e) };
+    p.first + p.second
+}
+pure fn p_tuple(d: U256, e: u8) -> U256 { let (a, b) = (checked(d) + 0, checked_extra(e)); a + b }
+pure fn p_payload(d: U256, e: u8) -> U256 {
+    let v = StrictPayload::Pair(checked(d), checked_extra(e));
+    match v { StrictPayload::Pair(a, b) => a + b }
+}
+pure fn p_math(d: U256, e: u8) -> U256 { std::math::max(checked(d), checked_extra(e)) + 1 }
+pure fn p_nested(d: U256, e: u8) -> U256 { add_pair(checked(d) + checked_extra(e), 0) }
+pure fn p_lazy(flag: bool, e: u8) -> bool { !(flag && (add_pair(checked_extra(e), checked_extra(e)) > 0)) }
+pure fn p_lazy_or(flag: bool, e: u8) -> bool { flag || (add_pair(checked_extra(e), checked_extra(e)) > 0) }
+
+pure fn choose_destination(to: address, remaining: U256, cutoff: U256) -> address {
+    if remaining > cutoff { to } else { 0 as address }
+}
+
+entity StrictProbe {
+    routes {
+        #[factory_only]
+        constructor() => []
+        binary(d: U256, e: u8) -> U256 => [ return(p_binary(d, e)) ]
+        call_args(d: U256, e: u8) -> U256 => [ return(p_call(d, e)) ]
+        record_fields(d: U256, e: u8) -> U256 => [ return(p_record(d, e)) ]
+        tuple_slots(d: U256, e: u8) -> U256 => [ return(p_tuple(d, e)) ]
+        payload(d: U256, e: u8) -> U256 => [ return(p_payload(d, e)) ]
+        math(d: U256, e: u8) -> U256 => [ return(p_math(d, e) - 1) ]
+        nested(d: U256, e: u8) -> U256 => [ return(p_nested(d, e)) ]
+        lazy_and(flag: bool, e: u8) -> bool => [ return(p_lazy(flag, e)) ]
+        lazy_or(flag: bool, e: u8) -> bool => [ return(p_lazy_or(flag, e)) ]
+    }
+}
+
+entity DestinationProbe {
+    routes {
+        #[factory_only]
+        constructor() => []
+        pay(to: address, cutoff: U256) => [
+            ~> choose_destination(to, sys::gas_left, cutoff) with { value: 7 }
+        ]
+    }
+}
+
+entity Peer {
+    routes {
+        #[factory_only]
+        constructor() => []
+        echo(value: U256) -> U256 => [ return(value + msg::value) ]
+    }
+}
+
+entity CaptureOrder {
+    routes {
+        #[factory_only]
+        constructor() => []
+        plain(e: u8) -> U256 => [
+            var got = echo(checked_extra(e)) ~> Peer.address();
+            return(got)
+        ]
+        phased(e: u8) -> U256 => [
+            invoke: [ var got = echo(checked_extra(e)) ~> Peer.address(); ]
+            done: [ return(got) ]
+        ]
+        valued(e: u8, v: u8) -> U256 => [
+            var got = echo(checked_extra(e)) ~> Peer.address() with { value: checked_extra(v) - 255 };
+            return(got)
+        ]
+    }
+}
+
+entity IterationProbe {
+    routes {
+        #[factory_only]
+        constructor() => []
+        take_empty(xs: Vec<U256>, d: U256) -> U256 => [
+            return(xs.iter().take(checked(d)).fold(0 as U256, |acc, x| acc + x))
+        ]
+        take_zero(d: U256) -> U256 => [
+            return(array(1 as U256).iter().map(|x| x + checked(d)).take(0).fold(0 as U256, |acc, x| acc + x))
+        ]
+        take_twice() -> U256 => [
+            return(array(1 as U256, 2 as U256, 3 as U256, 4 as U256).iter().take(3).take(2).fold(0 as U256, |acc, x| acc + x))
+        ]
+        take_filtered() -> U256 => [
+            return(array(1 as U256, 2 as U256, 3 as U256, 4 as U256).iter().take(2).filter(|x| x > 1).take(1).fold(0 as U256, |acc, x| acc + x))
+        ]
+        take_before_init(d: U256, e: u8) -> U256 => [
+            return(array(1 as U256).iter().take(checked(d)).fold(checked_extra(e), |acc, x| acc + x))
+        ]
+    }
+}

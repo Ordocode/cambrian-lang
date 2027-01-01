@@ -626,8 +626,9 @@ macro_rules! impl_cam_cast_u256_unsigned {
     ($($prim:ty),*) => { $(
         impl CamCast<$prim> for U256 {
             #[inline] fn cam_cast(self) -> $prim {
-                let v = self.to_u128();
-                <$prim>::try_from(v).expect(concat!("U256 value too large for ", stringify!($prim)))
+                const MSG: &str = concat!("CamCast: U256 value out of range for ", stringify!($prim));
+                assert!(self.fits_u128(), "{}", MSG);
+                <$prim>::try_from(self.lo).expect(MSG)
             }
         }
         impl CamCast<U256> for $prim {
@@ -641,13 +642,14 @@ macro_rules! impl_cam_cast_u256_signed {
     ($($prim:ty),*) => { $(
         impl CamCast<$prim> for U256 {
             #[inline] fn cam_cast(self) -> $prim {
-                let v = self.to_u128();
-                <$prim>::try_from(v).expect(concat!("U256 value too large for ", stringify!($prim)))
+                const MSG: &str = concat!("CamCast: U256 value out of range for ", stringify!($prim));
+                assert!(self.fits_u128(), "{}", MSG);
+                <$prim>::try_from(self.lo).expect(MSG)
             }
         }
         impl CamCast<U256> for $prim {
             #[inline] fn cam_cast(self) -> U256 {
-                assert!(self >= 0, concat!("cannot cast negative ", stringify!($prim), " to U256"));
+                assert!(self >= 0, concat!("CamCast: cannot cast negative ", stringify!($prim), " to U256"));
                 U256::from_u128(self as u128)
             }
         }

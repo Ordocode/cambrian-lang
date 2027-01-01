@@ -1,0 +1,288 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Foundry harness pins and deploys (group E of the hardening port).
+
+// A property's fuzz instance writes its map pins, as a `test` does.
+entity Wallet {
+    identity m_slot: u64
+    routes {
+        #[factory_only] constructor() => []
+        spend(n: u64) => []
+        view balanceOf(a: address) -> u64 => [ return(m_balances[a]) ]
+    }
+    m_balance: u64 {
+        in constructor() => 0
+        in spend(n) => m_balance + n
+    }
+    m_balances: HashMap<address, u64> { in constructor() => {} }
+}
+
+property "map pins reach fuzz instances" (n: u64) for Wallet
+    with { m_slot: 7, m_balance: 5, m_balances: { 0xa01 => 11 } } {
+    call spend(n)
+    expect state { m_balance: 5 + n }
+    call balanceOf(0xa01)
+    expect return 11
+    fuzz "sampled" { n in 0..10 }
+}
+
+// A subject deployed by `deploy x = E() with { id }` keeps its identity: a
+// later init call deploys at that identity and finds the slot taken.
+entity Slot {
+    identity id: u64
+    routes {
+        #[factory_only] constructor() => []
+        view readId() -> u64 => [ return(id) ]
+    }
+    m_touched: bool { in constructor() => true }
+}
+
+test "init call after a subject deploy targets its identity" for Slot {
+    deploy instance = Slot() with { id: 73 }
+    call constructor() expect throw platform::Create2Occupied
+    call instance.readId() expect return 73
+}
+
+// A first deploy funded by `msg { value }` is not hoisted into `setUp`.
+entity Funded {
+    routes {
+        #[factory_only]
+        constructor(budget: U256)
+        where budget > 0 : throw 201
+        && sys::balance == budget : throw 205
+        => []
+        view budget() -> U256 => [ return(m_budget) ]
+    }
+    m_budget: U256 { in constructor(budget) => budget }
+}
+
+test "funded deploy keeps its value" for Funded {
+    msg { value: 1000 }
+    call constructor(1000 as U256)
+    call budget() expect return 1000
+}
+
+// Invariant `init`: a member the constructor sets to a constant and a map
+// are both written after the deploy.
+entity Registry {
+    routes {
+        #[factory_only] constructor(owner: address) => []
+        touch() => []
+        view next() -> u64 => [ return(m_next) ]
+        view credit(a: address) -> u64 => [ return(m_credit[a]) ]
+    }
+    m_owner: address { in constructor(owner) => owner }
+    m_next: u64 { in constructor(_) => 1 }
+    m_credit: HashMap<address, u64> { in constructor(_) => {} }
+    m_touches: u64 { in constructor(_) => 0 in touch() => m_touches + 1 }
+}
+
+invariant "constant and map pins survive the deploy" for Registry {
+    init {
+        m_owner: 0x0000000000000000000000000000000000000B22,
+        m_next: 5,
+        m_credit: { 0x0000000000000000000000000000000000000A01 => 7 }
+    }
+    senders { 0x0000000000000000000000000000000000000A11 }
+    action touch() { }
+    check next() == 5
+    check credit(0x0000000000000000000000000000000000000A01) == 7
+}
+
+// Invariant `init` pins override what the constructor wrote, as in Lean's
+// start state: `m_seed` also supplies the constructor argument, the derived
+// `m_derived` keeps its own pin, and the unpinned `m_echo` keeps the
+// constructor's value.
+entity Derived {
+    routes {
+        #[factory_only] constructor(seed: u8) => []
+        ping() => []
+    }
+    m_seed: u8 { in constructor(seed) => seed }
+    m_derived: u8 { in constructor(seed) => seed + 1 }
+    m_echo: u8 { in constructor(seed) => seed }
+}
+
+invariant "pins override constructor-derived members" for Derived {
+    init { m_seed: 7, m_derived: 50 }
+    senders { 0x0000000000000000000000000000000000000A12 }
+    action ping() { }
+    check m_seed == 7
+    check m_derived == 50
+    check m_echo == 7
+}
+
+// A pin on a member derived from a constructor argument (`=> seed + 1`) is
+// not that argument: the constructor runs with its default (no overflow at
+// 255 + 1), and the member then starts at its own pin.
+entity DerivedOnly {
+    routes {
+        #[factory_only] constructor(seed: u8) => []
+        ping() => []
+    }
+    m_derived: u8 { in constructor(seed) => seed + 1 }
+}
+
+invariant "a derived pin supplies no constructor argument" for DerivedOnly {
+    init { m_derived: 254 }
+    senders { 0x0000000000000000000000000000000000000A13 }
+    action ping() { }
+    check m_derived == 254
+}
+
+// `sys { chain_id }` pins the chain id (also `chainid`, `chainId`); value
+// sent to a non-payable route reverts with Solidity's empty revert.
+entity Context {
+    routes {
+        #[factory_only] constructor() => []
+        view network() -> U256 => [ return(sys::chainid) ]
+        poke() => []
+    }
+    m_pokes: u64 { in constructor() => 0 in poke() => m_pokes + 1 }
+}
+
+test "chain_id pins the chain" for Context {
+    sys { chain_id: 702 }
+    call network() expect return 702
+}
+
+test "value to a non-payable route" for Context {
+    msg { value: 1 }
+    call poke() expect throw platform::NonPayableValue
+}
+
+// An array pin on an identity member of a multi-instance invariant: its
+// elements are built in `setUp` before the deploy.
+entity ArrayPins {
+    identity owners: Vec<address>
+    identity weights: Vec<U256>
+    routes {
+        #[factory_only] constructor() => []
+        tick() => []
+        view weightAt(i: u64) -> U256 => [ return(weights[i]) ]
+    }
+    m_ticks: u64 { in constructor() => 0 in tick() => m_ticks + 1 }
+}
+
+invariant "identity arrays reach the deploy" for { item: ArrayPins } {
+    init item { owners: array(0x00000000000000000000000000000000000000a1, 0x00000000000000000000000000000000000000a2), weights: array(3, 11) }
+    action item.tick() {}
+    check item.weightAt(0) == 3
+    check item.weightAt(1) == 11
+}
+
+// A private route that does not `accept` value rejects it on a self-send, and
+// a rejected call's funding (whose condition calls the factory) precedes
+// its `expectRevert`.
+entity Gate {
+    routes {
+        #[factory_only] constructor() => []
+        poke() => []
+        accept relay(value: u8) => [ closed() ~> Gate.address() with { value: value } ]
+        private closed() => []
+    }
+    m_pokes: u64 { in constructor() => 0 in poke() => m_pokes + 1 in closed() => m_pokes + 1 }
+}
+
+test "private route rejects value" for Gate {
+    msg { value: 5 }
+    call relay(1) expect throw platform::NonPayableValue
+    expect state { m_pokes: 0 }
+}
+
+test "private route runs without value" for Gate {
+    msg { value: 5 }
+    call relay(0) expect state { m_pokes: 1 }
+}
+
+test "subject-sender rejection is the call's" for Gate {
+    msg { sender: Gate.address(), value: 5 }
+    call poke() expect throw platform::NonPayableValue
+}
+
+// A map pin replaces the map (as on Lean): the constructor's entries are
+// gone, the key list and `exists` flags follow the pin, and a repeated key
+// keeps its last value.
+entity Ledger {
+    identity id: u8
+    routes {
+        #[factory_only] constructor() => []
+        put(k: u8, v: u64) => []
+        view read(k: u8) -> u64 => [ return(m_values[k]) ]
+        view present(k: u8) -> bool => [ return(m_values.exists(k)) ]
+        view count() -> U256 => [ return(m_values.keys().len()) ]
+    }
+    m_values: HashMap<u8, u64> {
+        in constructor() => m_values.insert(9, 90)
+        in put(k, v) => m_values.update(k, v)
+    }
+}
+
+test "map pin replaces constructor entries" for Ledger with { id: 1, m_values: { 7 => 100, 8 => 0, 7 => 101 } } {
+    call count() expect return 2
+    call read(7) expect return 101
+    call present(8) expect return true
+    call present(9) expect return false
+    call put(9, 5)
+    call count() expect return 3
+}
+
+test "empty map pin empties the map" for Ledger with { id: 2, m_values: {} } {
+    call count() expect return 0
+    call present(9) expect return false
+}
+
+test "peer map pins replace too" for Ledger with { id: 3 } {
+    deploy other = Ledger() with { id: 4, m_values: { 1 => 11 } }
+    call other.count() expect return 1
+    call other.read(1) expect return 11
+    call other.present(9) expect return false
+}
+
+// A macro call before the phase writes storage prints as a call to an
+// internal function; one after the commit is expanded in place. Both read the
+// phase-entry value of `m_n`.
+entity MacroCalls {
+    identity id: u8
+    routes {
+        #[factory_only] constructor() => []
+        bump(k: u64) -> u64
+        where @allowed(k) : throw 401
+        => [ return(@scaled(1)) ]
+        view n() -> u64 => [ return(m_n) ]
+    }
+    macro scaled(k: u64) -> u64 = { m_n * k }
+    macro allowed(k: u64) -> bool = { k < 10 }
+    m_n: u64 {
+        in constructor() => 1
+        in bump(k) => m_n + @scaled(k)
+    }
+}
+
+test "outlined and inlined macro calls read entry values" for MacroCalls with { id: 1 } {
+    call bump(2) expect return 1
+    call n() expect return 3
+    call bump(2) expect return 3
+    call n() expect return 9
+    call bump(10) expect throw 401
+}
+
+// An effect pattern's destination or operand that needs statements (an
+// index that can revert) prints them inside the observation block, in order.
+entity EffectArgs {
+    routes {
+        run(x: u64) => [ take(x) ~> EffectArgs.address() ]
+        take(v: u64) => []
+    }
+}
+
+test "effect operands may need statements" for EffectArgs {
+    call run(7)
+    expect effects [ take(array(5 as u64, 7 as u64)[1]) ~> EffectArgs.address() ]
+}
+
+test "effect destinations may need statements" for EffectArgs {
+    call run(7)
+    expect effects [ take(7) ~> array(EffectArgs.address())[0] ]
+}

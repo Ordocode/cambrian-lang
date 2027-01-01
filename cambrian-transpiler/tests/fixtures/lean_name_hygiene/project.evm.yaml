@@ -1,0 +1,11 @@
+# Copyright (C) 2025-2026 The Cambrian Authors
+# SPDX-License-Identifier: GPL-3.0-only
+
+name: lean-name-hygiene
+target: evm
+deterministic_addresses: true
+sources:
+  - Names.cam
+evm:
+  allow_constructor_payable: false
+output_dir: build-evm

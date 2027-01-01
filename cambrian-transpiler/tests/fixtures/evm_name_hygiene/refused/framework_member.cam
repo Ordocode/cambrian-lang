@@ -1,0 +1,11 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Ported from cambrian-hardening `solidity-framework-hygiene/original.cam`, which renames the framework's name; land refuses the source (E33).
+entity Probe {
+    routes {
+        #[factory_only] constructor() => []
+        view read() -> u64 => [return(_factory)]
+    }
+    _factory: u64 {}
+}

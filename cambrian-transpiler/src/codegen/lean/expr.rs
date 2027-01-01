@@ -23,7 +23,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ast::{
-    BinOp, Entity, EnumDecl, EnumVariant, Expr, MatchArm, MatchPattern, Pattern, Program, PureFn,
+    BinOp, Entity, EnumDecl, EnumVariant, Expr, ExprKind, MatchArm, MatchPattern, Pattern, Program, PureFn,
     RouteAction, Type, UnaryOp,
 };
 use crate::ir::{CoerceKind, ResolvedType, TypedExpr, TypedExprKind};
@@ -33,7 +33,7 @@ use super::core::iter::{gen_for_expr, try_gen_fold_method, try_gen_iter_expr};
 use super::core::map_analysis::member_is_hashmap;
 use super::core::types::{
     is_generated_type_name, lean_local_type_name, lean_string_literal, lower_type,
-    program_type_ref, sanitize_variant, type_is_signed,
+    program_type_ref, lean_enum_ctor, type_is_signed,
     LeanTypeCtx,
 };
 use super::evm::domain::{EvmDomain, LeanDomain, SysFieldCtx};
@@ -145,11 +145,13 @@ pub struct LeanExprCtx<'a> {
     pub pure_fn: Option<&'a PureFn>,
 }
 
-/// Shape hint for lowering `Expr::EmptyCollection` (`{}`).
+/// Shape hint for lowering `ExprKind::EmptyCollection` (`{}`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExpectedCollection {
     List,
     Map,
+    /// A record: `{}` is its default value (every field at its default).
+    Record,
 }
 
 /// Best-effort collection shape for a Cambrian type (aliases resolved).
@@ -160,6 +162,12 @@ pub(crate) fn collection_shape_of_type(
     match ty {
         Type::Generic(name, _) if name == "Vec" => Some(ExpectedCollection::List),
         Type::Generic(name, _) if name == "HashMap" => Some(ExpectedCollection::Map),
+        Type::Simple(name)
+            if type_ctx.local_records.iter().any(|r| r.name == *name)
+                || type_ctx.program.records.iter().any(|r| r.name == *name) =>
+        {
+            Some(ExpectedCollection::Record)
+        }
         Type::Simple(name) => {
             let alias = type_ctx
                 .local_aliases
@@ -214,8 +222,8 @@ pub(crate) fn expr_is_signed(expr: &Expr, ctx: &LeanExprCtx<'_>) -> bool {
     if ctx.expected_signed == Some(true) {
         return true;
     }
-    match expr {
-        Expr::Ident(name) => {
+    match &expr.kind {
+        ExprKind::Ident(name) => {
             if let Some(p) = ctx
                 .entity
                 .routes
@@ -237,14 +245,14 @@ pub(crate) fn expr_is_signed(expr: &Expr, ctx: &LeanExprCtx<'_>) -> bool {
             }
             false
         }
-        Expr::TemporalRef(member_name) => ctx
+        ExprKind::TemporalRef(member_name) => ctx
             .entity
             .members
             .iter()
             .find(|m| &m.name == member_name)
             .is_some_and(|m| type_is_signed(&m.ty, &ctx.type_ctx)),
-        Expr::FieldAccess(base, field) => {
-            if let Expr::Ident(inst) = base.as_ref() {
+        ExprKind::FieldAccess(base, field) => {
+            if let ExprKind::Ident(inst) = &base.as_ref().kind {
                 if let Some((ent, _)) = ctx.qualified_instances.get(inst) {
                     if let Some(e) = ctx.type_ctx.program.entities.iter().find(|e| &e.name == ent)
                     {
@@ -258,9 +266,9 @@ pub(crate) fn expr_is_signed(expr: &Expr, ctx: &LeanExprCtx<'_>) -> bool {
             }
             false
         }
-        Expr::UnaryOp(UnaryOp::Neg, inner) => expr_is_signed(inner, ctx) || ctx.expected_signed != Some(false),
-        Expr::Cast(_, target) => type_is_signed(target, &ctx.type_ctx),
-        Expr::BinOp(lhs, op, rhs) => {
+        ExprKind::UnaryOp(UnaryOp::Neg, inner) => expr_is_signed(inner, ctx) || ctx.expected_signed != Some(false),
+        ExprKind::Cast(_, target) => type_is_signed(target, &ctx.type_ctx),
+        ExprKind::BinOp(lhs, op, rhs) => {
             matches!(
                 op,
                 BinOp::Add
@@ -471,11 +479,23 @@ fn gen_nat_bound(e: &Expr, ctx: &LeanExprCtx<'_>) -> String {
 /// Lower an expression to a Lean term string. The returned text is
 /// always a single Lean term (parenthesised where needed) so callers
 /// can drop it into any expression position.
+#[track_caller]
 pub fn gen_expr(expr: &Expr, ctx: &LeanExprCtx<'_>) -> String {
-    match expr {
+    if let Some(term) = super::evm::spec_frame::print(expr, ctx) {
+        return term;
+    }
+    // P11b-6f: the default profile prints only from the checked IR; this
+    // printer serves the predictable profile (R1).
+    assert!(
+        ctx.type_ctx.use_predictable_profile,
+        "legacy Lean printer reached on the default profile from {}: {:?}",
+        std::panic::Location::caller(),
+        expr.kind
+    );
+    match &expr.kind {
         // Numeric literals stay polymorphic via Lean's `OfNat` unless the
         // surrounding context pinned an expected BitVec width (B-12/3a).
-        Expr::IntLiteral(n) => {
+        ExprKind::IntLiteral(n) => {
             if ctx.type_ctx.use_nat_numerics && ctx.expected_signed == Some(true) {
                 return format!("({} : Int)", n);
             }
@@ -491,27 +511,30 @@ pub fn gen_expr(expr: &Expr, ctx: &LeanExprCtx<'_>) -> String {
             }
             lit
         }
-        Expr::StringLiteral(s) => lean_string_literal(s),
-        Expr::BytesLiteral(bytes) => gen_bytes_literal(bytes),
-        Expr::BoolLiteral(b) => if *b { "true" } else { "false" }.to_string(),
-        Expr::ArrayLit(items) => {
+        ExprKind::StringLiteral(s) => lean_string_literal(s),
+        ExprKind::BytesLiteral(bytes) => gen_bytes_literal(bytes),
+        ExprKind::BoolLiteral(b) => if *b { "true" } else { "false" }.to_string(),
+        ExprKind::ArrayLit(items) => {
             let parts: Vec<String> = items.iter().map(|e| gen_expr(e, ctx)).collect();
             format!("[{}]", parts.join(", "))
         }
-        Expr::EmptyCollection => match ctx.expected_collection {
+        ExprKind::EmptyCollection => match ctx.expected_collection {
             Some(ExpectedCollection::List) => "[]".to_string(),
+            // Derived `Inhabited`: every field at its default, the first enum
+            // variant, as `{}` gives on EVM.
+            Some(ExpectedCollection::Record) => "default".to_string(),
             Some(ExpectedCollection::Map) | None => gen_empty_map(),
         },
-        Expr::Ident(name) => gen_ident(name, ctx),
-        Expr::TemporalRef(member_name) => gen_temporal_ref(member_name, ctx),
-        Expr::MacroRef(name, args) => gen_macro_ref(name, args, ctx),
-        Expr::MsgField(field) => gen_msg_field(field, ctx),
-        Expr::SysField(field) => gen_sys_field(field, ctx),
-        Expr::TraceField(field) => gen_trace_field(field, ctx),
-        Expr::TraceCall { name, route } => gen_trace_call(name, route, ctx),
-        Expr::BinOp(lhs, op, rhs) => gen_binop(lhs, op, rhs, ctx),
-        Expr::UnaryOp(op, inner) => gen_unaryop(op, inner, ctx),
-        Expr::FieldAccess(inner, field) => {
+        ExprKind::Ident(name) => gen_ident(name, ctx),
+        ExprKind::TemporalRef(member_name) => gen_temporal_ref(member_name, ctx),
+        ExprKind::MacroRef(name, args) => gen_macro_ref(name, args, ctx),
+        ExprKind::MsgField(field) => gen_msg_field(field, ctx),
+        ExprKind::SysField(field) => gen_sys_field(field, ctx),
+        ExprKind::TraceField(field) => gen_trace_field(field, ctx),
+        ExprKind::TraceCall { name, route } => gen_trace_call(name, route, ctx),
+        ExprKind::BinOp(lhs, op, rhs) => gen_binop(lhs, op, rhs, ctx),
+        ExprKind::UnaryOp(op, inner) => gen_unaryop(op, inner, ctx),
+        ExprKind::FieldAccess(inner, field) => {
             // `inst.address` — this contract's CREATE2 address (LEAN-H11).
             // Identity has no `.address` field; the per-entity helper is
             // `<E>.address (id : Identity)`.
@@ -519,13 +542,13 @@ pub fn gen_expr(expr: &Expr, ctx: &LeanExprCtx<'_>) -> String {
                 if let Some(term) = try_instance_address_accessor(inner, ctx) {
                     return term;
                 }
-                if let Expr::Ident(binding) = inner.as_ref() {
+                if let ExprKind::Ident(binding) = &inner.as_ref().kind {
                     if let Some((entity, inst_var)) = ctx.deploy_bindings.get(binding) {
                         return format!("({}.address {})", entity, inst_var);
                     }
                 }
             }
-            if let Expr::Ident(ent_name) = inner.as_ref() {
+            if let ExprKind::Ident(ent_name) = &inner.as_ref().kind {
                 if let Some(peer) = ctx
                     .type_ctx
                     .program
@@ -537,19 +560,19 @@ pub fn gen_expr(expr: &Expr, ctx: &LeanExprCtx<'_>) -> String {
                         return format!(
                             "{}.{}",
                             ent_name,
-                            super::core::types::lean_safe_ident(field)
+                            super::core::types::lean_field_ident(field)
                         );
                     }
                 }
             }
-            if let Expr::Ident(inst) = inner.as_ref() {
+            if let ExprKind::Ident(inst) = &inner.as_ref().kind {
                 if let Some((ent, inst_var)) = ctx.qualified_instances.get(inst) {
                     let ef = super::evm::world::entity_field_name(ent);
                     return format!(
                         "(w.storage.{} {}).{}",
                         ef,
                         inst_var,
-                        super::core::types::lean_safe_ident(field),
+                        super::core::types::lean_field_ident(field),
                     );
                 }
             }
@@ -559,10 +582,10 @@ pub fn gen_expr(expr: &Expr, ctx: &LeanExprCtx<'_>) -> String {
             format!(
                 "({}).{}",
                 gen_expr(inner, ctx),
-                super::core::types::lean_safe_ident(field)
+                super::core::types::lean_field_ident(field)
             )
         }
-        Expr::Index(base, idx) => {
+        ExprKind::Index(base, idx) => {
             if let Some(term) = try_gen_map_index(base, idx, ctx) {
                 term
             } else {
@@ -583,7 +606,7 @@ pub fn gen_expr(expr: &Expr, ctx: &LeanExprCtx<'_>) -> String {
                 format!("(List.getD ({}) {} default)", gen_expr(base, ctx), idx_term,)
             }
         }
-        Expr::MethodCall(base, name, args) => {
+        ExprKind::MethodCall(base, name, args) => {
             if let Some(term) = try_gen_iter_expr(expr, ctx) {
                 return term;
             }
@@ -604,7 +627,7 @@ pub fn gen_expr(expr: &Expr, ctx: &LeanExprCtx<'_>) -> String {
             // bare `Ident` matching a known in-program entity name.
             // Also `inst.address()` (no args) — same as field form (LEAN-H11).
             if name == "address" {
-                if let Expr::Ident(entity_name) = base.as_ref() {
+                if let ExprKind::Ident(entity_name) = &base.as_ref().kind {
                     if let Some(term) = create2_address_term(entity_name, args, ctx) {
                         return term;
                     }
@@ -644,29 +667,29 @@ pub fn gen_expr(expr: &Expr, ctx: &LeanExprCtx<'_>) -> String {
                 name,
             )
         }
-        Expr::FnCall(name, args) => gen_fn_call(name, args, ctx),
-        Expr::If(cond, then_e, else_e) => gen_if(cond, then_e, else_e.as_deref(), ctx),
-        Expr::Let(pat, value, body) => gen_let(pat, value, body, ctx),
-        Expr::Block(exprs) => gen_block(exprs, ctx),
-        Expr::RecordConstruct(name, fields) => gen_record_ctor(name, fields, ctx),
-        Expr::RecordUpdate(base, updates) => gen_record_update(base, updates, ctx),
-        Expr::Closure(_, _) => {
+        ExprKind::FnCall(name, args) => gen_fn_call(name, args, ctx),
+        ExprKind::If(cond, then_e, else_e) => gen_if(cond, then_e, else_e.as_deref(), ctx),
+        ExprKind::Let(pat, value, body) => gen_let(pat, value, body, ctx),
+        ExprKind::Block(exprs) => gen_block(exprs, ctx),
+        ExprKind::RecordConstruct(name, fields) => gen_record_ctor(name, fields, ctx),
+        ExprKind::RecordUpdate(base, updates) => gen_record_update(base, updates, ctx),
+        ExprKind::Closure(_, _) => {
             "(/- L2: closures deferred to P4 -/ Cambrian.Unsupported)".to_string()
         }
-        Expr::Cast(inner, target) => gen_cast(inner, target, ctx),
-        Expr::Tuple(items) => {
+        ExprKind::Cast(inner, target) => gen_cast(inner, target, ctx),
+        ExprKind::Tuple(items) => {
             let parts: Vec<String> = items.iter().map(|e| gen_expr(e, ctx)).collect();
             format!("({})", parts.join(", "))
         }
-        Expr::Match(scrutinee, arms) => gen_match(scrutinee, arms, ctx),
-        Expr::EnumVariant(en, variant) => {
+        ExprKind::Match(scrutinee, arms) => gen_match(scrutinee, arms, ctx),
+        ExprKind::EnumVariant(en, variant) => {
             format!(
                 "{}.{}",
                 qualify_enum_ref(en, ctx),
-                sanitize_variant(variant)
+                lean_enum_ctor(variant)
             )
         }
-        Expr::EnumVariantWithData(en, variant, args) => {
+        ExprKind::EnumVariantWithData(en, variant, args) => {
             // Disambiguation: the parser produces `EnumVariantWithData`
             // for both `EnumName::Variant(args)` and unparenthesised
             // namespaced calls like `evm::keccak256Packed(...)`. The
@@ -693,21 +716,21 @@ pub fn gen_expr(expr: &Expr, ctx: &LeanExprCtx<'_>) -> String {
             format!(
                 "({}.{} {})",
                 qualify_enum_ref(en, ctx),
-                sanitize_variant(variant),
+                lean_enum_ctor(variant),
                 parts.join(" "),
             )
         }
-        Expr::Some(inner) => format!("(Option.some {})", gen_expr(inner, ctx)),
-        Expr::None => "Option.none".to_string(),
-        Expr::Range(lo, hi) => gen_range_list(lo, hi, ctx),
-        Expr::For(pat, iter, body) => gen_for_expr(pat, iter, body, ctx),
-        Expr::NamespacedCall {
+        ExprKind::Some(inner) => format!("(Option.some {})", gen_expr(inner, ctx)),
+        ExprKind::None => "Option.none".to_string(),
+        ExprKind::Range(lo, hi) => gen_range_list(lo, hi, ctx),
+        ExprKind::For(pat, iter, body) => gen_for_expr(pat, iter, body, ctx),
+        ExprKind::NamespacedCall {
             namespace,
             name,
             args,
             ..
         } => gen_namespaced_call(namespace, name, args, ctx),
-        Expr::AddressOf {
+        ExprKind::AddressOf {
             entity_name, args, ..
         } => {
             // `address_of <E>(args)` / `addressOf <E>(args)` keyword
@@ -721,7 +744,7 @@ pub fn gen_expr(expr: &Expr, ctx: &LeanExprCtx<'_>) -> String {
                 )
             })
         }
-        Expr::Encode { .. } => {
+        ExprKind::Encode { .. } => {
             "(/- TODO(P5): encode<T>(...) is test-only -/ Cambrian.Unsupported)".to_string()
         }
     }
@@ -793,7 +816,9 @@ fn gen_temporal_ref(member_name: &str, ctx: &LeanExprCtx<'_>) -> String {
         })
         .unwrap_or(false);
 
-    if !has_transform_at_phase {
+    // A route action runs after its phase's commit, so the state is already the
+    // committed one (C28).
+    if !has_transform_at_phase || (!ctx.in_transform && ctx.route_name.is_some()) {
         return format!("{}.{}", ctx.state_var, member_name);
     }
 
@@ -861,9 +886,9 @@ pub(crate) fn sys_field_needs_world(field: &str) -> bool {
 /// `sys::*` field (`balance`, `blockNumber`, `chainid`), which only
 /// lowers against a `World` binder.
 pub(crate) fn expr_needs_world(entity: &Entity, expr: &Expr) -> bool {
-    match expr {
-        Expr::SysField(f) if sys_field_needs_world(f) => true,
-        Expr::MacroRef(name, args) => {
+    match &expr.kind {
+        ExprKind::SysField(f) if sys_field_needs_world(f) => true,
+        ExprKind::MacroRef(name, args) => {
             args.iter().any(|a| expr_needs_world(entity, a))
                 || entity
                     .macros
@@ -871,44 +896,44 @@ pub(crate) fn expr_needs_world(entity: &Entity, expr: &Expr) -> bool {
                     .find(|m| m.name == *name)
                     .is_some_and(|m| expr_needs_world(entity, &m.body))
         }
-        Expr::ArrayLit(items) | Expr::Tuple(items) | Expr::Block(items) => {
+        ExprKind::ArrayLit(items) | ExprKind::Tuple(items) | ExprKind::Block(items) => {
             items.iter().any(|e| expr_needs_world(entity, e))
         }
-        Expr::BinOp(l, _, r) | Expr::Index(l, r) | Expr::Range(l, r) | Expr::For(_, l, r) => {
+        ExprKind::BinOp(l, _, r) | ExprKind::Index(l, r) | ExprKind::Range(l, r) | ExprKind::For(_, l, r) => {
             expr_needs_world(entity, l) || expr_needs_world(entity, r)
         }
-        Expr::UnaryOp(_, e) | Expr::FieldAccess(e, _) | Expr::Cast(e, _) | Expr::Some(e) => {
+        ExprKind::UnaryOp(_, e) | ExprKind::FieldAccess(e, _) | ExprKind::Cast(e, _) | ExprKind::Some(e) => {
             expr_needs_world(entity, e)
         }
-        Expr::RecordUpdate(base, fields) => {
+        ExprKind::RecordUpdate(base, fields) => {
             expr_needs_world(entity, base)
                 || fields.iter().any(|(_, e)| expr_needs_world(entity, e))
         }
-        Expr::If(c, t, e) => {
+        ExprKind::If(c, t, e) => {
             expr_needs_world(entity, c)
                 || expr_needs_world(entity, t)
                 || e.as_ref().is_some_and(|x| expr_needs_world(entity, x))
         }
-        Expr::Let(_, v, b) => expr_needs_world(entity, v) || expr_needs_world(entity, b),
-        Expr::RecordConstruct(_, fields) => fields.iter().any(|(_, e)| expr_needs_world(entity, e)),
-        Expr::MethodCall(base, _, args) => {
+        ExprKind::Let(_, v, b) => expr_needs_world(entity, v) || expr_needs_world(entity, b),
+        ExprKind::RecordConstruct(_, fields) => fields.iter().any(|(_, e)| expr_needs_world(entity, e)),
+        ExprKind::MethodCall(base, _, args) => {
             expr_needs_world(entity, base) || args.iter().any(|a| expr_needs_world(entity, a))
         }
-        Expr::FnCall(_, args) | Expr::EnumVariantWithData(_, _, args) => {
+        ExprKind::FnCall(_, args) | ExprKind::EnumVariantWithData(_, _, args) => {
             args.iter().any(|a| expr_needs_world(entity, a))
         }
-        Expr::Closure(_, b) => expr_needs_world(entity, b),
-        Expr::Match(s, arms) => {
+        ExprKind::Closure(_, b) => expr_needs_world(entity, b),
+        ExprKind::Match(s, arms) => {
             expr_needs_world(entity, s) || arms.iter().any(|a| expr_needs_world(entity, &a.body))
         }
-        Expr::NamespacedCall { args, .. } => args.iter().any(|a| expr_needs_world(entity, a)),
-        Expr::AddressOf {
+        ExprKind::NamespacedCall { args, .. } => args.iter().any(|a| expr_needs_world(entity, a)),
+        ExprKind::AddressOf {
             args, with_params, ..
         } => {
             args.iter().any(|a| expr_needs_world(entity, a))
                 || with_params.iter().any(|(_, e)| expr_needs_world(entity, e))
         }
-        Expr::Encode { value, .. } => expr_needs_world(entity, value),
+        ExprKind::Encode { value, .. } => expr_needs_world(entity, value),
         _ => false,
     }
 }
@@ -953,9 +978,9 @@ fn gen_macro_ref(name: &str, args: &[Expr], ctx: &LeanExprCtx<'_>) -> String {
 /// `sys::*` fields that don't live on `BlockEnv` (e.g. `balance`).
 pub(crate) fn sys_block_field(field: &str) -> Option<(&'static str, &'static str)> {
     match field {
-        "now" | "timestamp" => Some(("timestamp", "BitVec 64")),
-        "block_number" | "blocknumber" | "blockNumber" | "number" => Some(("number", "BitVec 64")),
-        "chainid" | "chain_id" | "chainId" => Some(("chainId", "BitVec 64")),
+        "now" | "timestamp" => Some(("timestamp", "Cambrian.U256")),
+        "block_number" | "blocknumber" | "blockNumber" | "number" => Some(("number", "Cambrian.U256")),
+        "chainid" | "chain_id" | "chainId" => Some(("chainId", "Cambrian.U256")),
         _ => None,
     }
 }
@@ -989,7 +1014,7 @@ fn gen_bytes_literal(bytes: &[u8]) -> String {
 /// Returns `true` iff `name` is one of the recognised SDK / target
 /// namespaces (parsed by the grammar with the same `<ns>::<member>`
 /// shape as enum-variant references). Used to disambiguate
-/// `Expr::EnumVariantWithData` between an actual enum constructor
+/// `ExprKind::EnumVariantWithData` between an actual enum constructor
 /// and a namespaced call (`evm::keccak256(args)`, `gosh::decode(...)`,
 /// `msg::value`, …).
 fn is_namespace(name: &str) -> bool {
@@ -1006,10 +1031,10 @@ fn is_namespace(name: &str) -> bool {
 /// Used to inject `BitVec.ofNat` / ascriptions so `castWidth` / `.zeroExtend`
 /// never see a bare `Nat` source (UPSTREAM B-7).
 pub(crate) fn is_literal_nat_tree(expr: &Expr) -> bool {
-    match expr {
-        Expr::IntLiteral(_) => true,
-        Expr::UnaryOp(UnaryOp::Neg, inner) => is_literal_nat_tree(inner),
-        Expr::BinOp(lhs, op, rhs) => {
+    match &expr.kind {
+        ExprKind::IntLiteral(_) => true,
+        ExprKind::UnaryOp(UnaryOp::Neg, inner) => is_literal_nat_tree(inner),
+        ExprKind::BinOp(lhs, op, rhs) => {
             matches!(
                 op,
                 BinOp::Add
@@ -1028,15 +1053,15 @@ pub(crate) fn is_literal_nat_tree(expr: &Expr) -> bool {
             ) && is_literal_nat_tree(lhs)
                 && is_literal_nat_tree(rhs)
         }
-        Expr::Cast(inner, _) => is_literal_nat_tree(inner),
+        ExprKind::Cast(inner, _) => is_literal_nat_tree(inner),
         _ => false,
     }
 }
 
 fn is_bare_numeric_literal(expr: &Expr) -> bool {
     matches!(
-        expr,
-        Expr::IntLiteral(_)
+        &expr.kind,
+        ExprKind::IntLiteral(_)
     )
 }
 
@@ -1044,9 +1069,9 @@ fn is_bare_numeric_literal(expr: &Expr) -> bool {
 /// (Solidity 0.8 would not revert). Variable or zero literals still force
 /// fail-mode `checkedDiv` (PW3-O-006).
 fn expr_is_nonzero_int_literal(expr: &Expr) -> bool {
-    match expr {
-        Expr::IntLiteral(n) => *n != cambrian_core::U256::ZERO,
-        Expr::Cast(inner, _) => expr_is_nonzero_int_literal(inner),
+    match &expr.kind {
+        ExprKind::IntLiteral(n) => *n != cambrian_core::U256::ZERO,
+        ExprKind::Cast(inner, _) => expr_is_nonzero_int_literal(inner),
         _ => false,
     }
 }
@@ -1102,8 +1127,8 @@ pub(crate) fn arith_result_width(expr: &Expr, ctx: &LeanExprCtx<'_>) -> Option<u
 }
 
 fn arith_width(expr: &Expr, ctx: &LeanExprCtx<'_>, top: bool) -> Option<u32> {
-    match expr {
-        Expr::BinOp(l, op, r)
+    match &expr.kind {
+        ExprKind::BinOp(l, op, r)
             if matches!(
                 op,
                 BinOp::Add
@@ -1124,8 +1149,8 @@ fn arith_width(expr: &Expr, ctx: &LeanExprCtx<'_>, top: bool) -> Option<u32> {
                 with_call_widths(l, r, arith_width(l, ctx, false), arith_width(r, ctx, false), ctx);
             match (lw, rw) {
                 (Some(a), Some(b)) => Some(a.max(b)),
-                (Some(a), None) if matches!(**r, Expr::IntLiteral(_)) => Some(a),
-                (None, Some(b)) if matches!(**l, Expr::IntLiteral(_)) => Some(b),
+                (Some(a), None) if matches!(r.kind, ExprKind::IntLiteral(_)) => Some(a),
+                (None, Some(b)) if matches!(l.kind, ExprKind::IntLiteral(_)) => Some(b),
                 _ => None,
             }
         }
@@ -1135,7 +1160,7 @@ fn arith_width(expr: &Expr, ctx: &LeanExprCtx<'_>, top: bool) -> Option<u32> {
 }
 
 fn is_nat_ident(expr: &Expr, ctx: &LeanExprCtx<'_>) -> bool {
-    matches!(expr, Expr::Ident(n) if ctx.nat_idents.contains(n))
+    matches!(&expr.kind, ExprKind::Ident(n) if ctx.nat_idents.contains(n))
 }
 
 pub(crate) fn coerce_arg(arg: &Expr, arg_term: &str, ty: &Type, ctx: &LeanExprCtx<'_>) -> String {
@@ -1189,6 +1214,17 @@ fn gen_namespaced_call(
             call
         }
     };
+    if !ctx.type_ctx.use_predictable_profile {
+        use super::evm::abi_encoding::{hash_input_bytes, EncodingMode};
+        let mode = match (namespace, name) {
+            ("evm", "keccak256") if args.len() == 1 => Some(EncodingMode::Structured),
+            ("evm", "keccak256Packed") => Some(EncodingMode::Packed),
+            _ => None,
+        };
+        if let Some(bytes) = mode.and_then(|m| hash_input_bytes(m, args, &arg_terms, ctx)) {
+            return hashw(format!("(Cambrian.keccakBytes {})", bytes));
+        }
+    }
     match (namespace, name) {
         ("evm", "keccak256") if args.len() == 1 => {
             hashw(format!("(Cambrian.keccak256 {})", arg_str))
@@ -1310,9 +1346,14 @@ fn gen_namespaced_call(
             // parse return type) ascribes the radix literal as
             // `(10 : BitVec W)`, which does not unify with `Nat`. Clear the
             // ascription for literal/Nat trees; coerce other BitVec terms.
-            let radix = if nat {
+            let literal = is_bare_numeric_literal(&args[1]) || is_literal_nat_tree(&args[1]);
+            let radix = if nat && literal {
+                let mut nat_ctx = dup_expr_ctx(ctx);
+                nat_ctx.expected_signed = None;
+                gen_expr(&args[1], &nat_ctx)
+            } else if nat {
                 arg_terms[1].clone()
-            } else if is_bare_numeric_literal(&args[1]) || is_literal_nat_tree(&args[1]) {
+            } else if literal {
                 let mut nat_ctx = dup_expr_ctx(ctx);
                 nat_ctx.expected_bitvec_width = None;
                 gen_expr(&args[1], &nat_ctx)
@@ -1427,12 +1468,16 @@ pub(crate) fn lean_namespaced_call_supported(namespace: &str, name: &str, arity:
         ("evm", "keccak256") => arity == 1,
         ("evm", "keccak256Packed") => matches!(arity, 1 | 2 | 3 | 4),
         ("evm", "ecrecover") => arity == 4,
+        ("evm", "encodeCall") => arity >= 1,
+        ("evm", "sha256") => arity >= 1,
+        // The World's code model (land audit I); default profile only.
+        ("evm", "codeSize") => arity == 1,
         (
             "std::math",
             "min" | "max" | "divmod" | "divc" | "divr" | "minmax" | "modpow2" | "pow",
         ) => arity == 2,
         ("std::math", "abs" | "sign") => arity == 1,
-        ("std::math", "clamp" | "muldiv") => arity == 3,
+        ("std::math", "clamp" | "muldiv" | "muldivmod") => arity == 3,
         // `muldivmod` has an EVM lowering but no Lean arm.
         ("std::math", _) => false,
         ("std::str", "format") => matches!(arity, 1 | 2),
@@ -1552,13 +1597,13 @@ fn lean_promote_mixed_sign_compare_operand(
 /// True when `e` contains `/` or `%`, or a `std::math` call that panics on
 /// a zero divisor (`divc`/`divr`/`divmod`/`muldiv`/`muldivmod`).
 pub fn expr_has_div0_op(e: &Expr) -> bool {
-    match e {
-        Expr::BinOp(lhs, op, rhs) => {
+    match &e.kind {
+        ExprKind::BinOp(lhs, op, rhs) => {
             (matches!(op, BinOp::Div | BinOp::Mod) && !expr_is_nonzero_int_literal(rhs))
                 || expr_has_div0_op(lhs)
                 || expr_has_div0_op(rhs)
         }
-        Expr::NamespacedCall {
+        ExprKind::NamespacedCall {
             namespace, name, args: _, ..
         } if namespace == "std::math"
             && matches!(
@@ -1568,42 +1613,42 @@ pub fn expr_has_div0_op(e: &Expr) -> bool {
         {
             true
         }
-        Expr::UnaryOp(_, expr) => expr_has_div0_op(expr),
-        Expr::FnCall(_, args) | Expr::EnumVariantWithData(_, _, args) => {
+        ExprKind::UnaryOp(_, expr) => expr_has_div0_op(expr),
+        ExprKind::FnCall(_, args) | ExprKind::EnumVariantWithData(_, _, args) => {
             args.iter().any(expr_has_div0_op)
         }
-        Expr::MethodCall(recv, _, args) => {
+        ExprKind::MethodCall(recv, _, args) => {
             expr_has_div0_op(recv) || args.iter().any(expr_has_div0_op)
         }
-        Expr::Index(base, index) => expr_has_div0_op(base) || expr_has_div0_op(index),
-        Expr::FieldAccess(base, _) => expr_has_div0_op(base),
-        Expr::If(condition, then_branch, else_branch) => {
+        ExprKind::Index(base, index) => expr_has_div0_op(base) || expr_has_div0_op(index),
+        ExprKind::FieldAccess(base, _) => expr_has_div0_op(base),
+        ExprKind::If(condition, then_branch, else_branch) => {
             expr_has_div0_op(condition)
                 || expr_has_div0_op(then_branch)
                 || else_branch.as_ref().is_some_and(|e| expr_has_div0_op(e))
         }
-        Expr::Match(scrutinee, arms) => {
+        ExprKind::Match(scrutinee, arms) => {
             expr_has_div0_op(scrutinee) || arms.iter().any(|a| expr_has_div0_op(&a.body))
         }
-        Expr::Let(_, value, body) => expr_has_div0_op(value) || expr_has_div0_op(body),
-        Expr::Block(stmts) => stmts.iter().any(expr_has_div0_op),
-        Expr::Tuple(items) | Expr::ArrayLit(items) => items.iter().any(expr_has_div0_op),
-        Expr::RecordConstruct(_, fields) => fields.iter().any(|(_, v)| expr_has_div0_op(v)),
-        Expr::RecordUpdate(base, fields) => {
+        ExprKind::Let(_, value, body) => expr_has_div0_op(value) || expr_has_div0_op(body),
+        ExprKind::Block(stmts) => stmts.iter().any(expr_has_div0_op),
+        ExprKind::Tuple(items) | ExprKind::ArrayLit(items) => items.iter().any(expr_has_div0_op),
+        ExprKind::RecordConstruct(_, fields) => fields.iter().any(|(_, v)| expr_has_div0_op(v)),
+        ExprKind::RecordUpdate(base, fields) => {
             expr_has_div0_op(base) || fields.iter().any(|(_, v)| expr_has_div0_op(v))
         }
-        Expr::Cast(expr, _) | Expr::Some(expr) | Expr::Closure(_, expr) => expr_has_div0_op(expr),
-        Expr::Range(a, b) | Expr::For(_, a, b) => expr_has_div0_op(a) || expr_has_div0_op(b),
-        Expr::MacroRef(_, args) | Expr::NamespacedCall { args, .. } => {
+        ExprKind::Cast(expr, _) | ExprKind::Some(expr) | ExprKind::Closure(_, expr) => expr_has_div0_op(expr),
+        ExprKind::Range(a, b) | ExprKind::For(_, a, b) => expr_has_div0_op(a) || expr_has_div0_op(b),
+        ExprKind::MacroRef(_, args) | ExprKind::NamespacedCall { args, .. } => {
             args.iter().any(expr_has_div0_op)
         }
-        Expr::AddressOf {
+        ExprKind::AddressOf {
             args, with_params, ..
         } => {
             args.iter().any(expr_has_div0_op)
                 || with_params.iter().any(|(_, v)| expr_has_div0_op(v))
         }
-        Expr::Encode { value, .. } => expr_has_div0_op(value),
+        ExprKind::Encode { value, .. } => expr_has_div0_op(value),
         _ => false,
     }
 }
@@ -1611,48 +1656,48 @@ pub fn expr_has_div0_op(e: &Expr) -> bool {
 /// True when `e` contains a narrowing `as uN`/`as iN` of a non-literal
 /// (PW3-O-007). Literals are treated as in-range.
 pub fn expr_has_narrow_cast(e: &Expr) -> bool {
-    match e {
-        Expr::Cast(inner, ty) if is_narrow_int_target(ty) && !is_bare_numeric_literal(inner) => true,
-        Expr::Cast(inner, _) => expr_has_narrow_cast(inner),
-        Expr::BinOp(lhs, _, rhs) => expr_has_narrow_cast(lhs) || expr_has_narrow_cast(rhs),
-        Expr::UnaryOp(_, expr) => expr_has_narrow_cast(expr),
-        Expr::FnCall(_, args) | Expr::EnumVariantWithData(_, _, args) => {
+    match &e.kind {
+        ExprKind::Cast(inner, ty) if is_narrow_int_target(ty) && !is_bare_numeric_literal(inner) => true,
+        ExprKind::Cast(inner, _) => expr_has_narrow_cast(inner),
+        ExprKind::BinOp(lhs, _, rhs) => expr_has_narrow_cast(lhs) || expr_has_narrow_cast(rhs),
+        ExprKind::UnaryOp(_, expr) => expr_has_narrow_cast(expr),
+        ExprKind::FnCall(_, args) | ExprKind::EnumVariantWithData(_, _, args) => {
             args.iter().any(expr_has_narrow_cast)
         }
-        Expr::MethodCall(recv, _, args) => {
+        ExprKind::MethodCall(recv, _, args) => {
             expr_has_narrow_cast(recv) || args.iter().any(expr_has_narrow_cast)
         }
-        Expr::Index(base, index) => expr_has_narrow_cast(base) || expr_has_narrow_cast(index),
-        Expr::FieldAccess(base, _) => expr_has_narrow_cast(base),
-        Expr::If(condition, then_branch, else_branch) => {
+        ExprKind::Index(base, index) => expr_has_narrow_cast(base) || expr_has_narrow_cast(index),
+        ExprKind::FieldAccess(base, _) => expr_has_narrow_cast(base),
+        ExprKind::If(condition, then_branch, else_branch) => {
             expr_has_narrow_cast(condition)
                 || expr_has_narrow_cast(then_branch)
                 || else_branch.as_ref().is_some_and(|e| expr_has_narrow_cast(e))
         }
-        Expr::Match(scrutinee, arms) => {
+        ExprKind::Match(scrutinee, arms) => {
             expr_has_narrow_cast(scrutinee) || arms.iter().any(|a| expr_has_narrow_cast(&a.body))
         }
-        Expr::Let(_, value, body) => expr_has_narrow_cast(value) || expr_has_narrow_cast(body),
-        Expr::Block(stmts) => stmts.iter().any(expr_has_narrow_cast),
-        Expr::Tuple(items) | Expr::ArrayLit(items) => items.iter().any(expr_has_narrow_cast),
-        Expr::RecordConstruct(_, fields) => fields.iter().any(|(_, v)| expr_has_narrow_cast(v)),
-        Expr::RecordUpdate(base, fields) => {
+        ExprKind::Let(_, value, body) => expr_has_narrow_cast(value) || expr_has_narrow_cast(body),
+        ExprKind::Block(stmts) => stmts.iter().any(expr_has_narrow_cast),
+        ExprKind::Tuple(items) | ExprKind::ArrayLit(items) => items.iter().any(expr_has_narrow_cast),
+        ExprKind::RecordConstruct(_, fields) => fields.iter().any(|(_, v)| expr_has_narrow_cast(v)),
+        ExprKind::RecordUpdate(base, fields) => {
             expr_has_narrow_cast(base) || fields.iter().any(|(_, v)| expr_has_narrow_cast(v))
         }
-        Expr::Some(expr) | Expr::Closure(_, expr) => expr_has_narrow_cast(expr),
-        Expr::Range(a, b) | Expr::For(_, a, b) => {
+        ExprKind::Some(expr) | ExprKind::Closure(_, expr) => expr_has_narrow_cast(expr),
+        ExprKind::Range(a, b) | ExprKind::For(_, a, b) => {
             expr_has_narrow_cast(a) || expr_has_narrow_cast(b)
         }
-        Expr::MacroRef(_, args) | Expr::NamespacedCall { args, .. } => {
+        ExprKind::MacroRef(_, args) | ExprKind::NamespacedCall { args, .. } => {
             args.iter().any(expr_has_narrow_cast)
         }
-        Expr::AddressOf {
+        ExprKind::AddressOf {
             args, with_params, ..
         } => {
             args.iter().any(expr_has_narrow_cast)
                 || with_params.iter().any(|(_, v)| expr_has_narrow_cast(v))
         }
-        Expr::Encode { value, .. } => expr_has_narrow_cast(value),
+        ExprKind::Encode { value, .. } => expr_has_narrow_cast(value),
         _ => false,
     }
 }
@@ -1675,32 +1720,16 @@ fn is_narrow_int_target(ty: &Type) -> bool {
 /// True when `e` indexes a `Vec` member (`m_x[i]`), not a `HashMap` slot.
 pub fn expr_has_vec_list_index(e: &Expr, entity: &Entity) -> bool {
     fn is_vec_member_base(base: &Expr, entity: &Entity) -> bool {
-        if let Expr::Ident(n) = base {
+        if let ExprKind::Ident(n) = &base.kind {
             return entity.members.iter().any(|m| {
                 m.name == *n && matches!(&m.ty, Type::Generic(name, _) if name == "Vec")
             });
         }
         false
     }
-    fn rec(e: &Expr, entity: &Entity) -> bool {
-        match e {
-            Expr::Index(base, _) if is_vec_member_base(base, entity) => true,
-            Expr::BinOp(l, _, r) => rec(l, entity) || rec(r, entity),
-            Expr::Cast(inner, _) | Expr::Some(inner) => rec(inner, entity),
-            Expr::If(c, t, el) => {
-                rec(c, entity)
-                    || rec(t, entity)
-                    || el.as_ref().is_some_and(|e| rec(e, entity))
-            }
-            Expr::Let(_, v, b) => rec(v, entity) || rec(b, entity),
-            Expr::Match(_, arms) => arms.iter().any(|arm| rec(&arm.body, entity)),
-            Expr::FnCall(_, args) | Expr::MethodCall(_, _, args) => {
-                args.iter().any(|a| rec(a, entity))
-            }
-            _ => false,
-        }
-    }
-    rec(e, entity)
+    // Every sub-expression, including array literals, comprehensions and
+    // namespaced-call arguments: the checked printer lifts the index wherever it is.
+    expr_any(e, &|x| matches!(&x.kind, ExprKind::Index(base, _) if is_vec_member_base(base, entity)))
 }
 
 fn gen_list_index_route_result(base: &Expr, idx: &Expr, ctx: &LeanExprCtx<'_>) -> String {
@@ -1717,54 +1746,56 @@ fn gen_list_index_route_result(base: &Expr, idx: &Expr, ctx: &LeanExprCtx<'_>) -
 }
 
 pub fn expr_has_checked_binop(e: &Expr) -> bool {
-    match e {
-        Expr::BinOp(lhs, op, rhs) => {
-            matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul)
-                || expr_has_checked_binop(lhs)
-                || expr_has_checked_binop(rhs)
+    expr_any(e, &|x| {
+        matches!(&x.kind, ExprKind::BinOp(_, BinOp::Add | BinOp::Sub | BinOp::Mul, _))
+    })
+}
+
+/// A `std::math` call whose 256-bit result the checked IR narrows back to
+/// its operand type with a check (C17): Panic(0x11) on EVM.
+pub fn expr_has_checked_math_call(e: &Expr) -> bool {
+    expr_any(e, &|x| {
+        matches!(&x.kind, ExprKind::NamespacedCall { namespace, name, .. }
+            if namespace == "std::math" && matches!(name.as_str(), "pow" | "abs" | "muldiv" | "muldivmod"))
+    })
+}
+
+fn expr_any(e: &Expr, p: &dyn Fn(&Expr) -> bool) -> bool {
+    if p(e) {
+        return true;
+    }
+    let any = |xs: &[Expr]| xs.iter().any(|x| expr_any(x, p));
+    match &e.kind {
+        ExprKind::BinOp(lhs, _, rhs) => expr_any(lhs, p) || expr_any(rhs, p),
+        ExprKind::UnaryOp(_, expr) => expr_any(expr, p),
+        ExprKind::FnCall(_, args) | ExprKind::EnumVariantWithData(_, _, args) => any(args),
+        ExprKind::MethodCall(recv, _, args) => expr_any(recv, p) || any(args),
+        ExprKind::Index(base, index) => expr_any(base, p) || expr_any(index, p),
+        ExprKind::FieldAccess(base, _) => expr_any(base, p),
+        ExprKind::If(condition, then_branch, else_branch) => {
+            expr_any(condition, p)
+                || expr_any(then_branch, p)
+                || else_branch.as_ref().is_some_and(|e| expr_any(e, p))
         }
-        Expr::UnaryOp(_, expr) => expr_has_checked_binop(expr),
-        Expr::FnCall(_, args) | Expr::EnumVariantWithData(_, _, args) => {
-            args.iter().any(expr_has_checked_binop)
+        ExprKind::Match(scrutinee, arms) => {
+            expr_any(scrutinee, p) || arms.iter().any(|a| expr_any(&a.body, p))
         }
-        Expr::MethodCall(recv, _, args) => {
-            expr_has_checked_binop(recv) || args.iter().any(expr_has_checked_binop)
+        ExprKind::Let(_, value, body) => expr_any(value, p) || expr_any(body, p),
+        ExprKind::Block(stmts) => any(stmts),
+        ExprKind::Tuple(items) | ExprKind::ArrayLit(items) => any(items),
+        ExprKind::RecordConstruct(_, fields) => fields.iter().any(|(_, v)| expr_any(v, p)),
+        ExprKind::RecordUpdate(base, fields) => {
+            expr_any(base, p) || fields.iter().any(|(_, v)| expr_any(v, p))
         }
-        Expr::Index(base, index) => expr_has_checked_binop(base) || expr_has_checked_binop(index),
-        Expr::FieldAccess(base, _) => expr_has_checked_binop(base),
-        Expr::If(condition, then_branch, else_branch) => {
-            expr_has_checked_binop(condition)
-                || expr_has_checked_binop(then_branch)
-                || else_branch
-                    .as_ref()
-                    .is_some_and(|e| expr_has_checked_binop(e))
+        ExprKind::Cast(expr, _) | ExprKind::Some(expr) | ExprKind::Closure(_, expr) => {
+            expr_any(expr, p)
         }
-        Expr::Match(scrutinee, arms) => {
-            expr_has_checked_binop(scrutinee) || arms.iter().any(|a| expr_has_checked_binop(&a.body))
-        }
-        Expr::Let(_, value, body) => expr_has_checked_binop(value) || expr_has_checked_binop(body),
-        Expr::Block(stmts) => stmts.iter().any(expr_has_checked_binop),
-        Expr::Tuple(items) | Expr::ArrayLit(items) => items.iter().any(expr_has_checked_binop),
-        Expr::RecordConstruct(_, fields) => fields.iter().any(|(_, v)| expr_has_checked_binop(v)),
-        Expr::RecordUpdate(base, fields) => {
-            expr_has_checked_binop(base) || fields.iter().any(|(_, v)| expr_has_checked_binop(v))
-        }
-        Expr::Cast(expr, _) | Expr::Some(expr) | Expr::Closure(_, expr) => {
-            expr_has_checked_binop(expr)
-        }
-        Expr::Range(a, b) | Expr::For(_, a, b) => {
-            expr_has_checked_binop(a) || expr_has_checked_binop(b)
-        }
-        Expr::MacroRef(_, args) | Expr::NamespacedCall { args, .. } => {
-            args.iter().any(expr_has_checked_binop)
-        }
-        Expr::AddressOf {
+        ExprKind::Range(a, b) | ExprKind::For(_, a, b) => expr_any(a, p) || expr_any(b, p),
+        ExprKind::MacroRef(_, args) | ExprKind::NamespacedCall { args, .. } => any(args),
+        ExprKind::AddressOf {
             args, with_params, ..
-        } => {
-            args.iter().any(expr_has_checked_binop)
-                || with_params.iter().any(|(_, v)| expr_has_checked_binop(v))
-        }
-        Expr::Encode { value, .. } => expr_has_checked_binop(value),
+        } => any(args) || with_params.iter().any(|(_, v)| expr_any(v, p)),
+        ExprKind::Encode { value, .. } => expr_any(value, p),
         _ => false,
     }
 }
@@ -1772,11 +1803,17 @@ pub fn expr_has_checked_binop(e: &Expr) -> bool {
 /// Lower `e` to a Lean term of type `RouteResult T`.
 /// Checked `+`/`-`/`*` (overflow-panic), `/`/`%`/`std::math::divc` (always),
 /// and narrowing `as uN` become `Cambrian.checked*` fail surfaces.
+#[track_caller]
 pub fn gen_expr_as_route_result(expr: &Expr, ctx: &LeanExprCtx<'_>) -> String {
+    assert!(
+        ctx.type_ctx.use_predictable_profile,
+        "legacy Lean printer reached on the default profile from {}",
+        std::panic::Location::caller()
+    );
     let overflow = ctx.type_ctx.overflow_panic && !ctx.type_ctx.use_nat_numerics;
     let nat = ctx.type_ctx.use_nat_numerics;
-    match expr {
-        Expr::BinOp(lhs, op, rhs)
+    match &expr.kind {
+        ExprKind::BinOp(lhs, op, rhs)
             if overflow && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul) =>
         {
             let signed = expr_is_signed(lhs, ctx) || expr_is_signed(rhs, ctx);
@@ -1791,7 +1828,7 @@ pub fn gen_expr_as_route_result(expr: &Expr, ctx: &LeanExprCtx<'_>) -> String {
             };
             bind_checked_binop(lhs, rhs, checked, ctx)
         }
-        Expr::BinOp(lhs, op, rhs)
+        ExprKind::BinOp(lhs, op, rhs)
             if !nat
                 && matches!(op, BinOp::Div | BinOp::Mod)
                 && !expr_is_nonzero_int_literal(rhs) =>
@@ -1806,7 +1843,7 @@ pub fn gen_expr_as_route_result(expr: &Expr, ctx: &LeanExprCtx<'_>) -> String {
             };
             bind_checked_binop(lhs, rhs, checked, ctx)
         }
-        Expr::NamespacedCall {
+        ExprKind::NamespacedCall {
             namespace,
             name,
             args,
@@ -1827,7 +1864,7 @@ pub fn gen_expr_as_route_result(expr: &Expr, ctx: &LeanExprCtx<'_>) -> String {
             };
             bind_checked_call(args, checked, ctx)
         }
-        Expr::Cast(inner, ty) if !nat && is_narrow_int_target(ty) && !is_bare_numeric_literal(inner)
+        ExprKind::Cast(inner, ty) if !nat && is_narrow_int_target(ty) && !is_bare_numeric_literal(inner)
         => {
             let bits = bitvec_width_of_type(ty, &ctx.type_ctx).unwrap_or(64);
             // Widen / same-width cannot overflow (Solidity 0.8). Signed
@@ -1849,16 +1886,16 @@ pub fn gen_expr_as_route_result(expr: &Expr, ctx: &LeanExprCtx<'_>) -> String {
                 }
             }
         }
-        Expr::FnCall(name, args) if ctx.pure_fns.iter().any(|f| f.name == *name && pure_fn_forces_fail(f, ctx.pure_fns)) =>
+        ExprKind::FnCall(name, args) if ctx.pure_fns.iter().any(|f| f.name == *name && pure_fn_forces_fail(f, ctx.pure_fns)) =>
         {
             bind_pure_fn_call(name, args, ctx)
         }
-        Expr::FnCall(name, args)
+        ExprKind::FnCall(name, args)
             if ctx.pure_fns.iter().any(|f| f.name == *name && !pure_fn_forces_fail(f, ctx.pure_fns)) =>
         {
             bind_total_pure_fn_call(name, args, ctx)
         }
-        Expr::NamespacedCall {
+        ExprKind::NamespacedCall {
             namespace,
             name,
             args,
@@ -1867,13 +1904,13 @@ pub fn gen_expr_as_route_result(expr: &Expr, ctx: &LeanExprCtx<'_>) -> String {
         {
             bind_std_math_minmax_route_result(name, args, ctx)
         }
-        Expr::BinOp(lhs, op, rhs)
+        ExprKind::BinOp(lhs, op, rhs)
             if expr_forces_fail_surface(lhs, ctx.pure_fns)
                 || expr_forces_fail_surface(rhs, ctx.pure_fns) =>
         {
             bind_total_binop(lhs, op, rhs, ctx)
         }
-        Expr::MethodCall(base, method, args)
+        ExprKind::MethodCall(base, method, args)
             if method == "fold" && args.len() == 2 =>
         {
             if let Some(term) =
@@ -1884,13 +1921,13 @@ pub fn gen_expr_as_route_result(expr: &Expr, ctx: &LeanExprCtx<'_>) -> String {
                 format!("(pure {})", gen_expr(expr, ctx))
             }
         }
-        Expr::If(condition, then_branch, Some(else_branch)) => {
+        ExprKind::If(condition, then_branch, Some(else_branch)) => {
             let c = gen_expr(condition, ctx);
             let t = gen_expr_as_route_result(then_branch, ctx);
             let e = gen_expr_as_route_result(else_branch, ctx);
             format!("(if {c} then {t} else {e})")
         }
-        Expr::Let(pat, value, body) => {
+        ExprKind::Let(pat, value, body) => {
             let name = pattern_to_lean(pat);
             let v = gen_expr_as_route_result(value, ctx);
             // Same map-binder tracking as `gen_let`: fail-mode `>>=`
@@ -1911,7 +1948,7 @@ pub fn gen_expr_as_route_result(expr: &Expr, ctx: &LeanExprCtx<'_>) -> String {
                 format!("({v} >>= fun {name} => {b})")
             }
         }
-        Expr::RecordUpdate(base, fields)
+        ExprKind::RecordUpdate(base, fields)
             if expr_forces_fail_surface(base, ctx.pure_fns)
                 || fields
                     .iter()
@@ -1919,8 +1956,8 @@ pub fn gen_expr_as_route_result(expr: &Expr, ctx: &LeanExprCtx<'_>) -> String {
         {
             bind_record_update_fail(base, fields, ctx)
         }
-        Expr::Match(scrutinee, arms) => gen_match_as_route_result(scrutinee, arms, ctx),
-        Expr::Index(base, idx) if try_gen_map_index(base, idx, ctx).is_none() => {
+        ExprKind::Match(scrutinee, arms) => gen_match_as_route_result(scrutinee, arms, ctx),
+        ExprKind::Index(base, idx) if try_gen_map_index(base, idx, ctx).is_none() => {
             gen_list_index_route_result(base, idx, ctx)
         }
         _ => format!("(pure {})", gen_expr(expr, ctx)),
@@ -1951,6 +1988,15 @@ fn lean_tuple_projection(field: &str) -> Option<String> {
 }
 
 pub(crate) fn pure_fn_forces_fail(f: &PureFn, pures: &[PureFn]) -> bool {
+    match super::checked::failing_override(&f.name) {
+        Some(fails) => fails,
+        None => legacy_pure_fn_forces_fail(f, pures),
+    }
+}
+
+/// The AST surface analysis the predictable profile and the frozen predictor
+/// keep (R1); the default profile asks the checked IR (P11b-6f).
+pub(crate) fn legacy_pure_fn_forces_fail(f: &PureFn, pures: &[PureFn]) -> bool {
     expr_forces_fail_surface(&f.body, pures)
 }
 
@@ -1978,9 +2024,12 @@ pub fn expr_forces_fail_surface_with_nat(
         if !nat_numerics && (expr_has_div0_op(e) || expr_has_narrow_cast(e)) {
             return true;
         }
-        match e {
-            Expr::FnCall(name, args) => {
-                let callee_fail = pures.iter().any(|f| {
+        match &e.kind {
+            ExprKind::FnCall(name, args) => {
+                // The default profile decides failing `pure fn`s from the
+                // checked IR (P11b-6f); the route fail-mode fact follows it.
+                let decided = super::checked::failing_override(name).filter(|_| pures.iter().any(|f| f.name == *name));
+                let callee_fail = decided.unwrap_or_else(|| pures.iter().any(|f| {
                     if f.name != *name {
                         return false;
                     }
@@ -1990,45 +2039,45 @@ pub fn expr_forces_fail_surface_with_nat(
                     let r = rec(&f.body, pures, nat_numerics, stack);
                     stack.remove(&f.name);
                     r
-                });
+                }));
                 callee_fail || args.iter().any(|a| rec(a, pures, nat_numerics, stack))
             }
-            Expr::MethodCall(recv, _, args) => {
+            ExprKind::MethodCall(recv, _, args) => {
                 rec(recv, pures, nat_numerics, stack)
                     || args.iter().any(|a| rec(a, pures, nat_numerics, stack))
             }
-            Expr::BinOp(l, _, r) => {
+            ExprKind::BinOp(l, _, r) => {
                 rec(l, pures, nat_numerics, stack) || rec(r, pures, nat_numerics, stack)
             }
-            Expr::Cast(inner, _) | Expr::Some(inner) | Expr::Closure(_, inner) => {
+            ExprKind::Cast(inner, _) | ExprKind::Some(inner) | ExprKind::Closure(_, inner) => {
                 rec(inner, pures, nat_numerics, stack)
             }
-            Expr::If(c, t, el) => {
+            ExprKind::If(c, t, el) => {
                 rec(c, pures, nat_numerics, stack)
                     || rec(t, pures, nat_numerics, stack)
                     || el
                         .as_ref()
                         .is_some_and(|e| rec(e, pures, nat_numerics, stack))
             }
-            Expr::Let(_, v, b) => {
+            ExprKind::Let(_, v, b) => {
                 rec(v, pures, nat_numerics, stack) || rec(b, pures, nat_numerics, stack)
             }
-            Expr::Match(_, arms) => arms
+            ExprKind::Match(_, arms) => arms
                 .iter()
                 .any(|arm| rec(&arm.body, pures, nat_numerics, stack)),
-            Expr::Block(stmts) | Expr::Tuple(stmts) | Expr::ArrayLit(stmts) => {
+            ExprKind::Block(stmts) | ExprKind::Tuple(stmts) | ExprKind::ArrayLit(stmts) => {
                 stmts.iter().any(|s| rec(s, pures, nat_numerics, stack))
             }
-            Expr::RecordUpdate(base, fields) => {
+            ExprKind::RecordUpdate(base, fields) => {
                 rec(base, pures, nat_numerics, stack)
                     || fields
                         .iter()
                         .any(|(_, e)| rec(e, pures, nat_numerics, stack))
             }
-            Expr::RecordConstruct(_, fields) => fields
+            ExprKind::RecordConstruct(_, fields) => fields
                 .iter()
                 .any(|(_, e)| rec(e, pures, nat_numerics, stack)),
-            Expr::NamespacedCall { args, .. } => {
+            ExprKind::NamespacedCall { args, .. } => {
                 args.iter().any(|a| rec(a, pures, nat_numerics, stack))
             }
             _ => false,
@@ -2138,25 +2187,6 @@ fn bind_checked_call(args: &[Expr], checked: &str, ctx: &LeanExprCtx<'_>) -> Str
     )
 }
 
-/// Sequence fail-surface message arguments before embedding them in a total
-/// callee (`Dispatch.*`, `Routes.*`, extern axiom, …) that expects unwrapped
-/// `U256` / record values, not `RouteResult`.
-pub(crate) fn bind_message_args_for_total_call(
-    args: &[Expr],
-    ctx: &LeanExprCtx<'_>,
-    build_call: impl Fn(&[String]) -> String,
-) -> String {
-    bind_args_route_result(
-        args,
-        ctx,
-        || {
-            let terms: Vec<String> = args.iter().map(|a| gen_expr(a, ctx)).collect();
-            build_call(&terms)
-        },
-        |binders, _arg_exprs| build_call(binders),
-    )
-}
-
 /// Sequence `args` left-to-right with `>>=` when any arg is not `(pure …)`.
 fn bind_args_route_result(
     args: &[Expr],
@@ -2223,7 +2253,7 @@ fn bind_total_pure_fn_call(name: &str, args: &[Expr], ctx: &LeanExprCtx<'_>) -> 
         .iter()
         .find(|f| f.name == name)
         .expect("bind_total_pure_fn_call: missing pure fn");
-    let call = Expr::FnCall(name.to_string(), args.to_vec());
+    let call = Expr::new(ExprKind::FnCall(name.to_string(), args.to_vec()));
     bind_args_route_result(
         args,
         ctx,
@@ -2324,7 +2354,7 @@ pub(crate) fn strip_pure_wrap(term: &str) -> Option<&str> {
 /// `Simple` return type). A fail-mode call is bound before use, so its
 /// operand is the payload of that width too.
 fn pure_fn_call_width(expr: &Expr, ctx: &LeanExprCtx<'_>) -> Option<u32> {
-    let Expr::FnCall(name, _) = expr else { return None };
+    let ExprKind::FnCall(name, _) = &expr.kind else { return None };
     let f = ctx.pure_fns.iter().find(|f| &f.name == name)?;
     type_bitvec_width(&f.return_type)
 }
@@ -2339,7 +2369,7 @@ pub(crate) fn coerce_result_to_width(
     ctx: &LeanExprCtx<'_>,
 ) -> String {
     if bitvec_width(expr, ctx).is_none() {
-        if let (Some(src), Expr::FnCall(name, _)) = (pure_fn_call_width(expr, ctx), expr) {
+        if let (Some(src), ExprKind::FnCall(name, _)) = (pure_fn_call_width(expr, ctx), &expr.kind) {
             let signed = ctx
                 .pure_fns
                 .iter()
@@ -2625,8 +2655,8 @@ fn gen_binop(lhs: &Expr, op: &BinOp, rhs: &Expr, ctx: &LeanExprCtx<'_>) -> Strin
 /// else (arithmetic results, function calls, etc.) so the caller can
 /// fall back to emitting the operands verbatim.
 pub(crate) fn bitvec_width(expr: &Expr, ctx: &LeanExprCtx<'_>) -> Option<u32> {
-    match expr {
-        Expr::Ident(name) => {
+    match &expr.kind {
+        ExprKind::Ident(name) => {
             // Route params / let-bound vars (typed by signature).
             if let Some(p) = ctx
                 .entity
@@ -2647,8 +2677,8 @@ pub(crate) fn bitvec_width(expr: &Expr, ctx: &LeanExprCtx<'_>) -> Option<u32> {
             }
             None
         }
-        Expr::FieldAccess(_, _) => None,
-        Expr::SysField(name) => match name.as_str() {
+        ExprKind::FieldAccess(_, _) => None,
+        ExprKind::SysField(name) => match name.as_str() {
             "timestamp" | "now" => Some(64),
             "chainid" | "chainId" => Some(256),
             "blockNumber" | "block_number" | "number" => Some(256),
@@ -2656,15 +2686,15 @@ pub(crate) fn bitvec_width(expr: &Expr, ctx: &LeanExprCtx<'_>) -> Option<u32> {
             "address" => Some(160),
             _ => None,
         },
-        Expr::MsgField(name) => match name.as_str() {
+        ExprKind::MsgField(name) => match name.as_str() {
             "value" => Some(256),
             "sender" => Some(160),
             _ => None,
         },
-        Expr::NamespacedCall {
+        ExprKind::NamespacedCall {
             namespace, name, ..
         }
-        | Expr::EnumVariantWithData(namespace, name, _) => {
+        | ExprKind::EnumVariantWithData(namespace, name, _) => {
             match (namespace.as_str(), name.as_str()) {
                 ("evm", "keccak256") => Some(256),
                 ("evm", "keccak256Packed") => Some(256),
@@ -2742,9 +2772,9 @@ fn gen_fn_call(name: &str, args: &[Expr], ctx: &LeanExprCtx<'_>) -> String {
     // term. The inner `.state(...)` is consumed here (it is not a
     // standalone value), so it never reaches the unsupported-method path.
     if name == "addressOf" && args.len() == 1 {
-        if let Expr::MethodCall(base, m, state_args) = &args[0] {
+        if let ExprKind::MethodCall(base, m, state_args) = &args[0].kind {
             if m == "state" {
-                if let Expr::Ident(entity_name) = base.as_ref() {
+                if let ExprKind::Ident(entity_name) = &base.as_ref().kind {
                     if let Some(term) = create2_address_term(entity_name, state_args, ctx) {
                         return term;
                     }
@@ -2755,6 +2785,18 @@ fn gen_fn_call(name: &str, args: &[Expr], ctx: &LeanExprCtx<'_>) -> String {
 
     let parts: Vec<String> = args.iter().map(|a| gen_expr(a, ctx)).collect();
     let arg_str = parts.join(" ");
+
+    if name == "hashOf" && !ctx.type_ctx.use_predictable_profile {
+        use super::evm::abi_encoding::{hash_input_bytes, EncodingMode};
+        if let Some(bytes) = hash_input_bytes(EncodingMode::Structured, args, &parts, ctx) {
+            let call = format!("(Cambrian.keccakBytes {})", bytes);
+            return if ctx.type_ctx.use_nat_numerics {
+                format!("({}).toNat", call)
+            } else {
+                call
+            };
+        }
+    }
 
     // Prelude-provided helpers come first so user code can't shadow
     // them. Currently empty in P1; populated in tandem with the
@@ -2962,7 +3004,7 @@ fn gen_if(cond: &Expr, then_e: &Expr, else_e: Option<&Expr>, ctx: &LeanExprCtx<'
 /// is not an in-program entity (extern / unknown targets have no
 /// `.address` helper). Shared by the three surface spellings:
 /// `<E>.address(args)`, `addressOf(<E>.state(args))`, and the
-/// `Expr::AddressOf` keyword form. Formatting is domain-owned via
+/// `ExprKind::AddressOf` keyword form. Formatting is domain-owned via
 /// [`LeanDomain::entity_address_term`].
 fn create2_address_term(entity: &str, id_args: &[Expr], ctx: &LeanExprCtx<'_>) -> Option<String> {
     if !ctx
@@ -2984,8 +3026,8 @@ fn create2_address_term(entity: &str, id_args: &[Expr], ctx: &LeanExprCtx<'_>) -
 /// named `address` (LEAN-H11 / T-LEAN-009).
 fn try_instance_address_accessor(inner: &Expr, ctx: &LeanExprCtx<'_>) -> Option<String> {
     let inst_var = ctx.instance_var.as_deref()?;
-    match inner {
-        Expr::Ident(name) if name == inst_var => {
+    match &inner.kind {
+        ExprKind::Ident(name) if name == inst_var => {
             Some(format!("({}.address {})", ctx.entity.name, inst_var))
         }
         _ => None,
@@ -2998,8 +3040,14 @@ fn try_instance_address_accessor(inner: &Expr, ctx: &LeanExprCtx<'_>) -> Option<
 /// position is Cambrian's spelling of the zero address, which on the
 /// Lean (`BitVec 160`) model is `0` — a bare `""` there would otherwise
 /// be a `String` and fail to type-check.
+#[track_caller]
 pub(crate) fn gen_expr_as_type(expr: &Expr, expected: &Type, ctx: &LeanExprCtx<'_>) -> String {
-    if let Expr::StringLiteral(s) = expr {
+    assert!(
+        ctx.type_ctx.use_predictable_profile,
+        "legacy Lean printer reached on the default profile from {}",
+        std::panic::Location::caller()
+    );
+    if let ExprKind::StringLiteral(s) = &expr.kind {
         if s.is_empty() && lower_type(expected, &ctx.type_ctx) == "Cambrian.Address" {
             return "(0 : Cambrian.Address)".to_string();
         }
@@ -3102,9 +3150,9 @@ fn gen_let(pat: &Pattern, value: &Expr, body: &Expr, ctx: &LeanExprCtx<'_>) -> S
 /// `expr` has a declared unsigned integer type, whatever the ambient
 /// `expected_signed` says: `u8 as i16` widens with zeros, not the sign bit.
 fn source_is_unsigned(expr: &Expr, ctx: &LeanExprCtx<'_>) -> bool {
-    let ty = match expr {
-        Expr::Ident(name) => declared_ident_type(name, ctx),
-        Expr::Cast(_, ty) => Some(ty.clone()),
+    let ty = match &expr.kind {
+        ExprKind::Ident(name) => declared_ident_type(name, ctx),
+        ExprKind::Cast(_, ty) => Some(ty.clone()),
         _ => None,
     };
     ty.is_some_and(|t| matches!(&t, Type::Simple(s) if !s.starts_with('i')) && type_bitvec_width(&t).is_some())
@@ -3156,17 +3204,17 @@ fn declared_ident_type(name: &str, ctx: &LeanExprCtx<'_>) -> Option<Type> {
 /// Best-effort: `expr` has type `HashMap<_, _>`.
 pub(crate) fn map_type_of(expr: &Expr, ctx: &LeanExprCtx<'_>) -> Option<Type> {
     let type_is_map = |t: &Type| matches!(t, Type::Generic(n, p) if n == "HashMap" && p.len() == 2);
-    match expr {
-        Expr::Ident(n) => ctx
+    match &expr.kind {
+        ExprKind::Ident(n) => ctx
             .entity
             .members
             .iter()
             .find(|m| &m.name == n && member_is_hashmap(m))
             .map(|m| m.ty.clone())
             .or_else(|| declared_ident_type(n, ctx).filter(type_is_map)),
-        Expr::FieldAccess(base, field) => {
-            let rec = match base.as_ref() {
-                Expr::Ident(n) => match declared_ident_type(n, ctx)? {
+        ExprKind::FieldAccess(base, field) => {
+            let rec = match &base.as_ref().kind {
+                ExprKind::Ident(n) => match declared_ident_type(n, ctx)? {
                     Type::Simple(s) => s,
                     _ => return None,
                 },
@@ -3174,20 +3222,20 @@ pub(crate) fn map_type_of(expr: &Expr, ctx: &LeanExprCtx<'_>) -> Option<Type> {
             };
             record_field_type(&rec, field, ctx).filter(type_is_map)
         }
-        Expr::Index(base, _) => match map_type_of(base, ctx) {
+        ExprKind::Index(base, _) => match map_type_of(base, ctx) {
             Some(Type::Generic(_, params)) if params.len() == 2 && type_is_map(&params[1]) => {
                 Some(params[1].clone())
             }
             _ => None,
         },
-        Expr::MethodCall(base, m, _) if matches!(m.as_str(), "insert" | "update" | "remove") => {
+        ExprKind::MethodCall(base, m, _) if matches!(m.as_str(), "insert" | "update" | "remove") => {
             map_type_of(base, ctx)
         }
-        Expr::If(_, t, e) => {
+        ExprKind::If(_, t, e) => {
             map_type_of(t, ctx).or_else(|| e.as_ref().and_then(|x| map_type_of(x, ctx)))
         }
-        Expr::Block(items) => items.last().and_then(|e| map_type_of(e, ctx)),
-        Expr::Let(_, _, body) => map_type_of(body, ctx),
+        ExprKind::Block(items) => items.last().and_then(|e| map_type_of(e, ctx)),
+        ExprKind::Let(_, _, body) => map_type_of(body, ctx),
         _ => None,
     }
 }
@@ -3226,7 +3274,7 @@ fn gen_record_ctor(name: &str, fields: &[(String, Expr)], ctx: &LeanExprCtx<'_>)
         .map(|(fname, fexpr)| {
             format!(
                 "{} := {}",
-                super::core::types::lean_safe_ident(fname),
+                super::core::types::lean_field_ident(fname),
                 gen_expr(fexpr, ctx)
             )
         })
@@ -3244,7 +3292,7 @@ fn gen_record_update(base: &Expr, updates: &[(String, Expr)], ctx: &LeanExprCtx<
         .map(|(fname, fexpr)| {
             format!(
                 "{} := {}",
-                super::core::types::lean_safe_ident(fname),
+                super::core::types::lean_field_ident(fname),
                 gen_expr(fexpr, ctx)
             )
         })
@@ -3253,6 +3301,11 @@ fn gen_record_update(base: &Expr, updates: &[(String, Expr)], ctx: &LeanExprCtx<
 }
 
 fn gen_cast(inner: &Expr, target: &Type, ctx: &LeanExprCtx<'_>) -> String {
+    // `x as Address<I>` (C37) keeps the address: every typed address is a
+    // `Cambrian.Address`.
+    if matches!(target, Type::TypedAddress(_)) {
+        return gen_expr(inner, ctx);
+    }
     let mut inner_ctx = dup_expr_ctx(ctx);
     // Preserve source signedness when casting away from a signed type so
     // widen uses `signExtend` rather than unsigned `castWidth`.
@@ -3263,9 +3316,19 @@ fn gen_cast(inner: &Expr, target: &Type, ctx: &LeanExprCtx<'_>) -> String {
     let target_lean = lower_type(target, &ctx.type_ctx);
     // Under `numerics: nat` integer scalars lower to `Nat` / `Int`.
     if ctx.type_ctx.use_nat_numerics {
+        // An address stays a `BitVec 160`; casting it to an integer reads its value.
+        let from_address = arm_result_type(inner, ctx, &[], None, 0)
+            .or_else(|| match &inner.kind {
+                ExprKind::Ident(n) => declared_ident_type(n, ctx),
+                _ => None,
+            })
+            .map(|t| resolve_alias_type(t, ctx))
+            .is_some_and(|t| matches!(t, Type::TypedAddress(_)) || matches!(&t, Type::Simple(n) if n == "address"));
         match target_lean.as_str() {
+            "Nat" if from_address => return format!("(({}).toNat)", i),
+            "Int" if from_address => return format!("(Int.ofNat ({}).toNat)", i),
             "Nat" => {
-                if expr_is_signed(inner, ctx) || matches!(inner, Expr::UnaryOp(UnaryOp::Neg, _)) {
+                if expr_is_signed(inner, ctx) || matches!(&inner.kind, ExprKind::UnaryOp(UnaryOp::Neg, _)) {
                     // Negative Int → Nat: Lean's `Int.toNat` maps negatives to 0.
                     return format!("(Int.toNat ({}))", i);
                 }
@@ -3274,8 +3337,8 @@ fn gen_cast(inner: &Expr, target: &Type, ctx: &LeanExprCtx<'_>) -> String {
             "Int" => {
                 if expr_is_signed(inner, ctx)
                     || matches!(
-                        inner,
-                        Expr::UnaryOp(UnaryOp::Neg, _) | Expr::IntLiteral(_)
+                        &inner.kind,
+                        ExprKind::UnaryOp(UnaryOp::Neg, _) | ExprKind::IntLiteral(_)
                     )
                 {
                     return format!("({})", i);
@@ -3455,6 +3518,9 @@ fn gen_match(scrutinee: &Expr, arms: &[MatchArm], ctx: &LeanExprCtx<'_>) -> Stri
 /// (no ambient BitVec ascription) before wrapping in `BitVec.ofNat` —
 /// otherwise operands are already `: BitVec W` and `ofNat` sees BitVec.
 fn ascribe_literal_match_arm(body: &Expr, term: &str, ctx: &LeanExprCtx<'_>) -> String {
+    if ctx.type_ctx.use_nat_numerics {
+        return term.to_string();
+    }
     let Some(width) = ctx.expected_bitvec_width else {
         return term.to_string();
     };
@@ -3771,8 +3837,8 @@ fn arm_result_type<'a>(
 ) -> Option<Type> {
     let simple = |n: &str| Some(Type::Simple(n.to_string()));
     let sub = |e: &Expr| arm_result_type(e, ctx, binders, lets, depth);
-    match expr {
-        Expr::Ident(name) => {
+    match &expr.kind {
+        ExprKind::Ident(name) => {
             if let Some((_, ty)) = binders.iter().find(|(n, _)| n == name) {
                 return Some((*ty).clone());
             }
@@ -3797,16 +3863,16 @@ fn arm_result_type<'a>(
             local_let_type(name, ctx, lets, depth)
         }
         // `^m_x` is the pre-phase value of member `m_x` — same declared type.
-        Expr::TemporalRef(name) => ctx
+        ExprKind::TemporalRef(name) => ctx
             .entity
             .members
             .iter()
             .find(|m| &m.name == name)
             .map(|m| m.ty.clone()),
-        Expr::Cast(_, ty) => Some(ty.clone()),
-        Expr::BoolLiteral(_) => simple("bool"),
-        Expr::StringLiteral(_) => simple("String"),
-        Expr::SysField(name) => match name.as_str() {
+        ExprKind::Cast(_, ty) => Some(ty.clone()),
+        ExprKind::BoolLiteral(_) => simple("bool"),
+        ExprKind::StringLiteral(_) => simple("String"),
+        ExprKind::SysField(name) => match name.as_str() {
             "timestamp" | "now" => simple("u64"),
             "chainid" | "chainId" | "blockNumber" | "block_number" | "number" | "balance" => {
                 simple("U256")
@@ -3814,32 +3880,32 @@ fn arm_result_type<'a>(
             "address" => simple("address"),
             _ => None,
         },
-        Expr::MsgField(name) => match name.as_str() {
+        ExprKind::MsgField(name) => match name.as_str() {
             "value" => simple("U256"),
             "sender" => simple("address"),
             "timestamp" => simple("u64"),
             _ => None,
         },
         // `m[k]` → the map's value type; `v[i]` → the vector's element type.
-        Expr::Index(base, _) => match resolve_alias_type(sub(base)?, ctx) {
+        ExprKind::Index(base, _) => match resolve_alias_type(sub(base)?, ctx) {
             Type::Generic(n, params) if n == "HashMap" && params.len() == 2 => {
                 Some(params[1].clone())
             }
             Type::Generic(n, params) if n == "Vec" && params.len() == 1 => Some(params[0].clone()),
             _ => None,
         },
-        Expr::FieldAccess(base, field) => match resolve_alias_type(sub(base)?, ctx) {
+        ExprKind::FieldAccess(base, field) => match resolve_alias_type(sub(base)?, ctx) {
             Type::Simple(rec) => record_field_type(&rec, field, ctx),
             _ => None,
         },
         // `vec.len()` is emitted with a hardcoded `U256` ascription.
-        Expr::MethodCall(_, name, args) if name == "len" && args.is_empty() => simple("U256"),
-        Expr::FnCall(name, _) => ctx
+        ExprKind::MethodCall(_, name, args) if name == "len" && args.is_empty() => simple("U256"),
+        ExprKind::FnCall(name, _) => ctx
             .pure_fns
             .iter()
             .find(|f| &f.name == name)
             .map(|f| f.return_type.clone()),
-        Expr::BinOp(lhs, op, rhs) => match op {
+        ExprKind::BinOp(lhs, op, rhs) => match op {
             BinOp::Eq
             | BinOp::Ne
             | BinOp::Lt
@@ -3853,29 +3919,29 @@ fn arm_result_type<'a>(
             // operand has no type — so take the first operand that resolves.
             _ => sub(lhs).or_else(|| sub(rhs)),
         },
-        Expr::UnaryOp(op, inner) => match op {
+        ExprKind::UnaryOp(op, inner) => match op {
             UnaryOp::Not => simple("bool"),
             UnaryOp::Neg | UnaryOp::Deref => sub(inner),
         },
-        Expr::If(_, then_e, Some(else_e)) => sub(then_e).or_else(|| sub(else_e)),
+        ExprKind::If(_, then_e, Some(else_e)) => sub(then_e).or_else(|| sub(else_e)),
         // A nested `match` — SECOND SCAN ONLY, so the first scan (and with it
         // every motive the emitter spells today) is left untouched.
-        Expr::Match(_, inner) if lets.is_some() => {
+        ExprKind::Match(_, inner) if lets.is_some() => {
             nested_match_type(inner, ctx, binders, lets, depth)
         }
         // Block form `{ let r = …; r }` (how a record literal reaches a `let`)
         // and its tail — second scan only, same reason. The block's own binder
         // shadows any route-local binding of that name, so it is poisoned
         // before the tail is read.
-        Expr::Let(pat, _, body) if lets.is_some() => {
+        ExprKind::Let(pat, _, body) if lets.is_some() => {
             let mut inner = lets?.clone();
             poison_pattern(pat, &mut inner);
             arm_result_type(body, ctx, binders, Some(&inner), depth)
         }
-        Expr::Block(items) if lets.is_some() => {
+        ExprKind::Block(items) if lets.is_some() => {
             arm_result_type(items.last()?, ctx, binders, lets, depth)
         }
-        Expr::EnumVariant(en, _) | Expr::EnumVariantWithData(en, _, _)
+        ExprKind::EnumVariant(en, _) | ExprKind::EnumVariantWithData(en, _, _)
             if !is_namespace(en) && lookup_enum_variants(en, ctx).is_some() =>
         {
             simple(en)
@@ -4031,6 +4097,7 @@ fn collect_action_lets<'a>(action: &'a RouteAction, out: &mut RouteLets<'a>) {
                 collect_action_lets(a, out);
             }
         }
+        RouteAction::OnRevert { action, throw } => { collect_action_lets(action, out); collect_action_lets(throw, out); }
         RouteAction::Rescue { action, .. } => collect_action_lets(action, out),
         _ => {}
     }
@@ -4043,8 +4110,8 @@ fn bind_let_pattern<'a>(pat: &Pattern, value: &'a Expr, out: &mut RouteLets<'a>)
         // `let (a, b) = (e₁, e₂)` is positional, so each binder is typed by its
         // own component. Destructuring anything else (a call, a member, a tuple
         // of a different arity) is not read component-wise here.
-        Pattern::Tuple(parts) => match value {
-            Expr::Tuple(items) if items.len() == parts.len() => {
+        Pattern::Tuple(parts) => match &value.kind {
+            ExprKind::Tuple(items) if items.len() == parts.len() => {
                 for (p, v) in parts.iter().zip(items.iter()) {
                     bind_let_pattern(p, v, out);
                 }
@@ -4225,7 +4292,7 @@ fn match_pattern_to_lean(pat: &MatchPattern, ctx: &LeanExprCtx<'_>) -> String {
             format!(
                 "{}.{}",
                 qualify_enum_ref(en, ctx),
-                sanitize_variant(variant)
+                lean_enum_ctor(variant)
             )
         }
         MatchPattern::EnumVariantWithData(en, variant, parts) => {
@@ -4233,7 +4300,7 @@ fn match_pattern_to_lean(pat: &MatchPattern, ctx: &LeanExprCtx<'_>) -> String {
             format!(
                 "{}.{} {}",
                 qualify_enum_ref(en, ctx),
-                sanitize_variant(variant),
+                lean_enum_ctor(variant),
                 bound.join(" "),
             )
         }
@@ -4292,29 +4359,6 @@ pub(crate) fn pattern_to_lean(pat: &Pattern) -> String {
 /// can never turn a future forbidden-token scan into a false positive.
 const LET_NONE_DROPPED_COMMENT: &str =
     "/- predictable: `let none = …` contributes no term (vacuous guard: `_` binder, both arms `()`) -/";
-
-/// Lower `let pat = value` in a route body. When `fail_mode` is set, the
-/// RHS uses [`gen_expr_as_route_result`] (PW3-O-006 / T-ARCH-001) so
-/// checked div/overflow in intermediate lets propagate like `return`.
-pub(crate) fn lower_fail_mode_let_stmts(
-    pat: &Pattern,
-    value: &Expr,
-    ctx: &LeanExprCtx<'_>,
-    fail_mode: bool,
-) -> Vec<String> {
-    if !fail_mode {
-        return vec![lower_let_binding(pat, &gen_expr(value, ctx))];
-    }
-    let rr = gen_expr_as_route_result(value, ctx);
-    if let Some(inner) = strip_pure_wrap(&rr) {
-        vec![lower_let_binding(pat, inner)]
-    } else {
-        vec![
-            format!("let __cam_let_rhs ← {}", rr.trim()),
-            lower_let_binding(pat, "__cam_let_rhs"),
-        ]
-    }
-}
 
 /// Lower a Cam `let <pat> = <value>` statement to a Lean binding (no
 /// trailing newline). Refutable `some`/`none` patterns cannot be Lean
@@ -4436,7 +4480,8 @@ mod tests {
                 &e.records,
                 &e.enums,
                 &e.type_aliases,
-                crate::codegen::lean::LeanProfile::DEFAULT,
+                // This printer serves only the predictable profile (P11b-6f).
+                crate::codegen::lean::LeanProfile { predictable: true, ..crate::codegen::lean::LeanProfile::DEFAULT },
             ),
             entity: e,
             local_enums: &e.enums,
@@ -4469,11 +4514,11 @@ mod tests {
         let p = dummy_program();
         let e = dummy_entity("E");
         let ctx = ctx_for(&p, &e);
-        let expr = Expr::BinOp(
-            Box::new(Expr::IntLiteral(U256::ONE)),
+        let expr = Expr::new(ExprKind::BinOp(
+            Box::new(Expr::new(ExprKind::IntLiteral(U256::ONE))),
             BinOp::Add,
-            Box::new(Expr::IntLiteral(U256::from_u128(2))),
-        );
+            Box::new(Expr::new(ExprKind::IntLiteral(U256::from_u128(2)))),
+        ));
         let s = gen_expr(&expr, &ctx);
         assert!(s.contains(" + "), "expected '+' in {}", s);
     }
@@ -4491,7 +4536,7 @@ mod tests {
             span: Span::none(),
         });
         let ctx = ctx_for(&p, &e);
-        let s = gen_expr(&Expr::Ident("m_count".into()), &ctx);
+        let s = gen_expr(&Expr::new(ExprKind::Ident("m_count".into())), &ctx);
         assert_eq!(s, "s.m_count");
     }
 
@@ -4509,7 +4554,7 @@ mod tests {
         });
         let mut ctx = ctx_for(&p, &e);
         ctx.route_params.insert("amount".into());
-        let s = gen_expr(&Expr::Ident("amount".into()), &ctx);
+        let s = gen_expr(&Expr::new(ExprKind::Ident("amount".into())), &ctx);
         assert_eq!(s, "amount");
     }
 
@@ -4525,7 +4570,7 @@ mod tests {
             transforms: vec![crate::ast::MemberTransform {
                 route_name: "bump".into(),
                 params: vec![Pattern::Ident("amount".into())],
-                body: Expr::IntLiteral(U256::ZERO),
+                body: Expr::new(ExprKind::IntLiteral(U256::ZERO)),
                 phase: Some("inc".into()),
                 span: Span::none(),
             }],
@@ -4535,9 +4580,13 @@ mod tests {
         ctx.route_name = Some("bump".into());
         ctx.phase_name = Some("inc".into());
         ctx.route_arg_names = vec!["amount".into()];
-        let s = gen_expr(&Expr::TemporalRef("m_a".into()), &ctx);
+        ctx.in_transform = true;
+        let s = gen_expr(&Expr::new(ExprKind::TemporalRef("m_a".into())), &ctx);
         assert!(s.contains("TwoMember.Members.M_m_a.bump_inc"), "got {}", s);
         assert!(s.contains("amount"), "got {}", s);
+        ctx.in_transform = false;
+        let s = gen_expr(&Expr::new(ExprKind::TemporalRef("m_a".into())), &ctx);
+        assert_eq!(s, format!("{}.m_a", ctx.state_var), "a route action reads the committed state");
     }
 
     #[test]
@@ -4553,7 +4602,7 @@ mod tests {
             transforms: vec![crate::ast::MemberTransform {
                 route_name: "bump".into(),
                 params: vec![Pattern::Ident("amount".into())],
-                body: Expr::IntLiteral(U256::ZERO),
+                body: Expr::new(ExprKind::IntLiteral(U256::ZERO)),
                 phase: Some("inc".into()),
                 span: Span::none(),
             }],
@@ -4564,7 +4613,7 @@ mod tests {
         ctx.route_name = Some("bump".into());
         ctx.phase_name = Some("mirror".into());
         ctx.route_arg_names = vec!["amount".into()];
-        let s = gen_expr(&Expr::TemporalRef("m_a".into()), &ctx);
+        let s = gen_expr(&Expr::new(ExprKind::TemporalRef("m_a".into())), &ctx);
         assert_eq!(s, "s.m_a");
     }
 
@@ -4573,7 +4622,7 @@ mod tests {
         let p = dummy_program();
         let e = dummy_entity("E");
         let ctx = ctx_for(&p, &e);
-        let s = gen_expr(&Expr::MsgField("sender".into()), &ctx);
+        let s = gen_expr(&Expr::new(ExprKind::MsgField("sender".into())), &ctx);
         assert_eq!(s, "ctx.sender");
     }
 }

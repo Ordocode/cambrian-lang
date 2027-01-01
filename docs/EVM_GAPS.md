@@ -32,7 +32,7 @@ Priority is informational. It does not commit any work.
 
 Sections:
 
-1. [Codegen fallbacks in the EVM backend](#1-codegen-fallbacks-in-the-evm-backend) — every `revert(...)` stub, no-op comment, or silent default in the lowering pipeline (`solidity/core/expr.rs`, `solidity/core/iter.rs`, `solidity/evm/emitter.rs`, `solidity/evm/route.rs`, etc.).
+1. [Codegen fallbacks in the EVM backend](#1-codegen-fallbacks-in-the-evm-backend) — every `revert(...)` stub, no-op comment, or silent default in the lowering pipeline (`solidity/core/checked.rs`, `solidity/core/types.rs`, `solidity/evm/route.rs`, etc.).
 2. [Solidity features missing from the Cambrian surface](#2-solidity-features-missing-from-the-cambrian-surface) — features that are not reachable today because the surface syntax doesn't exist.
 3. [By-design TVM↔EVM mismatches](#3-by-design-tvmevm-mismatches) — re-citations of the internal tracker's Semantic Gap Summary for completeness.
 4. [Cross-target test gaps](#4-cross-target-test-gaps) — sites where `test`/`fuzz`/`invariant` lowering silently skips on EVM.
@@ -45,11 +45,14 @@ The EVM backend no longer uses a monolithic `codegen/evm.rs`. Lowering lives und
 
 | Area | Path | Examples |
 | --- | --- | --- |
-| **SolidityCore** | `solidity/core/` | `types.rs` (`infer_let_type_entity`, `InferSolMode`, `actual_sol_type`), `expr.rs` (`gen_expr_hoisted`), `iter.rs` (`gen_for_loop`, `gen_fold_loop`, `lower_iter_chain`), `pure.rs`, `ctx.rs` (`EmitScope`) |
-| **EvmSolidity** | `solidity/evm/` | `route.rs`, `emitter.rs` (`EvmActionEmitter`), `entity.rs`, `factory.rs`, `transform.rs` (`gen_mapping_transform_split`) |
-| **Harness** | `evm_test_codegen.rs`, `evm_revm_test_codegen.rs` | Foundry / revm test emission |
+| **SolidityCore** | `solidity/core/` | `checked.rs` (prints the checked IR: route bodies, transforms, `pure fn`s, loops, `match`, sends), `types.rs` (`sol_type_entity`, defaults, checked narrowing), `pure.rs` (stdlib helpers), `expr.rs` (`msg::` / `sys::` / `evm::` tables), `ctx.rs` |
+| **EvmSolidity** | `solidity/evm/` | `route.rs`, `entity.rs`, `factory.rs`, `upgrade.rs`, `interface.rs`, `analysis.rs` (which members need `_exists` / `_keys` companions) |
+| **Harness** | `evm_test_codegen.rs` | Foundry test emission |
 
-Type-inference hardening (audit 2026-09): [docs/plans/evm-codegen-type-inference.md](plans/evm-codegen-type-inference.md).
+Expression types come from the checked IR (`cambrian-transpiler/src/ir/`); the printer
+does not infer them. Entries below marked DONE describe the change as it shipped, and
+some name functions of the earlier printer that the checked one has since replaced; the
+"Codegen site" lines name the current code.
 
 Older gap entries may still cite `solidity/` or stale line numbers — use the module map above.
 
@@ -74,7 +77,7 @@ silently wrong.
 
 - Solidity reference: [enums](https://docs.soliditylang.org/en/v0.8.24/types.html#enums) (Solidity enums are unit-only).
 - Cambrian status: **DONE**. Payload-bearing Cambrian enums lower to a Solidity tagged-union pair: `enum <N>_Tag { ... }` plus `struct <N> { <N>_Tag tag; ...payload-fields-flat... }`. Constructor calls (`Action::Deposit(amount)`) emit a struct literal with the active variant's fields populated and every other variant's payload slot zero-initialised via `solidity_default_for_member_ty`. Match arms dispatch on `subj.tag == <N>_Tag.<V>` and rewrite payload bindings to `subj.<variant>_<index>` field accesses. See § 1.31 for the storage trade-off.
-- Tests: `tests/test_codegen_evm.rs::evm4_j*_`* plus the `enum_data` fixture in `tests/test_evm_solc.rs::ALL_FIXTURES` (graduation check).
+- Tests: `tests/test_codegen_evm.rs::evm4_j*_`* plus the `enum_data` fixture in `tests/test_evm_forge.rs::ALL_FIXTURES` (graduation check).
 - Workaround: not needed.
 
 ### 1.2 `Expr::NamespacedCall` for non-`evm` namespaces in expression position — DONE (Phase EVM-2 K1)
@@ -87,7 +90,7 @@ silently wrong.
 
 - Solidity reference: n/a (Solidity has no range type).
 - Cambrian status: **partial** — supported as an iterator for `for` and `.fold`; bare ranges as values revert at runtime.
-- Codegen site: `gen_expr_hoisted` in [`solidity/core/expr.rs`](../cambrian-transpiler/src/codegen/solidity/core/expr.rs) (`Expr::Range` arm).
+- Codegen site: [`solidity/core/checked.rs`](../cambrian-transpiler/src/codegen/solidity/core/checked.rs).
 - Priority: P2 — current uses are loop iterators only.
 - Workaround: keep `Range` strictly as the iterator argument to `for` or `.fold`.
 - Scheduled: unscheduled.
@@ -96,7 +99,7 @@ silently wrong.
 
 - Solidity reference: [function types](https://docs.soliditylang.org/en/v0.8.24/types.html#function-types) (Solidity has function pointers, but Cambrian closures don't lower to them).
 - Cambrian status: **partial** — closures work as the second argument of `.fold`; bare closures-as-values revert.
-- Codegen site: `gen_expr_hoisted` in [`solidity/core/expr.rs`](../cambrian-transpiler/src/codegen/solidity/core/expr.rs) (`Expr::Closure` arm).
+- Codegen site: [`solidity/core/checked.rs`](../cambrian-transpiler/src/codegen/solidity/core/checked.rs).
 - Priority: P2
 - Workaround: rewrite around an explicit `for` / direct `.fold`, or keep the algorithm in a TVM-only `pure fn`.
 - Scheduled: `PLAN_EVM-12` item 2 (iterator-method-chain desugaring) — chain fusion covers most cases; bare closure-as-value still reverts.
@@ -118,14 +121,14 @@ silently wrong.
 
 - Solidity reference: [`for` statement](https://docs.soliditylang.org/en/v0.8.24/control-structures.html#for-loop).
 - Cambrian status: **DONE** (Batch A) — `for x in ...`, `for _ in ...`, `for (k, v) in m.iter() { … }`, `for (i, x) in xs.enumerate() { … }`, and `for (a, b, …) in vec_of_tuples { … }` all lower via the generic `bind_loop_pattern` helper. Each tuple component becomes its own per-iteration Solidity local; wildcard slots are skipped silently.
-- Codegen site: `bind_loop_pattern` and `gen_for_loop` in [`solidity/core/iter.rs`](../cambrian-transpiler/src/codegen/solidity/core/iter.rs).
+- Codegen site: `for_loop` and `bind_item` in [`solidity/core/checked.rs`](../cambrian-transpiler/src/codegen/solidity/core/checked.rs).
 - Workaround: not needed.
 - Scheduled: `PLAN_EVM-12` item 3 — DONE.
 
 ### 1.8 `.fold` non-`Ident` / non-`Wildcard` accumulator or loop variable
 
 - Cambrian status: **DONE** (Batches A & C) — the *loop-variable* pattern accepts arbitrary tuple shapes via `bind_loop_pattern` (Batch A); the *accumulator* now supports record types (`MyRec memory acc = init;`) seeded with `infer_fold_acc_ty` (which falls back to the closure body's tail when the init alone defaults to `uint256`, e.g. when init is an `Expr::Ident` for a let-bound record local). Acc destructure patterns (`Pattern::Tuple` / hypothetical `Pattern::Record`) remain rejected with a focused diagnostic pointing at field-access (`acc.field`) as the alternative. HashMap accumulators are rejected via `is_hashmap_acc_init` with an actionable workaround (use a per-entity storage staging map).
-- Codegen site: `gen_fold_loop`, `lower_iter_chain`, `infer_fold_acc_ty`, and `is_hashmap_acc_init` in [`solidity/core/iter.rs`](../cambrian-transpiler/src/codegen/solidity/core/iter.rs).
+- Codegen site: `fold` in [`solidity/core/checked.rs`](../cambrian-transpiler/src/codegen/solidity/core/checked.rs).
 - Workaround: not needed; refer to the staging-map idiom for HashMap accs.
 - Scheduled: `PLAN_EVM-12` item 4 — DONE.
 
@@ -133,10 +136,10 @@ silently wrong.
 
 - Solidity reference: n/a — Solidity has no first-class higher-order iterator API, so the EVM backend fuses chains at codegen time.
 - Cambrian status: **DONE** (Batches A–E) — Phase EVM-12 closed.
-  - **Chain fusion** (Batch B): `<src>.{iter|enumerate|filter|map|take}*.{fold|collect}` chains over `Range`, `Vec<T>`, and HashMap members lower to a single Solidity `for`-loop in `lower_iter_chain` ([`solidity/core/iter.rs`](../cambrian-transpiler/src/codegen/solidity/core/iter.rs)). `.iter()` is a pass-through (Vec) or routes to the parallel-keys walk (HashMap); `.enumerate()` synthesises an `(idx, elem)` tuple; `.filter` / `.map` / `.take` lower to inline `continue` / rebind / `break`. `.collect()` materialises a sized `T[] memory` pre-allocated at source length and trimmed via `assembly { mstore(arr, len) }`. **2026-09:** enumerate+filter+map collect uses `InferSolMode` + `EmitScope.expected_ty` hints (see [evm-codegen-type-inference.md](plans/evm-codegen-type-inference.md)).
+  - **Chain fusion** (Batch B): `<src>.{iter|enumerate|filter|map|take}*.{fold|collect}` chains over `Range`, `Vec<T>`, and HashMap members lower to a single Solidity `for`-loop (`chain`, `fold` and `collect` in [`solidity/core/checked.rs`](../cambrian-transpiler/src/codegen/solidity/core/checked.rs)). `.iter()` is a pass-through (Vec) or routes to the parallel-keys walk (HashMap); `.enumerate()` synthesises an `(idx, elem)` tuple; `.filter` / `.map` / `.take` lower to inline `continue` / rebind / `break`. `.collect()` materialises a sized `T[] memory` pre-allocated at source length and trimmed via `assembly { mstore(arr, len) }`. `.enumerate()` numbers the elements that reach it (after a preceding `filter`, as on Lean).
   - **Tuple destructuring** (Batch A): `bind_loop_pattern` decomposes `Pattern::Tuple` into per-component Solidity locals; shared between `gen_for_loop`, `gen_fold_loop`, the chain emitter, and the action-level `for` emitter.
   - **Non-scalar `.fold` accumulators** (Batch C): record and tuple accumulators are supported; in-memory `HashMap` accumulators stay rejected by design with a focused diagnostic that points at the storage-map workaround.
-  - **Action-level `for`** (Batch E): new grammar `for <pat> in <iter> => [ <actions> ]` parses to `RouteAction::For { pattern, iter, body }` and lowers to a per-iteration loop on EVM (Solidity `for`) and Acki Nacki (Rust `for` in the WASM body). Iterator sources cover route-parameter `Vec<T>`, state-member `Vec<T>` / `HashMap<K, V>` (with `for (k, v) in m` sugar), and ranges. Validator rule **V29** restricts the body to effects only — `var x = msg(args) ~> dest`, `return(...)`, and `gosh::updateCode(...)` are rejected because none of them have safe per-iteration semantics. Fixture: `contracts/airdrop_evm.cam`.
+  - **Action-level `for`** (Batch E): new grammar `for <pat> in <iter> => [ <actions> ]` parses to `RouteAction::For { pattern, iter, body }` and lowers to a Solidity `for` loop. Iterator sources cover route-parameter `Vec<T>`, state-member `Vec<T>` / `HashMap<K, V>` (with `for (k, v) in m` sugar), and ranges. Validator rule **V29** restricts the body to effects only — `var x = msg(args) ~> dest`, `return(...)`, and `gosh::updateCode(...)` are rejected because none of them have safe per-iteration semantics. Fixture: `contracts/airdrop_evm.cam`.
 - The only construct that still falls back to a `revert(...)` stub is a bare closure-as-value used outside a recognised chain (§ 1.4); that requires either a separate first-class function lowering or a TVM-only `pure fn`.
 - Workaround: not needed.
 - Scheduled: `PLAN_EVM-12` — DONE.
@@ -144,32 +147,28 @@ silently wrong.
 ### 1.10 Mapping transform "no-op" comment when shape isn't recognised
 
 - Solidity reference: [mappings](https://docs.soliditylang.org/en/v0.8.24/types.html#mapping-types).
-- Codegen site: `gen_mapping_transform_split` in [`solidity/evm/transform.rs`](../cambrian-transpiler/src/codegen/solidity/evm/transform.rs).
+- Codegen site: `map_ops` and `commits` in [`solidity/core/checked.rs`](../cambrian-transpiler/src/codegen/solidity/core/checked.rs).
 - Priority: P0 — silent no-op for an unrecognised mapping update is dangerous.
 - Cambrian status: **DONE** (Phase EVM-2 K1+K3). Validator rule `E17` (`check_evm_compat_member_transforms` + `is_recognised_hashmap_transform`) rejects any HashMap member-transform body whose top level is not `m.insert(...)` / `m.update(...)` / `m.remove(...)` (optionally wrapped in `if` / `block` / `let` / `EmptyCollection` / `HashMap::new()` / bare `m`). The codegen no-op fallback is now a `debug_assert!(false, "EVM-2 K3: ...")` plus a self-documenting comment marker.
 - Tests: `tests/test_validate.rs::evm2_e17_unrecognized_mapping_transform_shape_errors` and `evm2_e17_recognised_insert_transform_ok`.
 - Workaround: not needed — invalid shapes are now rejected at validation.
 
-### 1.11 `EvmActionEmitter::emit_let` — non-`Ident`/non-`Tuple` patterns revert
+### 1.11 Route `let` patterns
 
-- Solidity reference: variable declaration and tuple destructure are first-class; `Some` / `Deref` / `None` are not.
-- Cambrian status: **partial** — `let x = ...` and `let (a, b, c) = ...` (uint256-only slots) work; `let some(x) = ...`, `let *x = ...`, `let none = ...` revert at runtime.
-- Codegen site: `EvmActionEmitter::emit_let` in [`solidity/evm/emitter.rs`](../cambrian-transpiler/src/codegen/solidity/evm/emitter.rs).
-- Priority: P1 — relevant once option / record destructuring becomes idiomatic on EVM.
-- Workaround: name the option as a value and inspect via `if`.
-- Scheduled: unscheduled.
+- Cambrian status: **DONE** (P11b-3). The checked route printer lowers every `let` pattern. `let some(x) = e` requires `e` to be `some` (`require(…, "let some on None")`) and binds the payload; `let none = e` requires `e` to be `none` (`"let none on Some"`); `let *x = e` binds `e` as `x`; tuple slots take their checked types. Lean lowers a refuted `let some` / `let none` without a failure path, so the two targets differ when the pattern does not match.
+- Tests: `tests/test_evm_forge.rs::route_pattern_lets_literals_and_platform_notes` (fixture `tests/fixtures/route_let_patterns`).
 
 ### 1.12 `let (a, b, c) = ...` mixed-type tuple destructure
 
 - Solidity reference: [tuple assignment](https://docs.soliditylang.org/en/v0.8.24/control-structures.html#destructuring-assignments-and-returning-multiple-values).
-- Cambrian status: **done** — destructured slots are now typed per-element via `infer_tuple_elem_types`, so `(a, b, c)` from a `(address, uint256, bool)`-returning pure fn or `~>` capture gets the right Solidity types. Validator E23 backstops the cases where per-slot inference cannot prove a type, surfacing the issue at validation rather than emitting a wrong-typed `uint256` slot.
+- Cambrian status: **done** — destructured slots are now typed per-element via `infer_tuple_elem_types`, so `(a, b, c)` from a `(address, uint256, bool)`-returning pure fn or `~>` capture gets the right Solidity types. Since P11b-6d the checked IR types every slot; validator E23, which backstopped the legacy inference, is retired.
 - Priority: ~~P0~~ DONE.
 - Workaround: none needed.
 - Scheduled: shipped in PLAN_EVM-P0-A.
 
 ### 1.13 `RouteAction::Effect` (`gosh::`*) → no-op comment
 
-- Codegen site: `EvmActionEmitter::emit_effect` in [`solidity/evm/emitter.rs`](../cambrian-transpiler/src/codegen/solidity/evm/emitter.rs).
+- Codegen site: `actions` (`Action::PlatformEffect`) in [`solidity/core/checked.rs`](../cambrian-transpiler/src/codegen/solidity/core/checked.rs).
 - Priority: P2 (by design — see § 3).
 - Cambrian status: **resolved** — the codegen emits a `// EVM: gosh::name(args) — no-op on EVM` comment, and the validator now warns (E01/E02/E06) under PLAN_EVM-9 so users get a heads-up before deploying.
 - Scheduled: **done** (PLAN_EVM-9).
@@ -177,7 +176,7 @@ silently wrong.
 
 ### 1.14 `RouteAction::UpdateCode` → trait-default no-op
 
-- Codegen site: `[cambrian-transpiler/src/codegen/adapter.rs:97-102](../cambrian-transpiler/src/codegen/adapter.rs)` (trait default; `EvmActionEmitter` does not override).
+- Codegen site: [`solidity/core/checked.rs`](../cambrian-transpiler/src/codegen/solidity/core/checked.rs).
 - Priority: P2 (by design — EVM has no in-place code replacement).
 - Workaround: use a proxy pattern (UUPS / transparent / beacon) — none of which Cambrian generates today.
 - Scheduled: unscheduled. Could be folded into a future "EVM upgradeability" phase.
@@ -191,17 +190,17 @@ silently wrong.
     }
 ```
 
-### 1.15 `rescue` / `recover` — Acki Nacki-only (E26)
+### 1.15 `rescue` / `recover` — rejected (E26)
 
-- Cambrian status: **rejected on EVM** (2026-08-20, PN-105 WONT FIX). `rescue`/`recover` is TVM async bounce recovery. The former `try`/`catch` analogue was withdrawn. There is **no contained-failure / try-catch mechanism on EVM yet**; `where` / `throw` abort the route.
-- Tag pairing (`rescue` ↔ `recover`) remains a **universal** V8 check and still applies on Acki Nacki.
-- See [docs/plans/pn-105-rescue-evm-reject.md](plans/pn-105-rescue-evm-reject.md).
+- Cambrian status: **rejected on EVM** (2026-08-20, by design). `rescue`/`recover` is TVM async bounce recovery. The former `try`/`catch` analogue was withdrawn. There is **no contained-failure / try-catch mechanism on EVM yet**; `where` / `throw` abort the route.
+- Tag pairing (`rescue` ↔ `recover`) remains a **universal** V8 check.
+- A typed call's failure can be given the caller's own error with `… ~> dest on revert throw N` (2026-12-21, E34; see [LANGUAGE.md](LANGUAGE.md)). It remaps and aborts; it does not contain the failure.
 
-### 1.16 `evm::*` namespace — only two entries wired
+### 1.16 `evm::*` namespace — partial
 
 - Solidity reference: see [global functions](https://docs.soliditylang.org/en/v0.8.24/units-and-global-variables.html#mathematical-and-cryptographic-functions).
-- Cambrian status: **partial** — `evm::ecrecover`, `evm::keccak256Packed`, `evm::sha256`, `evm::ripemd160`, `evm::balance`, and `evm::blockhash` are recognised; the remaining entries (`evm::create2`, `evm::selfdestruct`, `evm::staticcall`, `evm::delegatecall`, …) still return `None` and fall through to the silent `/* unsupported expr */ 0` (see 1.5).
-- Codegen site: `gen_evm_ns` in [`solidity/core/expr.rs`](../cambrian-transpiler/src/codegen/solidity/core/expr.rs).
+- Cambrian status: **partial** — `evm::ecrecover`, `evm::keccak256`, `evm::keccak256Packed`, `evm::sha256`, `evm::ripemd160`, `evm::balance`, `evm::blockhash`, `evm::codeSize` and `evm::encodeCall` are recognised, and the actions `evm::upgradeTo` / `evm::upgradeToAndCall` in upgradeable entities; any other entry (`evm::create2`, `evm::selfdestruct`, `evm::staticcall`, `evm::delegatecall`, …) is rejected (**E16**).
+- Codegen site: `evm_ns_call_supported` in [`solidity/core/expr.rs`](../cambrian-transpiler/src/codegen/solidity/core/expr.rs) and `builtin` in [`solidity/core/checked.rs`](../cambrian-transpiler/src/codegen/solidity/core/checked.rs).
 - Priority: P0 → P1 — the most common cryptographic / context reads are now wired; the long tail (`create2`, low-level calls, `selfdestruct`) is still missing.
 - Workaround: stick to `hashOf(...)` / the wired intrinsics for now.
 - Scheduled: hash + balance + blockhash arms **done in batch 1** (see Phase EVM-14). Remaining arms unscheduled.
@@ -225,7 +224,7 @@ silently wrong.
   - `m[k1].exists(k2)` for `m: HashMap<K1, HashMap<K2, V>>` → `m_inner_exists[k1][k2]`, with the 2-level companion `mapping(K1 => mapping(K2 => bool)) public <m>_inner_exists` emitted when `member_inner_uses_exists` fires. Maintenance for nested writes (`m[k1][k2] = v;`) is paired with a `m_inner_exists[k1][k2] = true;` line so subsequent reads stay consistent.
   - `let inner = m[k1]; … inner.exists(k2)` and the `let inner = if m.exists(k1) { m[k1] } else { {} }; …` boilerplate are recognised by `is_hashmap_valued_expr` + `subst_ident_in_expr` and substituted at codegen time — Solidity disallows mapping locals, so the `let` produces no Solidity local; uses of `inner` are inlined to the underlying `m[k1]`. The triple-subscript bug in `gen_mapping_transform_split` (which was producing `m[k1][k1][k2] = v;`) was fixed in the same pass.
   - `pure fn f(m: HashMap<K, V>, …)` calling `.exists()` on `m` now gains a parallel `mapping(K => bool) storage <param>_exists` parameter; every call site `f(m_balances, …)` is rewritten to thread the matching `m_balances_exists` sidecar automatically. Previously the body referenced an undeclared `<param>_exists` symbol and solc rejected the function.
-- Codegen sites: `gen_expr` (`exists` arm), `gen_mapping_transform_split` (HashMap-let substitution + nested-write maintenance), `gen_pure_fn` + `Expr::FnCall` (sidecar parameter threading), `member_uses_exists` / `member_inner_uses_exists` (detection).
+- Codegen sites: `exists_companion` / `inner_companion` and `map_ops` in [`solidity/core/checked.rs`](../cambrian-transpiler/src/codegen/solidity/core/checked.rs) (reads and write maintenance), `member_uses_exists` / `member_inner_uses_exists` in [`solidity/evm/analysis.rs`](../cambrian-transpiler/src/codegen/solidity/evm/analysis.rs) (detection).
 - Tests: `evm3_g1_exists_in_where_clause_emits_sidecar`, `evm3_g1_exists_via_pure_fn_threads_sidecar_argument`, `evm3_g2_let_bound_hashmap_alias_is_inlined`, `evm3_g2_nested_exists_emits_two_level_sidecar`, `evm3_g2_nested_update_emits_single_subscript_pair_and_sidecar_write` in `[test_codegen_evm.rs](../cambrian-transpiler/tests/test_codegen_evm.rs)`.
 - Out of scope (and unrelated to `.exists()`): the four large fixtures `token`, `nft`, `dex`, `staking` no longer hit any `.exists()`-related solc errors after Batch G; the *separate* string/struct memory-annotation gap that still kept them on the `evm10_all_fixtures_compile_with_solc` skip list was closed in Phase EVM-15 H2 (see § 1.28 below).
 
@@ -250,7 +249,7 @@ silently wrong.
 
 ### 1.23 `for` element type defaults to `uint256` when iterator type cannot be inferred
 
-- Codegen site: [`solidity/core/iter.rs`](../cambrian-transpiler/src/codegen/solidity/core/iter.rs) (`gen_for_loop`, `gen_fold_loop`, `infer_range_elem_ty`).
+- Codegen site: `for_loop` in [`solidity/core/checked.rs`](../cambrian-transpiler/src/codegen/solidity/core/checked.rs).
 - Priority: P1 — `Ident` (entity member), `FnCall` (known pure fn), `Index` (`HashMap<K, Vec<T>>` member), and `FieldAccess` (record-field of a `Vec<T>`) are now inferred; iterators over `var` captures from previous phases and arbitrary `MethodCall`s still fall through to the `uint256` default.
 - Workaround: stage the `Vec<T>` into a local `let` whose type can be inferred, or hoist into an entity member / record field.
 - Scheduled: bare-Ident + Index + FieldAccess arms **done in batch 1** (see Phase EVM-14). Remaining cases unscheduled.
@@ -272,7 +271,7 @@ silently wrong.
 ### 1.26 `from Entity(args)` with `args.len() != 1` → `false` — DONE (Phase EVM-6 M2)
 
 - Solidity reference: this was a Cambrian-side codegen fall-through; nothing in Solidity itself constrains the shape.
-- Cambrian status: **DONE**. The two literal-`false` fall-throughs (non-deterministic-mode multi-arg `from Entity(...)` and deterministic-mode `from Entity(args)` with `args.len() != identity_count`) are now rejected by validator **V33**. The non-deterministic diagnostic explicitly points at `deterministic_addresses: true` as the multi-arg unblocker. The codegen fall-throughs survive only as `debug_assert!` defence in depth in `gen_from_checks` / `gen_from_checks_det` ([`solidity/evm/route.rs`](../cambrian-transpiler/src/codegen/solidity/evm/route.rs)).
+- Cambrian status: **DONE**. The two literal-`false` fall-throughs (non-deterministic-mode multi-arg `from Entity(...)` and deterministic-mode `from Entity(args)` with `args.len() != identity_count`) are now rejected by validator **V33**. The non-deterministic diagnostic explicitly points at `deterministic_addresses: true` as the multi-arg unblocker. The legacy codegen fall-throughs went with the legacy route printer (P11b-6d); `from` guards print from the checked IR ([`solidity/core/checked.rs`](../cambrian-transpiler/src/codegen/solidity/core/checked.rs)), and non-deterministic EVM emission no longer exists.
 - Tests: `evm6_v33_from_entity_multi_arg_non_det_errors`, `evm6_v33_from_entity_single_arg_non_det_ok`, `evm6_v33_from_entity_wrong_arity_det_errors`, `evm6_v33_from_entity_correct_arity_det_ok`, `evm6_v33_from_entity_extern_skipped` in `cambrian-transpiler/tests/test_validate.rs`.
 
 ### 1.27 Hardcoded pragma
@@ -288,7 +287,7 @@ silently wrong.
 
 - Solidity reference: [data location](https://docs.soliditylang.org/en/v0.8.24/types.html#data-location) — local variables of `string`, `bytes`, `struct`, and array types must be declared with `memory` (or `storage` / `calldata`).
 - Cambrian status: **DONE** — every local variable site (`next_<member>` snapshot temporaries, `_cam_tmp` mapping locals, `let` bindings, route-parameter passthrough) now consistently uses `sol_type_entity(..., in_param=true)`, which threads `memory` onto reference types. Defaults for `Expr::None` / `Expr::EmptyCollection` against a reference-typed slot now expand via `solidity_default_for_member_ty` to `""` (string), `bytes("")` (bytes), `address(0)`, etc., instead of the bare `0` that was previously emitted (and silently miscompiled when the surrounding type was a reference). A new thread-local `LET_BINDING_TYPES` registry lets `infer_let_type_entity` resolve `Expr::Ident` and `Expr::RecordUpdate` against let-bound locals so the right type flows through chained transforms.
-- Codegen sites: `sol_type_entity` / `infer_let_type_entity` ([`solidity/core/types.rs`](../cambrian-transpiler/src/codegen/solidity/core/types.rs)); `gen_expr_hoisted` ([`solidity/core/expr.rs`](../cambrian-transpiler/src/codegen/solidity/core/expr.rs)); `gen_mapping_transform_split` ([`solidity/evm/transform.rs`](../cambrian-transpiler/src/codegen/solidity/evm/transform.rs)); route transforms in [`solidity/evm/route.rs`](../cambrian-transpiler/src/codegen/solidity/evm/route.rs).
+- Codegen sites: `sol_type_entity` ([`solidity/core/types.rs`](../cambrian-transpiler/src/codegen/solidity/core/types.rs)); `declare` ([`solidity/core/checked.rs`](../cambrian-transpiler/src/codegen/solidity/core/checked.rs)); route transforms in [`solidity/evm/route.rs`](../cambrian-transpiler/src/codegen/solidity/evm/route.rs).
 - Fixtures graduated: `escrow_v2`, `registry`, `voting`, `nft`, `staking`, `dex`, `token`.
 
 ### 1.29 Cambrian stdlib helpers (`min` / `max` / `clamp` / `muldiv` / `divc` / `divr` / `divmod`) and HashMap `.contains()` / `.is_empty()` — DONE (Phase EVM-15 H3 / Cluster B)
@@ -328,9 +327,10 @@ silently wrong.
   - **Storage trade-off**: every variant always reserves one slot per payload field across **all** variants. `Reset` carries unused `deposit_0` / `withdraw_0` / `withdraw_1` slots even though it never reads them. Users who need slim per-variant storage can manually decompose into multiple top-level members and a unit-tag enum.
   - **Constructor**: `Action::Deposit(amount)` lowers to `Action({tag: Action_Tag.Deposit, deposit_0: amount, withdraw_0: 0, withdraw_1: ""})`. Non-active payload slots use the type-aware `solidity_default_for_member_ty` (e.g. `""` for `string`, `0` for `uint256`).
   - **Match**: `Action::Deposit(amount) => m_balance + amount` rewrites every `Expr::Ident("amount")` in the body to `Expr::FieldAccess(Expr::Ident("action"), "deposit_0")` via `subst_payload_bindings` before lowering. Wildcards (`_`) emit no binding.
+  - **Payload types**: a payload position keeps its declared type, named as the enum's scope sees it: a record, a unit enum or another payload enum is a nested field of that type (`enum Outer { X, Y(Inner) }` has `Inner y_0;`), not an erased `uint256`.
   - **Memory annotation**: payload enums are structs, so `sol_type_entity` adds `memory` whenever the type appears as a parameter / return / local — same as records.
 - Detection: `is_payload_enum(decl)` returns true iff *any* variant has fields. Unit-only enums keep the simple `enum X { ... }` Solidity form unchanged (regression-tested by `evm4_j1_unit_only_enum_still_emits_solidity_enum`).
-- Tests: `tests/test_codegen_evm.rs::evm4_j*_`* plus the `enum_data` fixture in `tests/test_evm_solc.rs::ALL_FIXTURES` (graduation check).
+- Tests: `tests/test_codegen_evm.rs::evm4_j*_`* plus the `enum_data` fixture in `tests/test_evm_forge.rs::ALL_FIXTURES` (graduation check).
 - Fixtures graduated: `enum_data`.
 
 ### 1.32 `extern entity` declarations for foreign-contract interfaces — DONE (Phase EVM-6 M1)
@@ -347,7 +347,6 @@ silently wrong.
   - **Grammar**: new top-level `extern entity Name { ... }` block whose body is a sequence of route signatures (no bodies). Modifiers `view route` and `accept route` map to Solidity `view` and `payable` respectively.
   - **AST**: `Program.extern_entities: Vec<ExternEntity>` (alongside `entities`), with `ExternRoute { name, params, return_type, is_view, is_payable, span }`.
   - **EVM codegen**: `gen_extern_interface_decl` emits a populated `interface IName { ... }` per declaration. The previous empty-stub fallback survives only as a `debug_assert!` defence in depth — validator E22 should make it unreachable. `emit_var_call` reads return types from `ExternRoute` for `var x = msg(args) ~> ext_dest;` captures.
-  - **Acki Nacki target**: extern entity declarations are inert (no code is emitted) — covered by `evm6_extern_entity_acki_nacki_no_op`.
   - **Validation hooks**:
     - **V30** — duplicate `extern entity Name` within the program, or collision with a real `entity Name` declaration.
     - **V31** — duplicate route signature inside an `extern entity` block.
@@ -355,17 +354,17 @@ silently wrong.
     - **V32** — `deploy Entity(args)` is *skipped* when the deploy target is an extern entity (signature unknown).
     - **V33** — `from Entity(args)` is *skipped* when the from-clause target is an extern entity.
     - **E22** (EVM-target) — typed `~> dest` where `dest: Address<X>` and `X` is neither in `program.entities` nor `program.extern_entities` is a hard error pointing at the extern declaration as the fix.
-- Tests: `evm6_m1_extern_entity_emits_populated_interface`, `evm6_m1_extern_entity_payable_route_emits_payable_modifier`, `evm6_m1_unknown_external_entity_still_emits_unreachable_stub_in_release`, updated `evm_gt8_cross_entity_interface_emission_pins_both_modes` (single-file flavour now declares `extern entity Token { ... }`), `evm6_m1_extern_entity_compiles_with_solc`, `evm6_v30_`*, `evm6_v31_*`, `evm6_v23_extern_route_lookup_succeeds`, `evm6_e22_*`, `evm6_extern_entity_acki_nacki_no_op`. The fixture `contracts/extern_token_caller.cam` is graduated into `ALL_FIXTURES`.
+- Tests: `evm6_m1_extern_entity_emits_populated_interface`, `evm6_m1_extern_entity_payable_route_emits_payable_modifier`, updated `evm_gt8_cross_entity_interface_emission_pins_both_modes` (single-file flavour now declares `extern entity Token { ... }`), `evm6_m1_extern_entity_compiles_with_solc`, `evm6_v30_`*, `evm6_v31_*`, `evm6_v23_extern_route_lookup_succeeds`, `evm6_e22_*`. The fixture `contracts/extern_token_caller.cam` is graduated into `ALL_FIXTURES`.
 
 ### 1.33 Temporal refs and effect-argument snapshots
 
-- Cambrian status: **DONE** (book-audit slice 1b). Same-phase `^m` in a phased route reads the phase's `next_m` local. Unphased routes and unphased init bodies snapshot committed member reads used as effect arguments (`_pre_*`), exactly like named phases. `^m_map[k]` flushes `m_map`'s pending writes ahead of the reading transform.
+- Cambrian status: **DONE** (book-audit slice 1b). Same-phase `^m` in a phased route reads the phase's `next_m` local. Unphased routes and unphased init bodies snapshot committed member reads used as effect arguments (`_pre_*`), exactly like named phases. Init bodies write member defaults first (constructor, deterministic constructor and `initialize()`), so where checks, transforms and effect snapshots read `State.default` as in Lean (audit review R3). Init bodies (unphased, phased, mixed) lower through the same IR path as ordinary routes, including per-phase `where` (audit review R5). `^m_map[k]` flushes `m_map`'s pending writes ahead of the reading transform.
 - Remaining gap: a transform that reads **both** `^m_map[...]` and bare `m_map[...]` sees the post-write value for the bare read too, and a send argument reading `m_map` in the same route is snapshotted after that flush. Lean models both correctly.
 - Tests: `tests/test_book_audit_fixes.rs`.
 
 ### 1.34 Type aliases and field-typed `let` bindings
 
-- Cambrian status: **DONE** (book-audit slice 1d). Before EVM lowering, `solidity/core/alias.rs` rewrites every declared type (members, params, returns, records, enums, events, errors, constants, macros, externs, libraries, test/fuzz/invariant params) to its alias-free form; entity- and library-local aliases shadow program-scope ones. Previously any alias name fell through the type mapper to `uint256` (`type Owner = address` produced `mapping(uint256 => …)`). The Foundry, revm and cargo-fuzz test generators apply the same pass.
+- Cambrian status: **DONE** (book-audit slice 1d). Before EVM lowering, `solidity/core/alias.rs` rewrites every declared type (members, params, returns, records, enums, events, errors, constants, macros, externs, libraries, test/fuzz/invariant params) to its alias-free form; entity- and library-local aliases shadow program-scope ones. Previously any alias name fell through the type mapper to `uint256` (`type Owner = address` produced `mapping(uint256 => …)`). The Foundry test generator applies the same pass.
 - `let a = m_vec[i].owner` (a field of any record-typed expression, not only of an identifier) takes the field's Solidity type instead of `uint256`.
 - Tests: `tests/test_book_audit_fixes.rs`.
 
@@ -388,6 +387,21 @@ silently wrong.
   - A value `match` with exhaustive patterns emits the last arm as the unconditional `else` instead of a numeric `0` fallback, so `bool` / enum arm bodies type-check.
 - Tests: `tests/test_book_audit_fixes.rs` (`stage3_evm_constructs_compile_and_run`, `invariant_senders_accept_full_width_addresses`).
 
+### 1.37 Structural `==` / `!=`
+
+- Cambrian status: **DONE** (P5c, decision Q7). `==` / `!=` on a `String`, `bytes`, `Vec<T>`, `Option<T>`, record or payload enum used to print Solidity's built-in `==`, which solc rejects for all of them. Strings and bytes compare their `keccak256`; the compound types call one generated `_cam_eq_<T>(a, b)` helper per type (`_cam_eq_P`, `_cam_eq_Option_uint256`, `_cam_eq_uint256_arr`), so each operand is evaluated once. A record compares field by field, a payload enum compares the tag first and then only the active variant's slots, an option compares the tag and then the payload, an array the length and then each element. Helpers for program-scope types are file-level free functions; helpers for an entity's own records and enums are `internal` functions inside its contract. `x == none` reads the option tag. An option's payload type may be one no declaration mentions (`some(x + 1) == some(y)`): the carrier structs come from the checked expressions, specifications included. Route bodies and checked `pure fn` bodies use the same helpers. Lean compares with derived `DecidableEq`.
+- Remaining gaps, unrelated to equality and refused or failing as before: `array(P { … })` (records in an array literal) inside a record literal has no lowering (E27); a `Vec<Record>` member default `array(P { … })` prints `P memory[]`; a payload-enum `let` bound from a value `if` misses its `memory` location; an array literal whose elements are all untyped literals has element type `u64`; the Foundry test generator cannot pass `Vec` arguments.
+- Tests: `tests/test_evm_forge.rs` (`structural_equality_executes`, fixture `tests/fixtures/structural_equality`); `tests/test_audit_report_1225.rs` (`option_values_compare_whatever_their_payload`).
+
+### 1.38 Routes on the legacy printer
+
+- Cambrian status: **closed** (P11b-6d). Every route body, init body (constructor / `initialize`), `receive` / `fallback`, phase, member transform and `pure fn` is printed from the checked IR, which evaluates operands in the order `LANGUAGE.md` § Evaluation order fixes and reads `m` / `^m` in actions as the phase-entry / committed value (C28, C29). The legacy route printer is deleted. What the checked printer cannot lower is refused with **X01**, never printed another way:
+  - a route that names an entity outside the program in a `from`, send or deploy (a single-file transpile of one file of a project; transpile the project);
+  - a route whose action needs the entry value of a storage map entry that cannot be read before the commit (it can fail, or uses a value bound in the same phase), or reads `^m` of a map after an outbound call;
+  - a member write Solidity cannot store whole, such as an `Option` of a record or a `Vec` of `Option`s. A `Vec` of records, and a record with a `Vec` of records or payload enums in it, are cleared and refilled one element at a time; a `Vec` whose records hold such a `Vec` themselves is refused.
+- Two transforms of one member for the same route are refused by **V80** (all targets; the legacy printer applied the first one each time and Lean did not build).
+- Platform actions (`gosh::…`, `updateCode`) in a checked route print as a `// EVM: … — no-op on EVM` comment; `rescue` stays **E26**.
+
 ---
 
 ## 2. Solidity features missing from the Cambrian surface
@@ -402,7 +416,7 @@ requires grammar / AST / validator changes, not just a new branch in
 #### 2.1.1 `address payable` distinction
 
 - Solidity reference: [address types](https://docs.soliditylang.org/en/v0.8.24/types.html#address).
-- Cambrian status: **partial** — Cambrian has only `address`; the codegen wraps low-level sends in `payable(...)` casts at the call site ([`solidity/evm/emitter.rs`](../cambrian-transpiler/src/codegen/solidity/evm/emitter.rs)) but the type system does not track payability.
+- Cambrian status: **partial** — Cambrian has only `address`; the codegen wraps low-level sends in `payable(...)` casts at the call site ([`solidity/core/checked.rs`](../cambrian-transpiler/src/codegen/solidity/core/checked.rs)) but the type system does not track payability.
 - Priority: P1
 - Workaround: the call-site cast is enough for `~> dest with { value: ... }`; arbitrary `addr.transfer(v)` / `addr.send(v)` patterns are not expressible.
 - Scheduled: unscheduled.
@@ -427,7 +441,7 @@ requires grammar / AST / validator changes, not just a new branch in
 #### 2.1.4 Custom Solidity `error`
 
 - Solidity reference: [errors](https://docs.soliditylang.org/en/v0.8.24/contracts.html#errors-and-the-revert-statement).
-- Cambrian status: **done** — `error Name(T1, T2, ...);` declarations at program or entity scope; `throw Name(args)` action and `: throw Name(args)` in `where` / `from` clauses; lowers to first-class Solidity custom errors (`error` decl + `revert Name(args);`). On Acki Nacki the same syntax falls back to a deterministic FNV-1a 16-bit numeric code so existing TVM workflows are unaffected. Validators V38 (undeclared error) and V39 (arity / type mismatch) gate misuse.
+- Cambrian status: **done** — `error Name(T1, T2, ...);` declarations at program or entity scope; `throw Name(args)` action and `: throw Name(args)` in `where` / `from` clauses; lowers to first-class Solidity custom errors (`error` decl + `revert Name(args);`). Validators V38 (undeclared error) and V39 (arity / type mismatch) gate misuse.
 - Priority: ~~P0~~ DONE.
 - Workaround: stick to numeric `throw N` if you need to interop with consumers that haven't yet adopted the custom-error ABI.
 - Scheduled: shipped in PLAN_EVM-P0-D.
@@ -451,7 +465,7 @@ requires grammar / AST / validator changes, not just a new branch in
 #### 2.1.7 Packed structs
 
 - Solidity reference: [storage packing](https://docs.soliditylang.org/en/v0.8.24/internals/layout_in_storage.html#layout-of-state-variables-in-storage).
-- Cambrian status: **done** — narrow numeric types (`u8`/`u16`/`u32`/`u64`/`u128`, `i8`/`i16`/`i32`/`i64`/`i128`) survive into Solidity at their declared widths so structs and storage members pack the same way as hand-written Solidity. Implicitly-`uint256` results from arithmetic, `block.timestamp`, etc. are narrowed back to the declared width via `uintN(...)` / `intN(...)` casts only when needed (no redundant casts when the source type already matches). The `actual_sol_type` / `maybe_narrow_cast` helpers in `evm_types.rs` model Solidity's widening rules to keep this lossless.
+- Cambrian status: **done** — narrow numeric types (`u8`/`u16`/`u32`/`u64`/`u128`, `i8`/`i16`/`i32`/`i64`/`i128`) survive into Solidity at their declared widths so structs and storage members pack the same way as hand-written Solidity. Implicitly-`uint256` results from arithmetic, `block.timestamp`, etc. are narrowed back to the declared width via `uintN(...)` / `intN(...)` casts only when needed (no redundant casts when the source type already matches). The checked IR gives every expression its type, and `wrap_checked_narrow_cast` ([`solidity/core/types.rs`](../cambrian-transpiler/src/codegen/solidity/core/types.rs)) keeps the narrowing checked.
 - Priority: ~~P0~~ DONE.
 - Workaround: none needed.
 - Scheduled: shipped in PLAN_EVM-P0-B.
@@ -486,7 +500,7 @@ requires grammar / AST / validator changes, not just a new branch in
 #### 2.2.4 True Solidity `private`
 
 - Solidity reference: [visibility](https://docs.soliditylang.org/en/v0.8.24/contracts.html#visibility-and-getters).
-- Cambrian status: **partial** — Cambrian `private route` lowers to a Solidity `internal` function `_name`, and `call name(...)` lowers to a direct internal call (no `this.`), so `msg.sender` inside the callee stays the original caller, as on Lean. A non-private route that is a `call` target is emitted `public` so it can be called internally. See `route_function_visibility` / `EvmActionEmitter::emit_call_route`. True `private` (subclass-invisible) is not reachable.
+- Cambrian status: **partial** — Cambrian `private route` lowers to a Solidity `internal` function `_name`, and `call name(...)` lowers to a direct internal call (no `this.`), so `msg.sender` inside the callee stays the original caller, as on Lean. A non-private route that is a `call` target is emitted `public` so it can be called internally. See `route_function_visibility` in [`solidity/evm/route.rs`](../cambrian-transpiler/src/codegen/solidity/evm/route.rs). True `private` (subclass-invisible) is not reachable.
 - Priority: P2 — `private` and `internal` only diverge in inheritance, which Cambrian doesn't have.
 - Scheduled: unscheduled.
 
@@ -503,7 +517,7 @@ requires grammar / AST / validator changes, not just a new branch in
 #### 2.3.2 `library` and `using for`
 
 - Solidity reference: [libraries](https://docs.soliditylang.org/en/v0.8.24/contracts.html#libraries), [using for](https://docs.soliditylang.org/en/v0.8.24/contracts.html#using-for).
-- Cambrian status: **done** — [PLAN_LIBRARY.md](../PLAN_LIBRARY.md) Phases 2-3 ship the full surface.
+- Cambrian status: **done** — the full surface ships (see [LANGUAGE.md](LANGUAGE.md)).
 
   - **Phase 2 — `using` method-call sugar.** Lifts free `pure fn` helpers to
     receiver-position calls:
@@ -519,15 +533,13 @@ requires grammar / AST / validator changes, not just a new branch in
 
     `x.add_capped(y, cap)` rewrites to `add_capped(x, y, cap)` at AST-resolve
     time (pre-codegen pass, `src/using_rewrite.rs`). No runtime cost; the
-    EVM and Acki Nacki backends both emit the same calls they would for the
-    desugared form. Method-call collisions with `Vec` / `HashMap` / `Address`
+    backends emit the same calls they would for the desugared form. Method-call collisions with `Vec` / `HashMap` / `Address`
     / `String` built-ins are gated by **V55**; undeclared
     `pure fn` / library references by **V56**; receiver-type mismatches by
     **V57**.
 
   - **Phase 3 — `library` keyword.** Declares a named scope of `pure fn` +
-    `const` + `type` items that lower to a Solidity `library` block on EVM
-    and a flat set of top-level Rust items on Acki Nacki. Library bodies
+    `const` + `type` items that lower to a Solidity `library` block on EVM. Library bodies
     may not access state or temporals (enforced by **V48**, reusing the V4
     purity walker); the parser rejects any non-`pure fn` / `const` / `type`
     body item (**V47**).
@@ -559,9 +571,8 @@ requires grammar / AST / validator changes, not just a new branch in
     **Lean:** library `pure fn`s emit to `Cambrian.Generated.Pure` as
     `LibName_fnName`; `Lib::fn(args)` lowers to qualified calls (audit
     `test_audit_sd01_library_pure_fn_lean`). Chained `HashMap.values().fold`
-    / `.keys().fold` on map parameters in `pure fn` bodies: SD-01-VFOLD closed
-    on Lean; `cambrian-predict` mirror tracked as **PREDICT-SD01-VFOLD**
-    (no predictable corpus yet).
+    / `.keys().fold` on map parameters in `pure fn` bodies: closed
+    on Lean.
 
     **Constructor `payable`:** default `payable` ctor + factory forwards
     `msg.value` (EVM-15 H4). Opt out via `evm.allow_constructor_payable:
@@ -575,7 +586,7 @@ requires grammar / AST / validator changes, not just a new branch in
   bytecode-size savings (one shared `JUMP` target instead of inlining) and
   symbol scoping.
 - Priority: ~~P1~~ DONE.
-- Scheduled: PLAN_LIBRARY.md Phases 1-3.
+- Scheduled: shipped (Phase Library 1-3).
 
 #### 2.3.3 Multiple inheritance / C3 linearization
 
@@ -596,7 +607,7 @@ requires grammar / AST / validator changes, not just a new branch in
 #### 2.4.1 `event` declarations and `emit`
 
 - Solidity reference: [events](https://docs.soliditylang.org/en/v0.8.24/contracts.html#events).
-- Cambrian status: **done** — `event Name(T1 a, indexed T2 b, ...);` declarations at program or entity scope; `emit Name(args);` action lowers to a Solidity `emit Name(args);` with narrow-int casts applied per declared parameter type. On non-EVM targets (Acki Nacki) `emit` is a no-op (with a comment) so contracts remain portable. Validators V34 (undeclared event), V35 (arity / type mismatch), V36 (≤ 3 indexed) gate misuse.
+- Cambrian status: **done** — `event Name(T1 a, indexed T2 b, ...);` declarations at program or entity scope; `emit Name(args);` action lowers to a Solidity `emit Name(args);` with narrow-int casts applied per declared parameter type. Validators V34 (undeclared event), V35 (arity / type mismatch), V36 (≤ 3 indexed) gate misuse.
 - Priority: ~~P0~~ DONE.
 - Workaround: none needed.
 - Scheduled: shipped in PLAN_EVM-P0-C.
@@ -649,7 +660,7 @@ requires grammar / AST / validator changes, not just a new branch in
 #### 2.6.2 `staticcall` / `delegatecall`
 
 - Solidity reference: [members of address](https://docs.soliditylang.org/en/v0.8.24/units-and-global-variables.html#members-of-address-types).
-- Cambrian status: **no** — only high-level interface calls and low-level `.call{value:}` are emitted ([`solidity/evm/emitter.rs`](../cambrian-transpiler/src/codegen/solidity/evm/emitter.rs)).
+- Cambrian status: **no** — only high-level interface calls and low-level `.call{value:}` are emitted ([`solidity/core/checked.rs`](../cambrian-transpiler/src/codegen/solidity/core/checked.rs)).
 - Priority: P1 — `delegatecall` is required for proxy patterns and EIP-2535.
 - Scheduled: unscheduled.
 
@@ -695,7 +706,7 @@ requires grammar / AST / validator changes, not just a new branch in
 
 #### 2.6.9 `msg.data` / `msg.sig`
 
-- Cambrian status: **no** — `msg::body` is explicitly TVM-only on EVM ([`solidity/core/expr.rs`](../cambrian-transpiler/src/codegen/solidity/core/expr.rs) inner `_ => None`).
+- Cambrian status: **no** — `msg::body` is TVM-only and rejected on EVM (**E13**).
 - Priority: P1 — `msg.sig` is the cornerstone of selector-based dispatch / fallback routing.
 - Scheduled: unscheduled.
 
@@ -755,9 +766,9 @@ requires grammar / AST / validator changes, not just a new branch in
 #### 2.8.3 General `try` / `catch` with typed errors
 
 - Solidity reference: [try/catch](https://docs.soliditylang.org/en/v0.8.24/control-structures.html#try-catch).
-- Cambrian status: **no**. `rescue`/`recover` is Acki Nacki bounce only (**E26** on EVM). There is **no contained-failure / try-catch mechanism on EVM yet**. Route abort remains `where` / `throw`.
+- Cambrian status: **no**. `rescue`/`recover` is TVM bounce handling (**E26** on EVM). There is **no contained-failure / try-catch mechanism on EVM yet**. Route abort remains `where` / `throw`.
 - Priority: P1.
-- Workaround: none on EVM; use Acki Nacki for bounce recovery.
+- Workaround: none.
 - Scheduled: unscheduled (former PLAN_EVM-8 `try`/`catch` analogue withdrawn 2026-08-20).
 
 #### 2.8.4 Function pointers / `function` types
@@ -781,8 +792,8 @@ requires grammar / AST / validator changes, not just a new branch in
 #### 2.8.7 HashMap iteration (`m.keys()` / `m.iter()` / `m.values()` / `for (k, v) in m`)
 
 - Solidity reference: n/a — Solidity `mapping(K => V)` exposes neither `length` nor a key enumeration. The standard idiom is the OpenZeppelin `EnumerableMap` library, which keeps a parallel `K[]` index alongside the mapping and does swap-pop on remove.
-- Cambrian status: **DONE** (Batches 1, D, and F). When any expression in the entity calls `.keys()` / `.values()` / `.iter()` / `.fold` / `.collect()` / `.filter` / `.map` / `.take` / `.enumerate` on a HashMap member, the EVM backend auto-emits a parallel `K[] m_keys` index array, a private `mapping(K => uint256) m_keys_index` reverse-lookup, and forces the existence-flag mapping `mapping(K => bool) m_exists` to be present. `gen_mapping_transform_split` then injects guarded `m_keys.push` / swap-pop maintenance into every `insert` / `update` / `remove` against the iterated member.
-  - `for k in m.keys() { body }` walks the parallel array via the existing `gen_for_loop` machinery (Batch 1).
+- Cambrian status: **DONE** (Batches 1, D, and F). When any expression in the entity calls `.keys()` / `.values()` / `.iter()` / `.fold` / `.collect()` / `.filter` / `.map` / `.take` / `.enumerate` on a HashMap member, the EVM backend auto-emits a parallel `K[] m_keys` index array, a private `mapping(K => uint256) m_keys_index` reverse-lookup, and forces the existence-flag mapping `mapping(K => bool) m_exists` to be present. The checked printer then injects guarded `m_keys.push` / swap-pop maintenance into every `insert` / `update` / `remove` against the iterated member.
+  - `for k in m.keys() { body }` walks the parallel array (Batch 1).
   - `for (k, v) in m.iter() { body }` and the bare-`m` sugar `for (k, v) in m { body }` both walk `<m>_keys` once per iteration and bind `K _k = <m>_keys[_i]; V _v = <m>[_k];` (Batch D, leveraging Batch A's tuple binder).
   - `for v in m.values() { body }` walks `<m>_keys` and binds the V scalar via `ChainStage::Values` projection.
   - `m.values().collect()` materialises a `V[] memory` of length `<m>_keys.length`.
@@ -792,8 +803,8 @@ requires grammar / AST / validator changes, not just a new branch in
   1. **Insert preserves order** — first-time `insert(k, v)` (and the bare `register(...)` shape) appends `k` at the tail of `<m>_keys`. Subsequent `insert` of an already-present key is a no-op against the parallel array.
   2. **Remove uses swap-pop** — `remove(k)` overwrites the removed slot with the last key, rewrites the relocated key's reverse-index entry, and pops the tail. The relocated key inherits the removed slot's position; all other entries keep their slots.
   3. **Re-inserting a removed key appends** — because `<m>_exists[k]` is cleared on remove, the next `insert(k, v')` falls through the existence guard and appends at the new tail.
-  Pinned by `evm13_insert_preserves_order_via_tail_push`, `evm13_remove_uses_swap_pop_and_clears_existence_flag`, and `evm13_reinsert_after_remove_takes_append_path` in `[cambrian-transpiler/tests/test_evm_solc.rs](../cambrian-transpiler/tests/test_evm_solc.rs)`. The companion `evm_keys_fixture_compiles_with_solc` test compiles the same fixture through real solc, so the ordering proof is grounded in code that solc accepts.
-- Codegen sites: detection helper `member_is_iterated` ([`solidity/evm/analysis.rs`](../cambrian-transpiler/src/codegen/solidity/evm/analysis.rs)); storage emission alongside the existing `_exists` companion in `gen_entity_contract`; insert/update/remove maintenance in `gen_mapping_transform_split`; iter-source resolution in `resolve_iter_source` (handles `.keys()` / `.iter()` / `.values()` / bare `Ident`); chain-fusion lowering in `lower_iter_chain` (with `ChainStage::Values` projection); type inference in `infer_let_type_entity` and `infer_iter_elem_type_entity`. End-to-end fixture: `[contracts/keys_evm.cam](../contracts/keys_evm.cam)`. Unit tests: `evm13_`* in `[cambrian-transpiler/tests/test_codegen_evm.rs](../cambrian-transpiler/tests/test_codegen_evm.rs)`. Solc-integration tests: `evm_keys_fixture_`* and the ordering-guarantee suite in `[cambrian-transpiler/tests/test_evm_solc.rs](../cambrian-transpiler/tests/test_evm_solc.rs)`.
+  Pinned by `evm13_insert_preserves_order_via_tail_push`, `evm13_remove_uses_swap_pop_and_clears_existence_flag`, and `evm13_reinsert_after_remove_takes_append_path` in `[cambrian-transpiler/tests/test_evm_forge.rs](../cambrian-transpiler/tests/test_evm_forge.rs)`. The companion `evm_keys_fixture_compiles_with_solc` test compiles the same fixture through real solc, so the ordering proof is grounded in code that solc accepts.
+- Codegen sites: detection helper `member_is_iterated` ([`solidity/evm/analysis.rs`](../cambrian-transpiler/src/codegen/solidity/evm/analysis.rs)); storage emission alongside the existing `_exists` companion in `gen_entity_contract`; insert/update/remove maintenance in `map_ops` / `commits`, and loops and chains in `prepare` / `chain` ([`solidity/core/checked.rs`](../cambrian-transpiler/src/codegen/solidity/core/checked.rs)). End-to-end fixture: `[contracts/keys_evm.cam](../contracts/keys_evm.cam)`. Unit tests: `evm13_`* in `[cambrian-transpiler/tests/test_codegen_evm.rs](../cambrian-transpiler/tests/test_codegen_evm.rs)`. Solc-integration tests: `evm_keys_fixture_`* and the ordering-guarantee suite in `[cambrian-transpiler/tests/test_evm_forge.rs](../cambrian-transpiler/tests/test_evm_forge.rs)`.
 - Priority: P1 — closes out the HashMap-iteration story (registry walks, "list all owners", "sum all balances", `.iter().filter(...).fold(...)` aggregations).
 - Cost when used: ~22k gas per first-time insert (one extra SSTORE for the existence flag + one for the index push), ~5k extra on remove (swap-pop reads + length update). Reads from the underlying mapping itself are unchanged.
 - Scheduled: `PLAN_EVM-13` — DONE.
@@ -803,7 +814,7 @@ requires grammar / AST / validator changes, not just a new branch in
 #### 2.9.1 General `abi.encode` / `abi.decode` / `abi.encodeWithSelector`
 
 - Solidity reference: [ABI encoding and decoding functions](https://docs.soliditylang.org/en/v0.8.24/units-and-global-variables.html#abi-encoding-and-decoding-functions).
-- Cambrian status: **partial** — `hashOf(...)` already wraps in `abi.encode`; `evm::keccak256Packed` wraps in `abi.encodePacked`; named-send to an untyped address synthesises an `abi.encodeWithSignature` payload ([`solidity/core/expr.rs`](../cambrian-transpiler/src/codegen/solidity/core/expr.rs)). No general builtin for arbitrary tuples or for `abi.decode`.
+- Cambrian status: **partial** — `hashOf(...)` already wraps in `abi.encode`; `evm::keccak256Packed` wraps in `abi.encodePacked`; named-send to an untyped address synthesises an `abi.encodeWithSignature` payload ([`solidity/core/checked.rs`](../cambrian-transpiler/src/codegen/solidity/core/checked.rs)). No general builtin for arbitrary tuples or for `abi.decode`.
 - Priority: P1 — needed for ERC-1155 batch ops, multi-call, generic adapters.
 - Scheduled: unscheduled.
 
@@ -840,14 +851,13 @@ requires grammar / AST / validator changes, not just a new branch in
 #### 2.11.1 Solidity `import` of external files
 
 - Solidity reference: [importing other source files](https://docs.soliditylang.org/en/v0.8.24/layout-of-source-files.html#importing-other-source-files).
-- Cambrian status: **done** — two complementary mechanisms ship in
-  [PLAN_LIBRARY.md](../PLAN_LIBRARY.md):
+- Cambrian status: **done** — two complementary mechanisms ship:
 
   - **Phase 1 — multi-file Cambrian `import "./path.cam"`.** Cross-file
     sharing of `pure fn`, `record`, `enum`, `type`, `extern entity`,
     `event`, `error`, `const`, `library`, and `using` declarations.
     `entity`, `test`, `fuzz`, `invariant` items remain project-owned (any
-    occurrence in an imported file is rejected by **V43**). The project
+    occurrence in an imported file is rejected by **F4**). The project
     loader resolves transitive imports relative to each importing file,
     canonicalises paths for cycle detection, and merges duplicates with
     the existing `merge_programs` HashSet checks. Duplicate `import`
@@ -878,7 +888,7 @@ requires grammar / AST / validator changes, not just a new branch in
     fixture (with foundry remappings) and `cambrian-transpiler/tests/test_solidity_import.rs`
     for the parser-, emitter-, and remappings-level coverage.
 - Priority: ~~P1~~ DONE.
-- Scheduled: PLAN_LIBRARY.md Phases 1 and 4.
+- Scheduled: shipped (Phase Library 1 and 4).
 
 #### 2.11.2 Embedded-Solidity escape hatch
 
@@ -921,7 +931,7 @@ requires grammar / AST / validator changes, not just a new branch in
 #### 2.13.4 EIP-1167 minimal proxies (clones)
 
 - Solidity reference: [EIP-1167](https://eips.ethereum.org/EIPS/eip-1167).
-- Cambrian status: **no** — `CambrianFactory` uses full `new Entity{salt: ...}(...)` with the entity bytecode, not a minimal-proxy clone ([`solidity/evm/factory.rs`](../cambrian-transpiler/src/codegen/solidity/evm/factory.rs) / [`solidity/evm/entity.rs`](../cambrian-transpiler/src/codegen/solidity/evm/entity.rs)).
+- Cambrian status: **no** — `CambrianFactory` CREATE2-deploys the full entity creation code (stored in code-page contracts so the factory stays under EIP-170; per-deploy initcode capped at the EIP-3860 limit of 49,152 B), not a minimal-proxy clone ([`solidity/evm/factory.rs`](../cambrian-transpiler/src/codegen/solidity/evm/factory.rs) / [`solidity/evm/entity.rs`](../cambrian-transpiler/src/codegen/solidity/evm/entity.rs)).
 - Priority: P1 — clone factories cut deploy gas by ~10×.
 - Scheduled: unscheduled.
 
@@ -937,7 +947,7 @@ requires grammar / AST / validator changes, not just a new branch in
 #### 2.14.1 Transparent / UUPS / beacon proxies
 
 - Solidity reference: [EIP-1822](https://eips.ethereum.org/EIPS/eip-1822), [EIP-1967](https://eips.ethereum.org/EIPS/eip-1967).
-- Cambrian status: **no** — depends on `delegatecall` (2.6.2) and `fallback` (2.10.2).
+- Cambrian status: **partial** — `evm.uups_entities` / `evm.erc1822_entities` in `project.yaml` deploy an entity behind an ERC-1967 proxy with an upgrade action; see [LANGUAGE.md → Upgradeable entities (EVM)](LANGUAGE.md#upgradeable-entities-evm). Transparent and beacon proxies are not supported.
 - Priority: P1.
 - Scheduled: unscheduled.
 
@@ -971,15 +981,16 @@ full discussion in the internal tracker's Semantic Gap Summary.
 
 | Construct                                                                                                                                                                    | Cambrian behaviour on EVM                                                                                                                                                                                                                               | Reference                                                       |
 | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
-| `gosh::`* effects (`rawReserve`, `commit`, `exit`, `mintecc`, `burnecc`, `mintshellq`, `selfdestruct`, `decode`, `setcode`, `setCurrentCode`, `resetStorage`, `setWasmHash`) | `// EVM: gosh::name(args) — no-op on EVM` comment ([`solidity/evm/emitter.rs`](../cambrian-transpiler/src/codegen/solidity/evm/emitter.rs)). Should additionally raise validator E01/E02/E06 (PLAN_EVM-9). | TVM-only.                                                       |
-| `msg::pubkey`                                                                                                                                                                | Falls through to `_ => None` ([`solidity/core/expr.rs`](../cambrian-transpiler/src/codegen/solidity/core/expr.rs)). Should raise E03.                                                                                                                                             | EVM has no validator pubkey on incoming messages.               |
-| `msg::currencies`                                                                                                                                                            | Same as above; should raise E04.                                                                                                                                                                                                                        | TVM extra-currency model has no EVM equivalent.                 |
-| `msg::body`, `msg::int`, `msg::ext`, `msg::createdAt`, `msg::logicaltime`                                                                                                    | All `_ => None` on EVM ([`solidity/core/expr.rs`](../cambrian-transpiler/src/codegen/solidity/core/expr.rs)).                                                                                                                                                                     | TVM message-context shape is not present in EVM tx context.     |
-| `sys::pubkey`, `sys::seqno`                                                                                                                                                  | `_ => None` ([`solidity/core/expr.rs`](../cambrian-transpiler/src/codegen/solidity/core/expr.rs)).                                                                                                                                                                                | TVM-only.                                                       |
-| Async bounce semantics                                                                                                                                                       | **Rejected (E26).** `rescue`/`recover` is Acki Nacki-only. No EVM try/catch analogue (see PLAN_EVM-8). | EVM call frames return synchronously; no bounce mailbox.        |
+| `gosh::`* effects (`rawReserve`, `commit`, `exit`, `mintecc`, `burnecc`, `mintshellq`, `selfdestruct`, `decode`, `setcode`, `setCurrentCode`, `resetStorage`, `setWasmHash`) | `// EVM: gosh::name(args) — no-op on EVM` comment ([`solidity/core/checked.rs`](../cambrian-transpiler/src/codegen/solidity/core/checked.rs)), with the validator warnings E01/E02/E06. | TVM-only.                                                       |
+| `msg::pubkey`                                                                                                                                                                | Rejected (**E03**).                                                                                                                                             | EVM has no validator pubkey on incoming messages.               |
+| `msg::currencies`                                                                                                                                                            | Rejected (**E04**).                                                                                                                                                                                                                        | TVM extra-currency model has no EVM equivalent.                 |
+| `msg::body`, `msg::int`, `msg::ext`, `msg::createdAt`, `msg::logicaltime`                                                                                                    | Rejected: `msg::body` is **E13**, the others **X01**.                                                                                                                                                                     | TVM message-context shape is not present in EVM tx context.     |
+| `sys::pubkey`, `sys::seqno`                                                                                                                                                  | Rejected (**E14**).                                                                                                                                                                                | TVM-only.                                                       |
+| Async bounce semantics                                                                                                                                                       | **Rejected (E26).** No EVM try/catch analogue. | EVM call frames return synchronously; no bounce mailbox.        |
 | `setcode` / `setCurrentCode` / `resetStorage` / `gosh::updateCode`                                                                                                           | No-op stub (see § 1.13, § 1.14).                                                                                                                                                                                                                        | EVM has no in-place code replacement (proxy patterns required). |
-| `deterministic_addresses` mode                                                                                                                                               | **Mandatory on EVM** (defaults `true`; **F6** rejects `false`, U4-6). Maps to `CREATE2` salt + factory-guarded `initialize()` ([`solidity/evm/factory.rs`](../cambrian-transpiler/src/codegen/solidity/evm/factory.rs) / [`solidity/evm/entity.rs`](../cambrian-transpiler/src/codegen/solidity/evm/entity.rs)). Done.                                                                                                                        | Keeps cross-platform `Entity.address(args)` semantics.          |
-| `HashMap.exists(k)`                                                                                                                                                          | Sidecar `mapping(K => bool) <name>_exists` ([`solidity/evm/transform.rs`](../cambrian-transpiler/src/codegen/solidity/evm/transform.rs)). Differs from TVM when a key is explicitly set to zero.                                                                                      | Solidity mappings lack a primitive existence test.              |
+| `deterministic_addresses` mode                                                                                                                                               | **Mandatory on EVM** (defaults `true`; **F6** rejects `false`, U4-6). Maps to `CREATE2` salt + factory-guarded `initialize()` ([`solidity/evm/factory.rs`](../cambrian-transpiler/src/codegen/solidity/evm/factory.rs) / [`solidity/evm/entity.rs`](../cambrian-transpiler/src/codegen/solidity/evm/entity.rs)). Unauthorized `deploy*` reverts with `throw(90001)` for harness parity with `expect throw platform::FactoryUnauthorized`.                                                                                                                        | Keeps cross-platform `Entity.address(args)` semantics.          |
+| Cross-entity `Entity.CONST` in catalog `property` / `test` / `fuzz` / `invariant` bodies and entity route bodies (LG-014)                                                                                          | Emits per-foreign-entity `library __cam_const_<Entity> { … }` and lowers qualified refs to `__cam_const_<Entity>.CONST` ([`foreign_const.rs`](../cambrian-transpiler/src/codegen/solidity/evm/foreign_const.rs), [`solidity/core/expr.rs`](../cambrian-transpiler/src/codegen/solidity/core/expr.rs), [`evm_test_codegen.rs`](../cambrian-transpiler/src/codegen/evm_test_codegen.rs)). | solc rejects `Contract.CONST` on external types in `.t.sol` / route bodies.   |
+| `HashMap.exists(k)`                                                                                                                                                          | Sidecar `mapping(K => bool) <name>_exists` ([`solidity/core/checked.rs`](../cambrian-transpiler/src/codegen/solidity/core/checked.rs)). Differs from TVM when a key is explicitly set to zero.                                                                                      | Solidity mappings lack a primitive existence test.              |
 
 
 Priority: all P2 (by-design).
@@ -997,65 +1008,69 @@ Deterministic EVM projects emit a **handler-first** invariant harness
 
 **Not** emitted on invariant paths: `new Entity(factoryAddr)` +
 `.initialize(handler, …)` (legacy Tier B hybrid). Multi-instance invariants
-require distinct `identity` tuples (**I18**); revm handler-first parity is
-backlog.
+require distinct `identity` tuples (**I18**).
 
 `init { m_x: v }` fills a ctor slot only when the member transform maps the
 route parameter into the member (`in ctor(x) => x`), not on constant defaults
 (`in ctor(recipient) => 0`).
+
+### 3.8 Unit-test ctor hoist and platform init throws (CI-D-004 / D3)
+
+Foundry unit/fuzz tests hoist a shared `CambrianFactory.deploy*` into `setUp()`.
+A body's first subject init call is elided only when it repeats the hoisted
+bootstrap and nothing observes the call itself. The first init call is
+`deploy*` sent by the active prank (`msg { sender: X }`), or by the test
+contract (the factory owner) without one, whatever the expectation; and
+`platform::AlreadyInitialized` on a later init call lowers to
+`initialize(args)` pranked as the factory. Ctor args with external calls are
+bound to locals before `vm.expectRevert`. An `expect` left without a lowered
+call emits a failing `assertTrue(false, …)` instead of disappearing.
 
 ---
 
 ## 4. Cross-target test gaps
 
 Tests, fuzz tests, and invariants written in `.cam` files are emitted
-to every backend the project enables. The EVM (Foundry) and revm
-(Rust) backends silently skip a few constructs that the Acki Nacki /
-container backend handles natively. Authors of cross-target tests
+to every backend the project enables. The EVM (Foundry) backend
+skips a few constructs that belong to other execution models. Authors
 should know which steps will become no-ops on EVM.
 
 ### 4.1 `msg.<field>` outside `{sender, value}`
 
-- Codegen site: `[evm_test_codegen.rs:584-588](../cambrian-transpiler/src/codegen/evm_test_codegen.rs)`.
+- Codegen site: [`evm_test_codegen.rs`](../cambrian-transpiler/src/codegen/evm_test_codegen.rs).
 - Behaviour: emits `// msg.<field> -- not directly supported on EVM`.
 - Priority: P2 (the field has no EVM analogue anyway).
 
 ### 4.2 `sys.<field>` outside the supported set
 
-- Codegen site: `[evm_test_codegen.rs:609-612](../cambrian-transpiler/src/codegen/evm_test_codegen.rs)`.
-- Supported on Foundry: `now`, `address`, `chainid`, `coinbase`, `basefee`. Anything else is dropped.
+- Codegen site: [`evm_test_codegen.rs`](../cambrian-transpiler/src/codegen/evm_test_codegen.rs).
+- Supported on Foundry: `now` / `timestamp`, `balance`, `block_number`, `chainid`, `origin`. Anything else is emitted as a comment.
 - Priority: P2.
 
 ### 4.3 Non-`msg`/`sys` `with { ... }` context
 
-- Codegen site: `[evm_test_codegen.rs:618-621](../cambrian-transpiler/src/codegen/evm_test_codegen.rs)`.
+- Codegen site: [`evm_test_codegen.rs`](../cambrian-transpiler/src/codegen/evm_test_codegen.rs).
 - Behaviour: emits `// <namespace> context -- not supported on EVM`.
 - Priority: P2.
 
 ### 4.4 `registry Entity { ... }` block
 
-- Codegen sites: `[evm_test_codegen.rs:263](../cambrian-transpiler/src/codegen/evm_test_codegen.rs)`, `[evm_test_codegen.rs:395](../cambrian-transpiler/src/codegen/evm_test_codegen.rs)`; `[evm_revm_test_codegen.rs:878](../cambrian-transpiler/src/codegen/evm_revm_test_codegen.rs)`, `[evm_revm_test_codegen.rs:1017](../cambrian-transpiler/src/codegen/evm_revm_test_codegen.rs)`.
-- Behaviour: silently skipped with a `// registry <Entity> -- skipped (TVM-specific)` comment.
+- Codegen site: [`evm_test_codegen.rs`](../cambrian-transpiler/src/codegen/evm_test_codegen.rs).
+- Behaviour: skipped with a warning (**E10**) and a `// registry <Entity> -- skipped (TVM-specific)` comment.
 - Priority: P2 (registry is for TVM address computation; EVM uses `CREATE2` salts).
 
 ### 4.5 TVM-specific `expect effects [...]` entries
 
-- Codegen site: `[evm_test_codegen.rs:858](../cambrian-transpiler/src/codegen/evm_test_codegen.rs)`.
-- Behaviour: emits `// expect <effect> -- TVM-specific, skipped on EVM` for any platform-effect element such as `rawReserve`, `commit`, `exit`, `mintecc`, etc.
+- Behaviour: rejected (**E11**) for any platform-effect element such as `rawReserve`, `commit`, `exit`, `mintecc`, etc.
 - Priority: P2 — paired with § 3 row 1.
 
 ### 4.6 Dangling `Expect`* steps
 
-- Codegen site: `[evm_revm_test_codegen.rs:892-900](../cambrian-transpiler/src/codegen/evm_revm_test_codegen.rs)`.
-- Behaviour: `Expect`* steps that don't follow a `call` are dropped with a `// dangling expect-step ignored` comment.
-- Priority: P1 — the validator should reject these instead.
+- Closed: Foundry emits a failing `assertTrue(false, …)` for an `expect` without a lowered call (§ 3.8).
 
-### 4.7 Unresolved field reference in revm assertion lowering
+### 4.7 Unresolved field reference in assertion lowering
 
-- Codegen site: `[evm_revm_test_codegen.rs:1768](../cambrian-transpiler/src/codegen/evm_revm_test_codegen.rs)`.
-- Behaviour: previously emitted `/* unresolved field: ... */ U256::ZERO`, now emits a `compile_error!(...)` so the test crate fails to build instead of silently asserting against zero.
-- Priority: ~~P0~~ DONE.
-- Scheduled: shipped in PLAN_EVM-P0-A.
+- Closed: the harness that had this gap was removed.
 
 ---
 
@@ -1080,10 +1095,10 @@ back.
 | § 1.9    | Iterator method-chain prefixes + action-`for` | DONE             | PLAN_EVM-12 (items 1+2 — Batches B+E)                                                                                                                                                                         |
 | § 1.10   | Mapping transform "no-op" fallback            | ~~P0~~ DONE      | validator E17 (`is_recognised_hashmap_transform`) + codegen `debug_assert!` (PLAN_EVM-2 K1+K3)                                                                                                                 |
 | § 1.11   | `let` `Some` / `Deref` / `None` patterns      | P1               | unscheduled                                                                                                                                                                                                                                                                |
-| § 1.12   | Mixed-type tuple destructure in `let`         | ~~P0~~ DONE      | per-slot type inference + validator E23 (PLAN_EVM-P0-A)                                                                                                                                                     |
+| § 1.12   | Mixed-type tuple destructure in `let`         | ~~P0~~ DONE      | per-slot type inference (checked IR since P11b-6d; E23 retired)                                                                                                                                                     |
 | § 1.13   | `RouteAction::Effect` no-op                   | ~~P2~~ done      | warnings + no-op shipped via PLAN_EVM-9 (E01/E02/E06)                                                                                                                                                 |
 | § 1.14   | `RouteAction::UpdateCode` trait default       | P2               | unscheduled                                                                                                                                                                                                                                                                |
-| § 1.15   | `rescue` / `recover`                          | ~~P1~~ **E26**   | Acki Nacki-only (2026-08-20); no EVM try/catch                                                                                                                                                                                                                            |
+| § 1.15   | `rescue` / `recover`                          | ~~P1~~ **E26**   | rejected (2026-08-20); no EVM try/catch                                                                                                                                                                                                                            |
 | § 1.16   | Sparse `evm::*` namespace                     | P0 → P1          | sha256 / ripemd160 / balance / blockhash **done in batch 1** (PLAN_EVM-14)                                                                                                                                                                               |
 | § 1.17   | `MatchPattern::EnumVariantWithData`           | ~~P1~~ DONE      | tag dispatch + binding substitution (PLAN_EVM-4 J3)                                                                                                                                                            |
 | § 1.18   | `Match` inline-form punt                      | DONE / by design | inline now recognises `EnumVariantWithData` (PLAN_EVM-4 J3); remaining bodies legitimately fall through to the hoisted path                                                                                    |
@@ -1096,7 +1111,7 @@ back.
 | § 1.31   | Tagged-union enum lowering                    | ~~P1~~ DONE      | new section documenting the schema + storage trade-off (PLAN_EVM-4 J1-J3)                                                                                                                                      |
 | § 1.25   | `infer_let_type_entity` defaults              | P1               | EnumVariant / FieldAccess / Range / Some / sys::origin arms **done in batch 1** (PLAN_EVM-14)                                                                                                                                                            |
 | § 1.26   | `from Entity(args)` with `args.len() != 1`    | ~~P1~~ DONE      | validator V33 (deterministic-aware) + codegen `debug_assert!` (PLAN_EVM-6 M2)                                                                                                              |
-| § 1.32   | `extern entity` foreign-contract interfaces   | ~~P0~~ DONE      | new grammar / AST + populated interface emission + V30 / V31 / V23 fallback + E22 + Acki Nacki no-op (PLAN_EVM-6 M1)                                                                       |
+| § 1.32   | `extern entity` foreign-contract interfaces   | ~~P0~~ DONE      | new grammar / AST + populated interface emission + V30 / V31 / V23 fallback + E22 (PLAN_EVM-6 M1)                                                                       |
 | § 1.27   | Hardcoded pragma + SPDX                       | P1               | unscheduled                                                                                                                                                                                                                                                                |
 | § 2.1.1  | `address payable` distinction                 | P1               | unscheduled                                                                                                                                                                                                                                                                |
 | § 2.1.2  | Fixed-size arrays `T[N]`                      | P1               | unscheduled                                                                                                                                                                                                                                                                |
@@ -1110,7 +1125,7 @@ back.
 | § 2.2.3  | `virtual` / `override`                        | P1               | unscheduled                                                                                                                                                                                                                                                                |
 | § 2.2.4  | True Solidity `private`                       | P2               | unscheduled                                                                                                                                                                                                                                                                |
 | § 2.3.1  | Contract inheritance                          | P1               | unscheduled                                                                                                                                                                                                                                                                |
-| § 2.3.2  | `library` / `using for`                       | ~~P1~~ DONE      | full `library Name { ... }` + `using { fn1, fn2 } for T;` + `using LibName for T;` + multi-file `import "...cam"` ([PLAN_LIBRARY.md](../PLAN_LIBRARY.md) Phases 1-3); validators V44 / V45 / V46 / V47 / V48 + W8                                                          |
+| § 2.3.2  | `library` / `using for`                       | ~~P1~~ DONE      | full `library Name { ... }` + `using { fn1, fn2 } for T;` + `using LibName for T;` + multi-file `import "...cam"` (Phase Library 1-3); validators V44 / V45 / V46 / V47 / V48 + W8                                                          |
 | § 2.3.3  | Multiple inheritance                          | P2               | unscheduled                                                                                                                                                                                                                                                                |
 | § 2.3.4  | Constructor chaining                          | P1               | unscheduled                                                                                                                                                                                                                                                                |
 | § 2.4.1  | `event` / `emit`                              | ~~P0~~ DONE      | `event Name(...)` decl + `emit Name(args)` action + V34/V35/V36 (PLAN_EVM-P0-C)                                                                                                                                       |
@@ -1144,18 +1159,18 @@ back.
 | § 2.10.1 | `payable` constructor                         | ~~P0~~ done      | **done in Phase EVM-15 H4** (PLAN_EVM-15) — generated constructors are always emitted `payable`                                                                                                        |
 | § 2.10.2 | `fallback()` / `receive()`                    | ~~P0~~ DONE      | special route names + V40/V41 + auto-`payable` for `receive` + msg::value-driven `fallback` payability (PLAN_EVM-P0-E)                                                                                           |
 | § 2.10.3 | ETH-receiving entities                        | ~~P0~~ DONE      | unblocked by 2.10.2 — vault-style entities now compile cleanly (PLAN_EVM-P0-E)                                                                                                                                   |
-| § 2.11.1 | Solidity `import`                             | ~~P1~~ DONE      | multi-file Cambrian `import "...cam"` (Phase 1, V43 + W8) + `@solidity_import("...")` on `extern entity` (Phase 4) + `foundry.remappings: [...]` ([PLAN_LIBRARY.md](../PLAN_LIBRARY.md) Phases 1 and 4)                                                                    |
+| § 2.11.1 | Solidity `import`                             | ~~P1~~ DONE      | multi-file Cambrian `import "...cam"` (Phase 1, F4 + W8) + `@solidity_import("...")` on `extern entity` (Phase 4) + `foundry.remappings: [...]` (Phase Library 1 and 4)                                                                    |
 | § 2.11.2 | Embedded-Solidity escape hatch                | P1               | unscheduled — superseded by § 2.3.2 + § 2.11.1 for the OZ-integration / library use cases; remaining motivation (in-line `assembly`, modifiers) still open                                                                                                                  |
 | § 2.13.1 | ERC-165 `supportsInterface`                   | P2               | hand-written `supportsInterface(bytes4)` works; auto-derived table unscheduled                                                                                                                                                                                             |
 | § 2.13.2 | EIP-2612 permit                               | P0               | unscheduled (workaround exists)                                                                                                                                                                                                                                            |
 | § 2.13.3 | EIP-2535 diamonds                             | P2               | unscheduled                                                                                                                                                                                                                                                                |
 | § 2.13.4 | EIP-1167 minimal proxies                      | P1               | unscheduled                                                                                                                                                                                                                                                                |
 | § 2.13.5 | OZ wrappers                                   | P0/P1/P2         | unscheduled                                                                                                                                                                                                                                                                |
-| § 2.14.1 | Proxy patterns                                | P1               | unscheduled                                                                                                                                                                                                                                                                |
+| § 2.14.1 | Proxy patterns                                | P1               | **partial**: ERC-1967 proxies with an upgrade action shipped (`evm.uups_entities` / `evm.erc1822_entities`)                                                                                                                                                                |
 | § 2.14.2 | Storage-layout `__gap`                        | P2               | unscheduled                                                                                                                                                                                                                                                                |
 | § 2.14.3 | `Initializable` (multi-version)               | P2               | unscheduled                                                                                                                                                                                                                                                                |
-| § 4.6    | Dangling `Expect`* validator gap              | P1               | unscheduled                                                                                                                                                                                                                                                                |
-| § 4.7    | Unresolved-field placeholder in revm tests    | ~~P0~~ DONE      | placeholder upgraded to `compile_error!` (PLAN_EVM-P0-A)                                                                                                                                                    |
+| § 4.6    | Dangling `Expect`*                            | ~~P1~~ CLOSED    | closed (§ 3.8)                                                                                                                                                                                                                                                                            |
+| § 4.7    | Unresolved-field placeholder in tests         | ~~P0~~ CLOSED    | closed (§ 3.8)                                                                                                                                                                                              |
 
 
 ---
@@ -1174,3 +1189,33 @@ every `/* unsupported expr */ 0` and `// no-op` into a hard codegen
 error guarded by a validator rule. This is the highest-leverage
 cleanup we can do before adding more features.
 
+---
+
+## 6. Platform throw parity (EVM ↔ Lean)
+
+**Policy:** platform codes **90000–90999** share one
+SSOT table in [`LANGUAGE.md`](LANGUAGE.md) § Platform throw codes. **Default:
+identical semantics** on EVM/Solidity and EVM/Lean. Any intentional
+divergence is recorded **only** in this subsection (not implied).
+
+| Code | `platform::` | EVM status @ HEAD | Lean status @ HEAD | Closeout (P-throw) |
+| --- | --- | --- | --- | --- |
+| 90001 | `FactoryUnauthorized` | **done** — `throw(90001)` | n/a (no factory shell) | closed |
+| 90002 | `Create2Occupied` | **gap** — empty CREATE2 revert (no `throw(90002)` payload) | **done** — `ThrowCode.ofNat 90002` @ Phase 3b | EVM gap documented; Lean migrated |
+| 90003 | `InsufficientBalance` | **gap** — native underfund revert (no structured `throw(90003)`) | **done** — `transferThrowCode` → `90003` @ Phase 3b | EVM gap documented; Lean migrated |
+| 90004 | `AlreadyInitialized` | **done** — `throw(90004)` on second `initialize()` | **gap** — no `ThrowCode.ofNat 90004` on duplicate init route yet | EVM closed @ Phase 5; Lean parity deferred |
+| 90005 | `NonPayableValue` | **gap** — bare revert on value→non-payable callee; the Foundry harness checks it as `vm.expectRevert(bytes(""))` (empty revert data), 2026-12-16 | **done** — `ThrowCode.ofNat 90005` @ Phase 3b; `test` / `property` calls and zero-value sends 2026-12-22. `ctx { msg::value }` pins mean the same on both targets (a property's first call; an invariant's payable actions) 2026-12-23. **gap** — a value sent by a test, property or invariant does not credit the callee's `sys::balance` in Lean, so a claim about that balance can hold there and fail under Forge | EVM gap documented and asserted; Lean migrated |
+
+**Harness:** tests use `expect throw platform::Name`, not numeric
+90000+ (**V72**). `deploy` and `call` are equal effect steps for
+nearest-effect `expect*` binding.
+
+### 6.1 Zero-address send destination
+
+- EVM: every send (typed, raw value, raw payload) emits
+  `require(dest != address(0), "Cambrian EVM: zero send destination")`
+  before the CALL, so the route reverts instead of burning the value.
+- Lean: **gap** — `WorldState.transfer` / `WorldState.call` credit
+  address `0` like any other; a route that sends to `address(0)` succeeds
+  in Lean and reverts on EVM. Not a `platform::` code (the revert carries
+  a plain message).

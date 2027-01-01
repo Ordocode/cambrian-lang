@@ -1,0 +1,9 @@
+# Copyright (C) 2025-2026 The Cambrian Authors
+# SPDX-License-Identifier: GPL-3.0-only
+name: cumul_lean_sem03c_cross_except
+target: lean
+output_dir: build/
+lean:
+  numerics: nat
+sources:
+  - cumul_lean_sem03c_cross_except.cam

@@ -1,0 +1,20 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// PoC EVA-04: deploy Child inside Parent init route reverts (factory unauthorized).
+entity Child {
+    routes {
+        #[factory_only]
+        constructor(x: U256) => []
+    }
+    m_x: U256 { in constructor(x) => x }
+}
+
+entity Parent {
+    routes {
+        #[factory_only]
+        init create() => [
+            deploy Child(42)
+        ]
+    }
+}

@@ -75,9 +75,10 @@ theorem increment_has_no_effects :
   let ctx : Cambrian.MsgCtx := Cambrian.MsgCtx.default
   let inst : Counter.Identity := {}
   let w : Cambrian.Generated.World := Cambrian.Generated.World.withCounter Cambrian.Generated.World.default inst ({ Counter.State.default with m_count := 0 })
+  let calls_0 := w.calls.length
   let w := Counter.Routes.increment w inst ctx 5
-  -- expect effects []  ⇒  trivially holds (no effects asserted)
-  True
+  let __e0 := Cambrian.Effect.Matches [] (Cambrian.WorldState.directCalls w calls_0 ctx.depth)
+  __e0
 := by
   first
     | (set_option maxHeartbeats 40000 in (simp (config := { contextual := true }) [cambrian_route_simp, cambrian_member_simp, cambrian_pre_simp, cambrian_except_simp, Cambrian.Generated.World.counter, Cambrian.Generated.World.withCounter, Cambrian.Generated.World.default, Cambrian.Generated.Storage.default, Cambrian.MsgCtx.default, Cambrian.BlockEnv.default, Counter.State.default]; done))
@@ -110,7 +111,7 @@ def senders : List Cambrian.Address :=
   []
 
 inductive Action where
-  | increment (amount : BitVec 64)
+  | increment (amount : Nat)
   | reset
   deriving Repr
 
@@ -141,7 +142,7 @@ theorem count_never_exceeds_bound :
   let inst : Counter.Identity := {}
   let w : Cambrian.Generated.World := Cambrian.Generated.World.withCounter Cambrian.Generated.World.default inst ({ Counter.State.default with m_count := 0 })
   let w := runTrace w inst ctx trace
-  ((Cambrian.Generated.World.counter w inst).m_count ≤ ((1000000000 : BitVec 64))) := by
+  ((Cambrian.Generated.World.counter w inst).m_count ≤ 1000000000) := by
   first
     | (set_option maxHeartbeats 80000 in (invByCases; done))
     | sorry
@@ -156,7 +157,7 @@ def senders : List Cambrian.Address :=
   []
 
 inductive Action where
-  | increment (amount : BitVec 64)
+  | increment (amount : Nat)
   | reset
   deriving Repr
 
@@ -188,7 +189,7 @@ theorem reset_zeroes_count :
   let inst : Counter.Identity := {}
   let w : Cambrian.Generated.World := Cambrian.Generated.World.withCounter Cambrian.Generated.World.default inst ({ Counter.State.default with m_count := 0 })
   let w := runTrace w inst ctx trace
-  ((Cambrian.Generated.World.counter w inst).m_count ≥ ((0 : BitVec 64))) := by
+  ((Cambrian.Generated.World.counter w inst).m_count ≥ 0) := by
   first
     | (set_option maxHeartbeats 80000 in (invByCases; done))
     | sorry
@@ -203,7 +204,7 @@ def senders : List Cambrian.Address :=
   []
 
 inductive Action where
-  | increment (amount : BitVec 64)
+  | increment (amount : Nat)
   | reset
   deriving Repr
 
@@ -230,12 +231,12 @@ scoped macro "invByCases" : tactic =>
 
 theorem count_bounded_from_any_start :
   ∀ (trace : List Action),
-  ∀ (m_count : BitVec 64),
+  ∀ (m_count : Nat),
   let ctx : Cambrian.MsgCtx := Cambrian.MsgCtx.default
   let inst : Counter.Identity := {}
   let w : Cambrian.Generated.World := Cambrian.Generated.World.withCounter Cambrian.Generated.World.default inst ({ Counter.State.default with m_count := m_count })
   let w := runTrace w inst ctx trace
-  ((Cambrian.Generated.World.counter w inst).m_count ≥ ((0 : BitVec 64))) := by
+  ((Cambrian.Generated.World.counter w inst).m_count ≥ 0) := by
   first
     | (set_option maxHeartbeats 80000 in (invByCases; done))
     | sorry
@@ -250,7 +251,7 @@ def senders : List Cambrian.Address :=
   []
 
 inductive Action where
-  | increment (amount : BitVec 64)
+  | increment (amount : Nat)
   | reset
   deriving Repr
 
@@ -277,13 +278,13 @@ scoped macro "invByCases" : tactic =>
 
 theorem count_bounded_from_any_time :
   ∀ (trace : List Action),
-  ∀ (ctx_now : BitVec 64) (ctx_sender : Cambrian.Address),
-  let ctx : Cambrian.MsgCtx := { Cambrian.MsgCtx.default with timestamp := ctx_now, sender := ctx_sender }
+  ∀ (ctx_now : Cambrian.U256) (ctx_sender : Cambrian.Address),
+  let ctx : Cambrian.MsgCtx := { Cambrian.MsgCtx.default with timestamp := ctx_now, sender := ctx_sender, origin := ctx_sender }
   let inst : Counter.Identity := {}
   let w : Cambrian.Generated.World := Cambrian.Generated.World.withCounter Cambrian.Generated.World.default inst ({ Counter.State.default with m_count := 0 })
   let w := { w with block := { w.block with timestamp := ctx_now } }
   let w := runTrace w inst ctx trace
-  ((Cambrian.Generated.World.counter w inst).m_count ≥ ((0 : BitVec 64))) := by
+  ((Cambrian.Generated.World.counter w inst).m_count ≥ 0) := by
   first
     | (set_option maxHeartbeats 80000 in (invByCases; done))
     | sorry

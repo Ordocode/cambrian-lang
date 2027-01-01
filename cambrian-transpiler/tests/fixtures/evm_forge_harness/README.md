@@ -3,8 +3,6 @@
 Regression fixtures for Cambrian `*.test.cam` / `*.invariant.cam` lowering to
 Foundry Solidity (`evm_test_codegen.rs`).
 
-**Task / plan:** [`docs/TASK_EVM_FORGE_LOWERED_HARNESS.md`](../../../../docs/TASK_EVM_FORGE_LOWERED_HARNESS.md) · [`docs/plans/evm-forge-lowered-harness.md`](../../../../docs/plans/evm-forge-lowered-harness.md)
-
 ## Layout
 
 ```
@@ -25,7 +23,7 @@ Asserts: no `skipped: call constructor`; unit/fuzz `setUp` deploys via
 `CambrianFactory.deploy*` (U4-4); invariants use handler-first harness
 (U4-4c): `new Handler()` → `factory.deploy*(address(_handler), …)` →
 `cam_wire` → `targetContract` — no `new Entity(…)` / `.initialize(…)` on
-the SUT. See [`docs/plans/u4-4c-handler-first-invariant-harness.md`](../../../../docs/plans/u4-4c-handler-first-invariant-harness.md).
+the SUT. See [`docs/EVM_GAPS.md`](../../../../docs/EVM_GAPS.md) § 3.7.
 
 ## Manual forge (optional)
 

@@ -1,0 +1,8 @@
+# Copyright (C) 2025-2026 The Cambrian Authors
+# SPDX-License-Identifier: GPL-3.0-only
+
+# Invariant init pins written after the constructor (Lean).
+target: lean
+output_dir: build-lean/
+sources:
+  - PinOver.cam

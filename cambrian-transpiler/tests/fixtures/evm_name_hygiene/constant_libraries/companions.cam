@@ -1,0 +1,48 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Labelled companion: distinguish both generated owners from the authored library.
+entity Other {
+    const VALUE: u64 = 13
+    routes {
+        #[factory_only]
+        constructor() => []
+    }
+}
+
+entity CollisionProbe {
+    routes {
+        #[factory_only]
+        constructor() => []
+        view tokenValue() -> u64 => [ return(Token.VALUE) ]
+        view otherValue() -> u64 => [ return(Other.VALUE) ]
+        view echo(value: u64) -> u64 => [ return(value) ]
+        store() => []
+        view stored() -> u64 => [ return(m_stored) ]
+    }
+    m_stored: u64 {
+        in constructor() => Token.VALUE
+        in store() => Token.VALUE
+    }
+}
+
+test "foreign constants test" for CollisionProbe {
+    call tokenValue()
+    expect return Token.VALUE
+    call otherValue()
+    expect return Other.VALUE
+}
+
+property "foreign constants fuzz" (value: u64) for CollisionProbe {
+    assume Token.VALUE == 7
+    call echo(value)
+    expect return value
+    call otherValue()
+    expect return Other.VALUE
+}
+
+invariant "foreign constants invariant" for CollisionProbe {
+    action store() {}
+    check stored() == Token.VALUE
+    check otherValue() == Other.VALUE
+}

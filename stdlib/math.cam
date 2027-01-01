@@ -8,19 +8,17 @@
 // The transpiler ships a built-in `std::math` (`min`, `max`, `clamp`, `abs`,
 // `sign`, `divmod`, `divc`, `divr`, `minmax`, `modpow2`, `pow`, `muldiv`,
 // `muldivmod`). Prefer the built-in wherever it is equivalent — it lowers to
-// the obvious Solidity and costs nothing. Two things here are NOT equivalent
+// the obvious Solidity and costs nothing. Two things here are NOT redundant
 // and must not be "simplified" away into it:
 //
 //   - **`sqrt` has no upstream counterpart at all.** There is no
 //     `std::math::sqrt`; deleting this one deletes the only integer square
 //     root in the language.
-//   - **`mul_div` is wider than `std::math::muldiv`.** Ours computes
-//     `⌊a·b/c⌋` over an exact 512-bit intermediate; the built-in lowers to
-//     `(a * b) / c` and reverts whenever `a·b ≥ 2²⁵⁶` even when the quotient
-//     is representable. That width is the entire point: it is what the
-//     AMM-overflow property was written against, and routing those call sites
-//     through the built-in — which would also infer the narrower operand type
-//     — silently reintroduces the defect the property exists to catch.
+//   - **`mul_div` always works at U256; `std::math::muldiv` infers its type
+//     from the operands.** On U256 operands the two agree: an exact 512-bit
+//     product, panic 0x12 for `c == 0` and 0x11 for a quotient of 2²⁵⁶ or
+//     more. On narrower operands the built-in returns their type, so it
+//     panics on a quotient that this one returns.
 //
 // The rest of the "deliberately NOT here" reasoning is below.
 //
@@ -44,10 +42,7 @@
 // stdlib `min` into it is a duplicate-name error at load time. Use the
 // built-ins.
 //
-// The built-in `muldiv` is a different matter and the reason `mul_div` exists:
-// it lowers to `(a * b) / d`, which reverts whenever `a·b ≥ 2²⁵⁶` even when
-// the quotient is perfectly representable. That is the classic AMM defect,
-// and `CAMBRIAN_REFERENCE.md` used to describe the built-in as overflow-free.
+// The built-in `muldiv` is a different matter: see the top of this file.
 
 // ── Machine constants ────────────────────────────────────────────────
 //
@@ -140,24 +135,11 @@ pure fn sqrt(y: U256) -> U256 {
 // Throws 0x12 on `c == 0` and 0x11 when the quotient itself overflows, which
 // are the Solidity panic codes for division by zero and arithmetic overflow.
 //
-// ## Why this shape and not OpenZeppelin's
+// ## Method
 //
-// The algorithm is Remco Bloemen's, as carried by OpenZeppelin `Math.mulDiv`:
-// take the product modulo the denominator, subtract it to make the 512-bit
-// numerator exactly divisible, factor out the denominator's power of two, and
-// multiply by the modular inverse of what remains. Two adaptations were forced
-// by the toolchain, and both were established by transpiling rather than
-// assumed:
-//
-//   - **No `mulmod`.** Cambrian exposes no `mulmod` intrinsic, so the
-//     remainder comes from a 512-step binary reduction. It runs only on the
-//     wide path.
-//   - **`fold` accumulators must be scalar.** A record or tuple accumulator
-//     emits Solidity that assigns a struct to a `uint256`, and a `fold` used
-//     as a subexpression rather than bound by `let` silently emits
-//     `return 0`. That is why the reduction carries only the running
-//     remainder, and why the quotient is recovered algebraically instead of
-//     being accumulated beside it in one loop.
+// Schoolbook: the product as two 256-bit words from 128-bit limbs (`mul_hi`,
+// `wmul`), then binary long division (`div_512`). The loop runs only when the
+// high word is not zero.
 //
 // ## How a pure fn rejects its input
 //
@@ -220,53 +202,31 @@ pure fn mul_div_reject(hi: U256, c: U256) -> U256 {
     if c == 0 { hi / c } else { hi + u256_max() }
 }
 
-// The multiplicative inverse of an odd `d` modulo 2^256.
+// `⌊(hi·2^256 + lo) / c⌋` for `0 < hi < c`: long division, one bit at a time.
 //
-// Newton's iteration. The seed is correct to 4 bits and each step doubles
-// that, so six steps reach 256 and a seventh would be wasted work. Kept as
-// its own function because inlining it alongside the rest of the wide path
-// exhausts Solidity's stack under the default (non-IR) pipeline.
-pure fn inv_mod_2_256(d: U256) -> U256 {
-    let inv0 = wmul(3, d) ^ 2;
-    let inv1 = wmul(inv0, wsub(2, wmul(d, inv0)));
-    let inv2 = wmul(inv1, wsub(2, wmul(d, inv1)));
-    let inv3 = wmul(inv2, wsub(2, wmul(d, inv2)));
-    let inv4 = wmul(inv3, wsub(2, wmul(d, inv3)));
-    let inv5 = wmul(inv4, wsub(2, wmul(d, inv4)));
-    wmul(inv5, wsub(2, wmul(d, inv5)))
-}
-
-// The wide path: `hi != 0`, so the product genuinely exceeds 256 bits.
-//
-// Takes the 512-bit numerator `[hi lo]` already reduced to a multiple of `c`.
-pure fn mul_div_wide(n1: U256, n0: U256, c: U256) -> U256 {
-    // Factor the denominator's power of two out of both, so what remains is
-    // odd and therefore invertible modulo 2^256.
-    let twos = c & wsub(0, c);
-    // 2^256 / twos, as a wrapped U256: exactly the multiplier that moves n1's
-    // surviving bits down into n0. When twos is 1 this is 0, which is correct
-    // — there is nothing above the low word left to move.
-    let carry_mul = wadd(wsub(0, twos) / twos, 1);
-    let numerator = (n0 / twos) | wmul(n1, carry_mul);
-    wmul(numerator, inv_mod_2_256(c / twos))
-}
-
-// The answer, for operands already known to admit one: `c > mul_hi(a, b)`,
-// hence `c != 0` and the quotient is below 2^256.
-pure fn mul_div_checked(a: U256, b: U256, c: U256, hi: U256) -> U256 {
-    let lo = wmul(a, b);
-    if hi == 0 { lo / c } else {
-        // Subtract the remainder so the numerator divides `c` exactly.
-        let rem = mulmod_512(a, b, c);
-        let borrow = if rem > lo { 1 } else { 0 };
-        mul_div_wide(hi - borrow, wsub(lo, rem), c)
-    }
+// `rem` starts as `hi`, which is already below `c`, and takes the bits of `lo`
+// from the top; `quot` collects one bit per step, and `hi < c` bounds it below
+// 2^256. A step replaces `rem` by `2·rem + bit`, minus `c` when that reaches
+// `c`. The doubled value can exceed 256 bits, so the test is written on
+// `gap = c - rem` instead: `2·rem + bit >= c` exactly when `rem + bit >= gap`,
+// and the difference is then `rem + bit - gap`. No operation leaves the type.
+pure fn div_512(hi: U256, lo: U256, c: U256) -> U256 {
+    let (_, q) = (0..256).fold((hi, 0 as U256), |acc, i| {
+        let (rem, quot) = acc;
+        let gap = c - rem;
+        let next = rem + ((lo >> (255 - i)) & 1);
+        if next >= gap { (next - gap, quot * 2 + 1) } else { (next + rem, quot * 2) }
+    });
+    q
 }
 
 // `⌊a·b/c⌋` over the exact 512-bit product.
 pure fn mul_div(a: U256, b: U256, c: U256) -> U256 {
     let hi = mul_hi(a, b);
-    if hi < c { mul_div_checked(a, b, c, hi) } else { mul_div_reject(hi, c) }
+    if hi >= c { mul_div_reject(hi, c) } else {
+        let lo = wmul(a, b);
+        if hi == 0 { lo / c } else { div_512(hi, lo, c) }
+    }
 }
 
 // `⌈a·b/c⌉` over the exact 512-bit product.

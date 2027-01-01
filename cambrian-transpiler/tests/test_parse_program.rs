@@ -23,7 +23,7 @@ fn parse_pure_fn_simple() {
     assert_eq!(f.params[0].ty, Type::Simple("uint256".into()));
     assert_eq!(f.return_type, Type::Simple("uint256".into()));
     match &f.body {
-        Expr::If(_, _, Some(_)) => {}
+        Expr { kind: ExprKind::If(_, _, Some(_)), .. } => {}
         other => panic!("Expected If, got {:?}", other),
     }
 }
@@ -34,7 +34,7 @@ fn parse_pure_fn_no_params() {
     let program = ProgramParser::new().parse(src).unwrap();
     assert_eq!(program.pure_fns.len(), 1);
     assert_eq!(program.pure_fns[0].params.len(), 0);
-    assert_eq!(program.pure_fns[0].body, Expr::IntLiteral(U256::ZERO));
+    assert_eq!(program.pure_fns[0].body, Expr::new(ExprKind::IntLiteral(U256::ZERO)));
 }
 
 #[test]
@@ -90,7 +90,7 @@ fn parse_entity_with_const() {
     let e = &program.entities[0];
     assert_eq!(e.constants.len(), 1);
     assert_eq!(e.constants[0].name, "MAX_OWNERS");
-    assert_eq!(e.constants[0].value, Expr::IntLiteral(U256::from_u128(32)));
+    assert_eq!(e.constants[0].value, Expr::new(ExprKind::IntLiteral(U256::from_u128(32))));
 }
 
 #[test]
@@ -213,7 +213,7 @@ fn parse_route_with_send() {
         RouteAction::Send { message, args, dest, send_options } => {
             assert_eq!(message, &Some("send".to_string()));
             assert_eq!(args.len(), 1);
-            assert_eq!(*dest, Expr::Ident("to".into()));
+            assert_eq!(*dest, Expr::new(ExprKind::Ident("to".into())));
             assert!(send_options.is_none());
         }
         other => panic!("Expected Send, got {:?}", other),
@@ -238,7 +238,7 @@ fn parse_route_with_send_struct_literal() {
         RouteAction::Send { message, send_options, .. } => {
             assert_eq!(message, &Some("PaymentReleased".to_string()));
             match send_options.as_ref().unwrap() {
-                Expr::RecordConstruct(name, fields) => {
+                Expr { kind: ExprKind::RecordConstruct(name, fields), .. } => {
                     assert_eq!(name, "Opts");
                     assert_eq!(fields.len(), 2);
                     assert_eq!(fields[0].0, "value");
@@ -269,7 +269,7 @@ fn parse_nameless_send_plain_transfer() {
         RouteAction::Send { message, args, dest, send_options } => {
             assert_eq!(message, &None);
             assert!(args.is_empty());
-            assert_eq!(*dest, Expr::Ident("to".into()));
+            assert_eq!(*dest, Expr::new(ExprKind::Ident("to".into())));
             assert!(send_options.is_some());
         }
         other => panic!("Expected Send, got {:?}", other),
@@ -294,7 +294,7 @@ fn parse_nameless_send_no_options() {
         RouteAction::Send { message, args, dest, send_options } => {
             assert_eq!(message, &None);
             assert!(args.is_empty());
-            assert_eq!(*dest, Expr::Ident("to".into()));
+            assert_eq!(*dest, Expr::new(ExprKind::Ident("to".into())));
             assert!(send_options.is_none());
         }
         other => panic!("Expected Send, got {:?}", other),
@@ -425,7 +425,7 @@ fn parse_route_with_send_variable() {
     let r = &program.entities[0].routes[0];
     match &r.body.actions()[1] {
         RouteAction::Send { send_options, .. } => {
-            assert_eq!(*send_options, Some(Expr::Ident("opts".into())));
+            assert_eq!(*send_options, Some(Expr::new(ExprKind::Ident("opts".into()))));
         }
         other => panic!("Expected Send, got {:?}", other),
     }
@@ -448,10 +448,10 @@ fn parse_route_with_send_record_update() {
     match &r.body.actions()[0] {
         RouteAction::Send { send_options, .. } => {
             match send_options.as_ref().unwrap() {
-                Expr::RecordUpdate(_, fields) => {
+                Expr { kind: ExprKind::RecordUpdate(_, fields), .. } => {
                     assert_eq!(fields.len(), 1);
                     assert_eq!(fields[0].0, "bounce");
-                    assert_eq!(fields[0].1, Expr::BoolLiteral(false));
+                    assert_eq!(fields[0].1, Expr::new(ExprKind::BoolLiteral(false)));
                 }
                 other => panic!("Expected RecordUpdate, got {:?}", other),
             }
@@ -506,11 +506,11 @@ fn parse_member_with_transform() {
     assert_eq!(e.members[0].transforms.len(), 1);
     let t = &e.members[0].transforms[0];
     assert_eq!(t.route_name, "increment");
-    assert_eq!(t.body, Expr::BinOp(
-        Box::new(Expr::Ident("m_count".into())),
+    assert_eq!(t.body, Expr::new(ExprKind::BinOp(
+        Box::new(Expr::new(ExprKind::Ident("m_count".into()))),
         BinOp::Add,
-        Box::new(Expr::IntLiteral(U256::from_u128(1))),
-    ));
+        Box::new(Expr::new(ExprKind::IntLiteral(U256::from_u128(1)))),
+    )));
 }
 
 #[test]
@@ -545,7 +545,7 @@ fn parse_member_with_default_value() {
     let program = ProgramParser::new().parse(src).unwrap();
     let m = &program.entities[0].members[0];
     assert_eq!(m.name, "m_count");
-    assert_eq!(m.default_value, Some(Expr::IntLiteral(U256::from_u128(100))));
+    assert_eq!(m.default_value, Some(Expr::new(ExprKind::IntLiteral(U256::from_u128(100)))));
     assert_eq!(m.transforms.len(), 1);
 }
 
@@ -573,7 +573,7 @@ fn parse_member_default_string() {
     "#;
     let program = ProgramParser::new().parse(src).unwrap();
     let m = &program.entities[0].members[0];
-    assert_eq!(m.default_value, Some(Expr::StringLiteral("default".into())));
+    assert_eq!(m.default_value, Some(Expr::new(ExprKind::StringLiteral("default".into()))));
 }
 
 #[test]
@@ -584,7 +584,7 @@ fn parse_member_default_bool() {
         }
     "#;
     let program = ProgramParser::new().parse(src).unwrap();
-    assert_eq!(program.entities[0].members[0].default_value, Some(Expr::BoolLiteral(true)));
+    assert_eq!(program.entities[0].members[0].default_value, Some(Expr::new(ExprKind::BoolLiteral(true))));
 }
 
 #[test]
@@ -1297,7 +1297,7 @@ fn parse_phased_member_transform_ident_expr() {
     let program = ProgramParser::new().parse(src).unwrap();
     let t = &program.entities[0].members[0].transforms[0];
     assert_eq!(t.phase, Some("step".to_string()));
-    assert!(matches!(&t.body, Expr::Ident(name) if name == "m_a"));
+    assert!(matches!(&t.body, Expr { kind: ExprKind::Ident(name), .. } if name == "m_a"));
 }
 
 #[test]
@@ -1313,7 +1313,7 @@ fn parse_phased_member_transform_complex_expr() {
     let program = ProgramParser::new().parse(src).unwrap();
     let t = &program.entities[0].members[0].transforms[0];
     assert_eq!(t.phase, Some("calc".to_string()));
-    assert!(matches!(&t.body, Expr::If(_, _, _)));
+    assert!(matches!(&t.body, Expr { kind: ExprKind::If(_, _, _), .. }));
 }
 
 #[test]
@@ -1434,7 +1434,7 @@ fn parse_phased_member_transform_with_block_body_arithmetic() {
     let program = ProgramParser::new().parse(src).unwrap();
     let t = &program.entities[0].members[0].transforms[0];
     assert_eq!(t.phase, Some("step".to_string()));
-    assert!(matches!(&t.body, Expr::Let(_, _, _)), "Expected Let expr, got {:?}", t.body);
+    assert!(matches!(&t.body, Expr { kind: ExprKind::Let(_, _, _), .. }), "Expected Let expr, got {:?}", t.body);
 }
 
 // ===== Identity members =====
@@ -1553,11 +1553,11 @@ fn parse_action_for_send_round_trips() {
                 Pattern::Ident(n) => assert_eq!(n, "r"),
                 other => panic!("Expected Pattern::Ident(\"r\"), got {:?}", other),
             }
-            assert_eq!(*iter, Expr::Ident("recipients".into()));
+            assert_eq!(*iter, Expr::new(ExprKind::Ident("recipients".into())));
             assert_eq!(body.len(), 1);
             match &body[0] {
                 RouteAction::Send { dest, send_options, .. } => {
-                    assert_eq!(*dest, Expr::Ident("r".into()));
+                    assert_eq!(*dest, Expr::new(ExprKind::Ident("r".into())));
                     assert!(send_options.is_some());
                 }
                 other => panic!("Expected nameless Send inside loop, got {:?}", other),
@@ -1626,7 +1626,7 @@ fn parse_action_for_range_with_state_writes() {
     match &actions[0] {
         RouteAction::For { pattern, iter, body } => {
             assert!(matches!(pattern, Pattern::Wildcard));
-            assert!(matches!(iter, Expr::Range(_, _)));
+            assert!(matches!(iter, Expr { kind: ExprKind::Range(_, _), .. }));
             assert!(body.is_empty());
         }
         other => panic!("Expected RouteAction::For, got {:?}", other),

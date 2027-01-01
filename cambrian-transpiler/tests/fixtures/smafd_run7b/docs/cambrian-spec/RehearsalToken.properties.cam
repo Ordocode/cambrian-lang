@@ -35,8 +35,8 @@ property "PROP-RHT-001 ConstructorInitialMint" () for RehearsalToken {
     let bob: address      = 0x0000000000000000000000000000000000000000000000000000000000000a02
     let carol: address    = 0x0000000000000000000000000000000000000000000000000000000000000a04
 
+    call constructor(deployer)
     msg { sender: deployer }
-    call constructor()
 
     call totalSupply()
     expect return INITIAL_SUPPLY
@@ -52,8 +52,8 @@ property "PROP-RHT-001 ConstructorInitialMint" () for RehearsalToken {
 property "PROP-RHT-002 ConstructorMetadata" () for RehearsalToken {
     let deployer: address = 0x0000000000000000000000000000000000000000000000000000000000000d01
 
+    call constructor(deployer)
     msg { sender: deployer }
-    call constructor()
 
     call name()
     expect return "Rehearsal Token"
@@ -70,8 +70,8 @@ property "PROP-RHT-003 TransferConservation" (amount: U256) for RehearsalToken {
     let carol: address    = 0x0000000000000000000000000000000000000000000000000000000000000a04
 
     assume amount > 0 && amount <= INITIAL_SUPPLY
+    call constructor(deployer)
     msg { sender: deployer }
-    call constructor()
     call balanceOf(carol)
     expect return 0
     call transfer(bob, amount)
@@ -89,8 +89,8 @@ property "PROP-RHT-004 TransferRevertsZeroRecipient" (amount: U256) for Rehearsa
     let deployer: address = 0x0000000000000000000000000000000000000000000000000000000000000d01
 
     assume amount <= INITIAL_SUPPLY
+    call constructor(deployer)
     msg { sender: deployer }
-    call constructor()
     call transfer(ZERO, amount)
     expect throw 201
 }
@@ -101,8 +101,8 @@ property "PROP-RHT-005 TransferRevertsInsufficientBalance" (amount: U256) for Re
     let bob: address      = 0x0000000000000000000000000000000000000000000000000000000000000a02
 
     assume amount > INITIAL_SUPPLY
+    call constructor(deployer)
     msg { sender: deployer }
-    call constructor()
     call transfer(bob, amount)
     expect throw 202
 }
@@ -112,8 +112,8 @@ property "PROP-RHT-006 TransferZeroAmountPermitted" () for RehearsalToken {
     let deployer: address = 0x0000000000000000000000000000000000000000000000000000000000000d01
     let bob: address      = 0x0000000000000000000000000000000000000000000000000000000000000a02
 
+    call constructor(deployer)
     msg { sender: deployer }
-    call constructor()
     call transfer(bob, 0)
     expect state { m_total_supply: INITIAL_SUPPLY }
     call balanceOf(deployer)
@@ -125,8 +125,8 @@ property "PROP-RHT-007 TransferSameAddressUnchanged" (amount: U256) for Rehearsa
     let deployer: address = 0x0000000000000000000000000000000000000000000000000000000000000d01
 
     assume amount > 0 && amount <= INITIAL_SUPPLY
+    call constructor(deployer)
     msg { sender: deployer }
-    call constructor()
     call transfer(deployer, amount)
     call balanceOf(deployer)
     expect return INITIAL_SUPPLY
@@ -141,8 +141,8 @@ property "PROP-RHT-008 ApproveSetsAllowance" (amount: U256) for RehearsalToken {
     let bob: address      = 0x0000000000000000000000000000000000000000000000000000000000000a02
 
     assume amount <= INITIAL_SUPPLY
+    call constructor(deployer)
     msg { sender: deployer }
-    call constructor()
     call balanceOf(deployer)
     expect return INITIAL_SUPPLY
     call balanceOf(bob)
@@ -160,8 +160,8 @@ property "PROP-RHT-008 ApproveSetsAllowance" (amount: U256) for RehearsalToken {
 property "PROP-RHT-009 ApproveRevertsZeroSpender" (amount: U256) for RehearsalToken {
     let deployer: address = 0x0000000000000000000000000000000000000000000000000000000000000d01
 
+    call constructor(deployer)
     msg { sender: deployer }
-    call constructor()
     call approve(ZERO, amount)
     expect throw 201
 }
@@ -174,8 +174,8 @@ property "PROP-RHT-010 TransferFromConservationAndAllowanceDecr" (amount: U256) 
     let carol: address    = 0x0000000000000000000000000000000000000000000000000000000000000a04
 
     assume amount > 0 && amount <= INITIAL_SUPPLY
+    call constructor(deployer)
     msg { sender: deployer }
-    call constructor()
     call balanceOf(bob)
     expect return 0
     call approve(spender, amount)
@@ -203,8 +203,8 @@ property "PROP-RHT-010a TransferFromPartialAllowanceDecr" (amount: U256) for Reh
     let spend: U256 = amount - 1
 
     assume amount > 1 && amount <= INITIAL_SUPPLY
+    call constructor(deployer)
     msg { sender: deployer }
-    call constructor()
     call approve(spender, amount)
     msg { sender: spender }
     call transferFrom(deployer, carol, spend)
@@ -219,8 +219,8 @@ property "PROP-RHT-014 InfiniteAllowanceNotDecremented" (amount: U256) for Rehea
     let carol: address    = 0x0000000000000000000000000000000000000000000000000000000000000a04
 
     assume amount > 0 && amount <= INITIAL_SUPPLY
+    call constructor(deployer)
     msg { sender: deployer }
-    call constructor()
     call approve(spender, MAX_UINT256)
     msg { sender: spender }
     call transferFrom(deployer, carol, amount)
@@ -236,8 +236,8 @@ property "PROP-RHT-011 TransferFromRevertsInsufficientAllowance" (amount: U256) 
     let carol: address    = 0x0000000000000000000000000000000000000000000000000000000000000a04
 
     assume amount > 0 && amount <= INITIAL_SUPPLY
+    call constructor(deployer)
     msg { sender: deployer }
-    call constructor()
     call approve(spender, amount - 1)
     msg { sender: spender }
     call transferFrom(deployer, carol, amount)
@@ -251,8 +251,8 @@ property "PROP-RHT-012 TransferFromRevertsInsufficientBalance" (amount: U256) fo
     let carol: address    = 0x0000000000000000000000000000000000000000000000000000000000000a04
 
     assume amount > INITIAL_SUPPLY
+    call constructor(deployer)
     msg { sender: deployer }
-    call constructor()
     call approve(spender, amount)
     msg { sender: spender }
     call transferFrom(deployer, carol, amount)
@@ -265,8 +265,8 @@ property "PROP-RHT-013 TransferFromRevertsZeroAddress" (amount: U256) for Rehear
     let spender: address  = 0x0000000000000000000000000000000000000000000000000000000000000a03
 
     assume amount > 0 && amount <= INITIAL_SUPPLY
+    call constructor(deployer)
     msg { sender: deployer }
-    call constructor()
     call approve(spender, amount)
     msg { sender: spender }
     call transferFrom(ZERO, deployer, amount)
@@ -279,8 +279,8 @@ property "PROP-RHT-013 TransferFromRevertsZeroAddress" (amount: U256) for Rehear
 property "PROP-RHT-015 BalanceOfReflectsStorage" () for RehearsalToken {
     let deployer: address = 0x0000000000000000000000000000000000000000000000000000000000000d01
 
+    call constructor(deployer)
     msg { sender: deployer }
-    call constructor()
     call balanceOf(deployer)
     expect return INITIAL_SUPPLY
 }
@@ -291,8 +291,8 @@ property "PROP-RHT-016 AllowanceReflectsStorage" (amount: U256) for RehearsalTok
     let spender: address  = 0x0000000000000000000000000000000000000000000000000000000000000a03
 
     assume amount <= INITIAL_SUPPLY
+    call constructor(deployer)
     msg { sender: deployer }
-    call constructor()
     call approve(spender, amount)
     call allowance(deployer, spender)
     expect return amount
@@ -302,8 +302,8 @@ property "PROP-RHT-016 AllowanceReflectsStorage" (amount: U256) for RehearsalTok
 property "PROP-RHT-017 TotalSupplyReflectsStorage" () for RehearsalToken {
     let deployer: address = 0x0000000000000000000000000000000000000000000000000000000000000d01
 
+    call constructor(deployer)
     msg { sender: deployer }
-    call constructor()
     call totalSupply()
     expect return INITIAL_SUPPLY
 }

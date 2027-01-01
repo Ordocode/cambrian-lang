@@ -90,8 +90,7 @@ entity Dex {
         view getLpBalance(token_a: TokenId, owner: address) -> Amount
             where m_pools.exists(token_a) : throw 2 => [
             let balance = if m_lp_balances.exists(owner) {
-                let inner = m_lp_balances[owner];
-                if inner.exists(token_a) { inner[token_a] } else { 0 }
+                if m_lp_balances[owner].exists(token_a) { m_lp_balances[owner][token_a] } else { 0 }
             } else {
                 0
             };
@@ -114,7 +113,7 @@ entity Dex {
                 total_lp: 0,
                 fee_bps: 30
             };
-            {}.insert(token_a, pool)
+            m_pools.insert(token_a, pool)
         }
         in addLiquidity(token_a, amount_a, amount_b) => {
             let pool = m_pools[token_a];

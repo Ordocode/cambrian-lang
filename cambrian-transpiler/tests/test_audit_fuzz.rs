@@ -11,6 +11,9 @@
 //!
 //! See [docs/AUDIT_EVM_LEAN.md](../../../docs/AUDIT_EVM_LEAN.md) §6 Phase F.
 
+#[path = "harness/tools.rs"]
+mod tools;
+use tools::has_forge;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -166,14 +169,6 @@ fn unique_work_dir(tag: &str) -> PathBuf {
         std::process::id(),
         n
     ))
-}
-
-fn has_forge() -> bool {
-    Command::new("forge")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
 }
 
 fn parser() -> ProgramParser {
@@ -707,7 +702,7 @@ impl MatchArmCase {
         setCode(code: u64) => []
 
         classify() -> u64 => [
-            return(m_result)
+            return(^m_result)
         ]
     }}
 

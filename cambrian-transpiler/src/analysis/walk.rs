@@ -43,6 +43,10 @@ pub fn for_each_action(action: &RouteAction, f: &mut impl FnMut(&RouteAction)) {
                 for_each_action(a, f);
             }
         }
+        RouteAction::OnRevert { action, throw } => {
+            for_each_action(action, f);
+            for_each_action(throw, f);
+        }
         RouteAction::Rescue { action, .. } => {
             for_each_action(action, f);
         }
@@ -119,7 +123,7 @@ pub fn for_each_action_root_expr(action: &RouteAction, mut f: impl FnMut(&Expr))
             }
         }
         RouteAction::For { iter, .. } => f(iter),
-        RouteAction::Rescue { .. } | RouteAction::Throw { .. } => {}
+        RouteAction::Rescue { .. } | RouteAction::OnRevert { .. } | RouteAction::Throw { .. } => {}
     }
 }
 

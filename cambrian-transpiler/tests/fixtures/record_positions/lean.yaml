@@ -1,0 +1,7 @@
+# Copyright (C) 2025-2026 The Cambrian Authors
+# SPDX-License-Identifier: GPL-3.0-only
+
+name: record_positions
+target: lean
+sources: [record_positions.cam]
+output_dir: build-lean

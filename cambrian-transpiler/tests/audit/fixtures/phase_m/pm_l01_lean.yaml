@@ -7,3 +7,6 @@ output_dir: build/
 deterministic_addresses: true
 sources:
   - pm_l01_send_in_for.cam
+lean:
+  # PM-001 pins the BitVec coercion of a Nat range binder.
+  numerics: overflow-wrap

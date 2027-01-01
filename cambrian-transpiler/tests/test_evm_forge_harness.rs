@@ -95,7 +95,7 @@ fn evm_forge_harness_det_hoists_factory_deploy_to_setup() {
 }
 
 #[test]
-fn evm_forge_harness_invariant_ctor_not_vm_store_total_supply() {
+fn evm_forge_harness_invariant_pins_constant_ctor_member_after_deploy() {
     let files = transpile_project("project.deterministic.yaml");
     let inv = invariant_sol(&files);
     assert!(
@@ -110,9 +110,14 @@ fn evm_forge_harness_invariant_ctor_not_vm_store_total_supply() {
         !inv.contains(".initialize("),
         "factory.deploy* already initializes; invariant setUp must not call .initialize: {inv}"
     );
+    // The constructor sets `m_total_supply` to a constant, not from a
+    // parameter, so the deploy cannot carry the pin: it is written after the
+    // deploy (here the same value).
+    let store = "vm.store(address(_rehearsalToken), bytes32(uint256(0)), bytes32(uint256(1000000000000000000000000)))";
+    let deploy = inv.find("deployRehearsalToken(").expect("deploy");
     assert!(
-        !inv.contains("vm.store(address(_rehearsalToken), bytes32(uint256(0)), bytes32(uint256(1000000000000000000000000)))"),
-        "m_total_supply must not be seeded via vm.store when ctor/init covers it: {inv}"
+        inv.find(store).is_some_and(|at| at > deploy),
+        "m_total_supply's pin must be written after the deploy: {inv}"
     );
 }
 
@@ -313,7 +318,7 @@ invariant "config and supply" for { g: Gov, tok: Tok } {
 }
 
 /// Vault shape: `identity m_asset: Address<VaultAsset>` is pinned at a
-/// sibling instance (`init vlt { m_asset: tok }`). Type-based deploy
+/// sibling instance (`init vlt { m_asset: tok as Address<VaultAsset> }`, C37). Type-based deploy
 /// order cannot see this edge — the identity is typed against the
 /// `extern` interface, the instance is a concrete peer — so the pin
 /// must both render `address(_tok)` and force `tok` to deploy first.
@@ -342,7 +347,7 @@ entity Vlt {
 }
 
 invariant "count only grows" for { vlt: Vlt, tok: Tok } {
-    init vlt { m_asset: tok }
+    init vlt { m_asset: tok as Address<VaultAsset> }
     action vlt.poke() {}
     check true
 }

@@ -17,7 +17,7 @@ def balance_of (balances : Cambrian.AddressMap (Cambrian.Address) (Nat)) (owner 
 
 /-- Pure fn `allowance_of`. -/
 def allowance_of (allowances : Cambrian.AddressMap (Nat) (Nat)) (owner : Cambrian.Address) (spender : Cambrian.Address) : Nat :=
-  (Cambrian.AddressMap.lookup allowances ((Cambrian.hashOf2 owner spender)).toNat |>.get!)
+  (Cambrian.AddressMap.lookup allowances ((Cambrian.keccakBytes (Cambrian.abiEncodeTuple [Cambrian.AbiTuplePart.staticPart (Cambrian.abiPackedNat 32 (owner).toNat), Cambrian.AbiTuplePart.staticPart (Cambrian.abiPackedNat 32 (spender).toNat)]))).toNat |>.get!)
 
 /-- Pure fn `nonce_of`. -/
 def nonce_of (nonces : Cambrian.AddressMap (Cambrian.Address) (Nat)) (owner : Cambrian.Address) : Nat :=
@@ -41,14 +41,11 @@ def hashed_version : Nat :=
 
 /-- Pure fn `permit_digest`. -/
 def permit_digest (owner : Cambrian.Address) (spender : Cambrian.Address) (value : Nat) (nonce : Nat) (deadline : Nat) (chainid : Nat) (this_addr : Cambrian.Address) : Nat :=
-  (let domain_separator := ((Cambrian.hashOf5 Cambrian.Generated.Pure.eip712_domain_typehash Cambrian.Generated.Pure.hashed_name Cambrian.Generated.Pure.hashed_version chainid this_addr)).toNat
-(let struct_hash := ((Cambrian.hashOf6 Cambrian.Generated.Pure.permit_typehash owner spender value nonce deadline)).toNat
-((Cambrian.keccak256Packed3 ([25#8, 1#8] : Cambrian.Bytes) domain_separator struct_hash)).toNat))
+  (let domain_separator := ((Cambrian.keccakBytes (Cambrian.abiEncodeTuple [Cambrian.AbiTuplePart.staticPart (Cambrian.abiPackedNat 32 (Cambrian.Generated.Pure.eip712_domain_typehash)), Cambrian.AbiTuplePart.staticPart (Cambrian.abiPackedNat 32 (Cambrian.Generated.Pure.hashed_name)), Cambrian.AbiTuplePart.staticPart (Cambrian.abiPackedNat 32 (Cambrian.Generated.Pure.hashed_version)), Cambrian.AbiTuplePart.staticPart (Cambrian.abiPackedNat 32 (chainid)), Cambrian.AbiTuplePart.staticPart (Cambrian.abiPackedNat 32 (this_addr).toNat)]))).toNat; (let struct_hash := ((Cambrian.keccakBytes (Cambrian.abiEncodeTuple [Cambrian.AbiTuplePart.staticPart (Cambrian.abiPackedNat 32 (Cambrian.Generated.Pure.permit_typehash)), Cambrian.AbiTuplePart.staticPart (Cambrian.abiPackedNat 32 (owner).toNat), Cambrian.AbiTuplePart.staticPart (Cambrian.abiPackedNat 32 (spender).toNat), Cambrian.AbiTuplePart.staticPart (Cambrian.abiPackedNat 32 (value)), Cambrian.AbiTuplePart.staticPart (Cambrian.abiPackedNat 32 (nonce)), Cambrian.AbiTuplePart.staticPart (Cambrian.abiPackedNat 32 (deadline))]))).toNat; ((Cambrian.keccakBytes ((([25#8, 1#8] : Cambrian.Bytes)) ++ (Cambrian.abiPackedNat 32 (domain_separator)) ++ (Cambrian.abiPackedNat 32 (struct_hash))))).toNat))
 
 /-- Pure fn `permit_signer`. -/
 def permit_signer (owner : Cambrian.Address) (spender : Cambrian.Address) (value : Nat) (nonce : Nat) (deadline : Nat) (chainid : Nat) (this_addr : Cambrian.Address) (v : Nat) (r : Nat) (s_p : Nat) : Cambrian.Address :=
-  (let digest := (Cambrian.Generated.Pure.permit_digest owner spender value nonce deadline chainid this_addr)
-(Cambrian.ecrecover (BitVec.ofNat 256 (digest)) (BitVec.ofNat 8 (v)) (BitVec.ofNat 256 (r)) (BitVec.ofNat 256 (s_p))))
+  (let digest := (Cambrian.Generated.Pure.permit_digest owner spender value nonce deadline chainid this_addr); (Cambrian.ecrecover (BitVec.ofNat 256 (digest)) (BitVec.ofNat 8 (v)) (BitVec.ofNat 256 (r)) (BitVec.ofNat 256 (s_p))))
 
 /-- Pure fn `uqdiv`. -/
 def uqdiv (num : Nat) (denom : Nat) : Nat :=
@@ -64,17 +61,11 @@ def twap_delta1 (time_elapsed : Nat) (reserve0 : Nat) (reserve1 : Nat) : Nat :=
 
 /-- Pure fn `sqrt`. -/
 def sqrt (y : Nat) : Nat :=
-  (let r_final := (List.foldl (fun r _ => (if (r == 0) then 1 else (let r_next := ((r + (y / r)) / 2)
-(if (r_next ≥ r) then r else r_next)))) y ((List.range (256 - 0)).map (· + 0)))
-(if (y == 0) then 0 else (if (r_final > (y / r_final)) then (r_final - 1) else r_final)))
+  (let r_final := (List.foldl (fun r _ => (if (r == 0) then 1 else (let r_next := ((r + (y / r)) / 2); (if (r_next ≥ r) then r else r_next)))) y (List.range' 0 (256 - 0))); (if (y == 0) then 0 else (if (r_final > (y / r_final)) then (r_final - 1) else r_final)))
 
 /-- Pure fn `k_holds`. -/
 def k_holds (bal0 : Nat) (bal1 : Nat) (reserve0 : Nat) (reserve1 : Nat) (amount0_out : Nat) (amount1_out : Nat) : Bool :=
-  (let amount0_in := (if (bal0 > (reserve0 - amount0_out)) then (bal0 - (reserve0 - amount0_out)) else 0)
-(let amount1_in := (if (bal1 > (reserve1 - amount1_out)) then (bal1 - (reserve1 - amount1_out)) else 0)
-(let bal0_adj := ((bal0 * 1000) - (amount0_in * 3))
-(let bal1_adj := ((bal1 * 1000) - (amount1_in * 3))
-((bal0_adj * bal1_adj) ≥ ((reserve0 * reserve1) * 1000000))))))
+  (let amount0_in := (if (bal0 > (reserve0 - amount0_out)) then (bal0 - (reserve0 - amount0_out)) else 0); (let amount1_in := (if (bal1 > (reserve1 - amount1_out)) then (bal1 - (reserve1 - amount1_out)) else 0); (let bal0_adj := ((bal0 * 1000) - (amount0_in * 3)); (let bal1_adj := ((bal1 * 1000) - (amount1_in * 3)); ((bal0_adj * bal1_adj) ≥ ((reserve0 * reserve1) * 1000000))))))
 
 /-- Pure fn `lp_balance`. -/
 def lp_balance (balances : Cambrian.AddressMap (Cambrian.Address) (Nat)) (owner : Cambrian.Address) : Nat :=
@@ -82,15 +73,23 @@ def lp_balance (balances : Cambrian.AddressMap (Cambrian.Address) (Nat)) (owner 
 
 /-- Pure fn `min_addr`. -/
 def min_addr (a : Cambrian.Address) (b : Cambrian.Address) : Cambrian.Address :=
-  (if (a < b) then a else b)
+  (if ((a).toNat < (b).toNat) then a else b)
 
 /-- Pure fn `max_addr`. -/
 def max_addr (a : Cambrian.Address) (b : Cambrian.Address) : Cambrian.Address :=
-  (if (a > b) then a else b)
+  (if ((a).toNat > (b).toNat) then a else b)
+
+/-- Pure fn `min_erc20`. -/
+def min_erc20 (a : Cambrian.Address) (b : Cambrian.Address) : Cambrian.Address :=
+  (if ((a).toNat < (b).toNat) then a else b)
+
+/-- Pure fn `max_erc20`. -/
+def max_erc20 (a : Cambrian.Address) (b : Cambrian.Address) : Cambrian.Address :=
+  (if ((a).toNat > (b).toNat) then a else b)
 
 /-- Pure fn `pair_key`. -/
 def pair_key (a : Cambrian.Address) (b : Cambrian.Address) : Nat :=
-  ((Cambrian.hashOf2 (Cambrian.Generated.Pure.min_addr a b) (Cambrian.Generated.Pure.max_addr a b))).toNat
+  ((Cambrian.keccakBytes (Cambrian.abiEncodeTuple [Cambrian.AbiTuplePart.staticPart (Cambrian.abiPackedNat 32 ((Cambrian.Generated.Pure.min_addr a b)).toNat), Cambrian.AbiTuplePart.staticPart (Cambrian.abiPackedNat 32 ((Cambrian.Generated.Pure.max_addr a b)).toNat)]))).toNat
 
 /-- Pure fn `min`. -/
 def min (a : Nat) (b : Nat) : Nat :=

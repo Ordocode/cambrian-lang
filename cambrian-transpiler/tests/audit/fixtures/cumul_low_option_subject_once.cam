@@ -1,0 +1,53 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Low (review §3.3): `let some(h) = f(x)` and a hoisted Option `match` evaluate
+// their subject once.
+event Got(v: U256);
+
+entity Once {
+    routes {
+        #[factory_only]
+        constructor() => []
+        viaLet(x: U256) => [ let some(h) = pick(x); emit Got(h); ]
+        viaMatch(x: U256) => [
+            let r = match pick(x) {
+                some(v) => v + 1,
+                none => 7
+            };
+            emit Got(r);
+        ]
+    }
+    m_v: U256 {
+        in constructor() => 0
+    }
+}
+
+pure fn pick(x: U256) -> Option<U256> {
+    if x > 5 { some(x) } else { nothing() }
+}
+
+pure fn nothing() -> Option<U256> {
+    none
+}
+
+test "let some ok" for Once {
+    expect emit Got(9)
+    call viaLet(9)
+}
+
+test "match some" for Once {
+    expect emit Got(10)
+    call viaMatch(9)
+}
+
+// A literal `none` arm must not narrow the `U256` result (was `uint64`).
+test "match some wide" for Once {
+    expect emit Got(18446744073709551617)
+    call viaMatch(18446744073709551616)
+}
+
+test "match none" for Once {
+    expect emit Got(7)
+    call viaMatch(2)
+}

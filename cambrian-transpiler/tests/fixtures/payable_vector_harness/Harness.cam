@@ -1,0 +1,58 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Executable regression for upstream 87d9120b: both factory emission paths
+// and Vec length access in a stateful action's assume clause.
+entity PayableVector {
+    routes {
+        #[factory_only]
+        constructor() => []
+        accept receive() => []
+        append(value: u64) where m_items.len() < 8 : throw 2 => []
+        view count() -> U256 => [ return(m_items.len()) ]
+        view at(index: U256) -> u64 where index < m_items.len() : throw 1 => [ return(m_items[index]) ]
+    }
+    m_items: Vec<u64> {
+        in constructor() => array()
+        in append(value) => m_items.push(value)
+    }
+}
+
+test "payable constructor and real vector mutation" for PayableVector {
+    call constructor()
+    call append(7)
+    call append(9)
+    call count()
+    expect return 2
+    call at(0)
+    expect return 7
+    call at(1)
+    expect return 9
+}
+
+test "payable peer deployment" for PayableVector {
+    deploy peer = PayableVector()
+    call peer.append(11)
+    call peer.count()
+    expect return 1
+    call peer.at(0)
+    expect return 11
+}
+
+invariant "vector bound and accessible elements" #[runs(32)] #[depth(16)] for PayableVector {
+    action append(value: u64) { bound value in 0..100 }
+    action at(index: U256) {
+        bound index in 0..7
+        assume index < m_items.len()
+    }
+    check count() <= 8
+}
+
+invariant "qualified vector length" #[runs(32)] #[depth(16)] for { v: PayableVector } {
+    action v.append(value: u64) { bound value in 0..100 }
+    action v.at(index: U256) {
+        bound index in 0..7
+        assume index < v.m_items.len()
+    }
+    check v.m_items.len() <= 8
+}

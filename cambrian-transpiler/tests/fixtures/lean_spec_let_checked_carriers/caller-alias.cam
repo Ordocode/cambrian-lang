@@ -1,0 +1,30 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+type Word=u128
+entity Caller {
+ type Word=u8
+ routes {
+  #[factory_only] constructor()=>[]
+ }
+ m_amount:Word{}
+}
+entity Callee {
+ type Word=u64
+ routes {
+  #[factory_only] constructor()=>[]
+  view echo(value:Word)->Word=>[return(value)]
+ }
+ m_amount:Word{}
+}
+test "actual caller member" for Caller with {m_amount:7} {
+ deploy peer=Callee() with {m_amount:99}
+ call peer.echo(m_amount)
+ expect return m_amount
+}
+test "actual caller local shadow" for Caller with {m_amount:7} {
+ deploy peer=Callee() with {m_amount:99}
+ let m_amount=9 as Word
+ call peer.echo(m_amount)
+ expect return m_amount
+}

@@ -3,9 +3,9 @@
 
 // Unit tests for Governor. Cover the propose -> queue/execute path-
 // gating, admin cancel, and the deadline-driven `settle()` state
-// machine. `castVote(...)` itself does cross-contract reads against
-// `m_token` and is exercised end-to-end by the forge tests rather than
-// here, since the .test.cam harness is single-contract.
+// machine. The tests in the second half deploy a real token and timelock:
+// they cover the `castVote` guards and the whole propose -> vote ->
+// settle -> queue -> execute flow.
 
 test "constructor wires deps" for Governor {
     let token    = 0x0000000000000000000000000000000000000000000000000000000000000c01
@@ -166,4 +166,507 @@ test "propose records deadline as now + voting_period" for Governor {
 
     call state(id)
     expect return ProposalState::Active
+}
+
+// ---------------------------------------------------------------------
+// With a real token and timelock. The timelock's delay is 3600 s and the
+// governor is its only proposer and executor. The proposal is made at
+// second 1000, which is its snapshot; voting runs from 1001 to 1099.
+// ---------------------------------------------------------------------
+
+test "a passed proposal runs once, after the delay" for Governor {
+    let admin: address = 0x0000000000000000000000000000000000000000000000000000000000000c03
+    let alice: address = 0x0000000000000000000000000000000000000000000000000000000000000a01
+    let bob: address   = 0x0000000000000000000000000000000000000000000000000000000000000a02
+
+    sys { now: 1000 }
+    deploy tok = ERC20Votes(alice, 1000)
+    deploy tl = TimelockController(3600, Governor.address(), Governor.address(), admin)
+    deploy gov = Governor(tok, tl, admin, 100, 600)
+
+    // The proposal mints 7 tokens to bob: `mint(address,uint256)`.
+    let data = evm::encodeCall(0x40c10f19, bob, 7)
+    let id = hashOf(tok, 0, data, 1)
+    call propose(tok, 0, data, 1)
+
+    sys { now: 1001 }
+    msg { sender: alice }
+    call castVote(id, 1)
+
+    sys { now: 1100 }
+    call settle(id)
+    call state(id)
+    expect return ProposalState::Succeeded
+
+    call queue(id, tok, 0, data, 1)
+    call state(id)
+    expect return ProposalState::Queued
+
+    sys { now: 4700 }
+    call execute(id, tok, 0, data, 1)
+    call state(id)
+    expect return ProposalState::Executed
+    call tok.balanceOf(bob)
+    expect return 7
+
+    call execute(id, tok, 0, data, 1)
+    expect throw 300
+}
+
+test "execute before the timelock delay throws" for Governor {
+    let admin: address = 0x0000000000000000000000000000000000000000000000000000000000000c03
+    let alice: address = 0x0000000000000000000000000000000000000000000000000000000000000a01
+    let bob: address   = 0x0000000000000000000000000000000000000000000000000000000000000a02
+
+    sys { now: 1000 }
+    deploy tok = ERC20Votes(alice, 1000)
+    deploy tl = TimelockController(3600, Governor.address(), Governor.address(), admin)
+    deploy gov = Governor(tok, tl, admin, 100, 600)
+
+    // The proposal mints 7 tokens to bob: `mint(address,uint256)`.
+    let data = evm::encodeCall(0x40c10f19, bob, 7)
+    let id = hashOf(tok, 0, data, 1)
+    call propose(tok, 0, data, 1)
+
+    sys { now: 1001 }
+    msg { sender: alice }
+    call castVote(id, 1)
+
+    sys { now: 1100 }
+    call settle(id)
+    call queue(id, tok, 0, data, 1)
+
+    sys { now: 4699 }
+    call execute(id, tok, 0, data, 1)
+    expect throw 7
+}
+
+test "queue with another call than voted on throws" for Governor {
+    let admin: address = 0x0000000000000000000000000000000000000000000000000000000000000c03
+    let alice: address = 0x0000000000000000000000000000000000000000000000000000000000000a01
+    let bob: address   = 0x0000000000000000000000000000000000000000000000000000000000000a02
+
+    sys { now: 1000 }
+    deploy tok = ERC20Votes(alice, 1000)
+    deploy tl = TimelockController(3600, Governor.address(), Governor.address(), admin)
+    deploy gov = Governor(tok, tl, admin, 100, 600)
+
+    // The proposal mints 7 tokens to bob: `mint(address,uint256)`.
+    let data = evm::encodeCall(0x40c10f19, bob, 7)
+    let id = hashOf(tok, 0, data, 1)
+    call propose(tok, 0, data, 1)
+
+    sys { now: 1001 }
+    msg { sender: alice }
+    call castVote(id, 1)
+
+    sys { now: 1100 }
+    call settle(id)
+    call queue(id, tok, 0, evm::encodeCall(0x40c10f19, bob, 8), 1)
+    expect throw 201
+}
+
+test "execute with another call than voted on throws" for Governor {
+    let admin: address = 0x0000000000000000000000000000000000000000000000000000000000000c03
+    let alice: address = 0x0000000000000000000000000000000000000000000000000000000000000a01
+    let bob: address   = 0x0000000000000000000000000000000000000000000000000000000000000a02
+
+    sys { now: 1000 }
+    deploy tok = ERC20Votes(alice, 1000)
+    deploy tl = TimelockController(3600, Governor.address(), Governor.address(), admin)
+    deploy gov = Governor(tok, tl, admin, 100, 600)
+
+    // The proposal mints 7 tokens to bob: `mint(address,uint256)`.
+    let data = evm::encodeCall(0x40c10f19, bob, 7)
+    let id = hashOf(tok, 0, data, 1)
+    call propose(tok, 0, data, 1)
+
+    sys { now: 1001 }
+    msg { sender: alice }
+    call castVote(id, 1)
+
+    sys { now: 1100 }
+    call settle(id)
+    call queue(id, tok, 0, data, 1)
+
+    sys { now: 4700 }
+    call execute(id, tok, 0, evm::encodeCall(0x40c10f19, bob, 8), 1)
+    expect throw 301
+}
+
+test "a vote is tallied and recorded" for Governor {
+    let admin: address = 0x0000000000000000000000000000000000000000000000000000000000000c03
+    let alice: address = 0x0000000000000000000000000000000000000000000000000000000000000a01
+    let bob: address   = 0x0000000000000000000000000000000000000000000000000000000000000a02
+
+    sys { now: 1000 }
+    deploy tok = ERC20Votes(alice, 1000)
+    deploy tl = TimelockController(3600, Governor.address(), Governor.address(), admin)
+    deploy gov = Governor(tok, tl, admin, 100, 600)
+
+    // The proposal mints 7 tokens to bob: `mint(address,uint256)`.
+    let data = evm::encodeCall(0x40c10f19, bob, 7)
+    let id = hashOf(tok, 0, data, 1)
+    call propose(tok, 0, data, 1)
+
+    sys { now: 1001 }
+    msg { sender: alice }
+    call castVote(id, 1)
+
+    call forVotes(id)
+    expect return 1000
+    call hasVoted(id, alice)
+    expect return true
+    call hasVoted(id, bob)
+    expect return false
+}
+
+test "tokens moved after a vote cannot vote again" for Governor {
+    let admin: address = 0x0000000000000000000000000000000000000000000000000000000000000c03
+    let alice: address = 0x0000000000000000000000000000000000000000000000000000000000000a01
+    let bob: address   = 0x0000000000000000000000000000000000000000000000000000000000000a02
+
+    sys { now: 1000 }
+    deploy tok = ERC20Votes(alice, 1000)
+    deploy tl = TimelockController(3600, Governor.address(), Governor.address(), admin)
+    deploy gov = Governor(tok, tl, admin, 100, 600)
+
+    // The proposal mints 7 tokens to bob: `mint(address,uint256)`.
+    let data = evm::encodeCall(0x40c10f19, bob, 7)
+    let id = hashOf(tok, 0, data, 1)
+    call propose(tok, 0, data, 1)
+
+    sys { now: 1001 }
+    msg { sender: alice }
+    call castVote(id, 1)
+    call tok.transfer(bob, 1000)
+
+    sys { now: 1002 }
+    msg { sender: bob }
+    call castVote(id, 1)
+    expect throw 100
+}
+
+test "a holder keeps the voting power of the snapshot" for Governor {
+    let admin: address = 0x0000000000000000000000000000000000000000000000000000000000000c03
+    let alice: address = 0x0000000000000000000000000000000000000000000000000000000000000a01
+    let bob: address   = 0x0000000000000000000000000000000000000000000000000000000000000a02
+
+    sys { now: 1000 }
+    deploy tok = ERC20Votes(alice, 1000)
+    deploy tl = TimelockController(3600, Governor.address(), Governor.address(), admin)
+    deploy gov = Governor(tok, tl, admin, 100, 600)
+
+    // The proposal mints 7 tokens to bob: `mint(address,uint256)`.
+    let data = evm::encodeCall(0x40c10f19, bob, 7)
+    let id = hashOf(tok, 0, data, 1)
+    call propose(tok, 0, data, 1)
+
+    sys { now: 1001 }
+    msg { sender: alice }
+    call tok.transfer(bob, 1000)
+    call castVote(id, 1)
+
+    call forVotes(id)
+    expect return 1000
+}
+
+test "tokens moved in the snapshot second count once" for Governor {
+    let admin: address = 0x0000000000000000000000000000000000000000000000000000000000000c03
+    let alice: address = 0x0000000000000000000000000000000000000000000000000000000000000a01
+    let bob: address   = 0x0000000000000000000000000000000000000000000000000000000000000a02
+
+    sys { now: 1000 }
+    deploy tok = ERC20Votes(alice, 1000)
+    deploy tl = TimelockController(3600, Governor.address(), Governor.address(), admin)
+    deploy gov = Governor(tok, tl, admin, 100, 600)
+
+    // The proposal mints 7 tokens to bob: `mint(address,uint256)`.
+    let data = evm::encodeCall(0x40c10f19, bob, 7)
+    let id = hashOf(tok, 0, data, 1)
+    call propose(tok, 0, data, 1)
+
+    msg { sender: alice }
+    call tok.transfer(bob, 400)
+
+    sys { now: 1001 }
+    call castVote(id, 1)
+    msg { sender: bob }
+    call castVote(id, 1)
+
+    call forVotes(id)
+    expect return 1000
+}
+
+test "tokens minted after the proposal have no vote" for Governor {
+    let admin: address = 0x0000000000000000000000000000000000000000000000000000000000000c03
+    let alice: address = 0x0000000000000000000000000000000000000000000000000000000000000a01
+    let bob: address   = 0x0000000000000000000000000000000000000000000000000000000000000a02
+
+    sys { now: 1000 }
+    deploy tok = ERC20Votes(alice, 1000)
+    deploy tl = TimelockController(3600, Governor.address(), Governor.address(), admin)
+    deploy gov = Governor(tok, tl, admin, 100, 600)
+
+    // The proposal mints 7 tokens to bob: `mint(address,uint256)`.
+    let data = evm::encodeCall(0x40c10f19, bob, 7)
+    let id = hashOf(tok, 0, data, 1)
+    call propose(tok, 0, data, 1)
+
+    sys { now: 1001 }
+    call tok.mint(bob, 5000)
+
+    sys { now: 1002 }
+    msg { sender: bob }
+    call castVote(id, 1)
+    expect throw 100
+}
+
+test "voting in the snapshot second throws" for Governor {
+    let admin: address = 0x0000000000000000000000000000000000000000000000000000000000000c03
+    let alice: address = 0x0000000000000000000000000000000000000000000000000000000000000a01
+    let bob: address   = 0x0000000000000000000000000000000000000000000000000000000000000a02
+
+    sys { now: 1000 }
+    deploy tok = ERC20Votes(alice, 1000)
+    deploy tl = TimelockController(3600, Governor.address(), Governor.address(), admin)
+    deploy gov = Governor(tok, tl, admin, 100, 600)
+
+    // The proposal mints 7 tokens to bob: `mint(address,uint256)`.
+    let data = evm::encodeCall(0x40c10f19, bob, 7)
+    let id = hashOf(tok, 0, data, 1)
+    call propose(tok, 0, data, 1)
+
+    msg { sender: alice }
+    call castVote(id, 1)
+    expect throw 105
+}
+
+test "voting twice throws" for Governor {
+    let admin: address = 0x0000000000000000000000000000000000000000000000000000000000000c03
+    let alice: address = 0x0000000000000000000000000000000000000000000000000000000000000a01
+    let bob: address   = 0x0000000000000000000000000000000000000000000000000000000000000a02
+
+    sys { now: 1000 }
+    deploy tok = ERC20Votes(alice, 1000)
+    deploy tl = TimelockController(3600, Governor.address(), Governor.address(), admin)
+    deploy gov = Governor(tok, tl, admin, 100, 600)
+
+    // The proposal mints 7 tokens to bob: `mint(address,uint256)`.
+    let data = evm::encodeCall(0x40c10f19, bob, 7)
+    let id = hashOf(tok, 0, data, 1)
+    call propose(tok, 0, data, 1)
+
+    sys { now: 1001 }
+    msg { sender: alice }
+    call castVote(id, 1)
+    call castVote(id, 0)
+    expect throw 103
+}
+
+test "voting at the deadline throws" for Governor {
+    let admin: address = 0x0000000000000000000000000000000000000000000000000000000000000c03
+    let alice: address = 0x0000000000000000000000000000000000000000000000000000000000000a01
+    let bob: address   = 0x0000000000000000000000000000000000000000000000000000000000000a02
+
+    sys { now: 1000 }
+    deploy tok = ERC20Votes(alice, 1000)
+    deploy tl = TimelockController(3600, Governor.address(), Governor.address(), admin)
+    deploy gov = Governor(tok, tl, admin, 100, 600)
+
+    // The proposal mints 7 tokens to bob: `mint(address,uint256)`.
+    let data = evm::encodeCall(0x40c10f19, bob, 7)
+    let id = hashOf(tok, 0, data, 1)
+    call propose(tok, 0, data, 1)
+
+    sys { now: 1100 }
+    msg { sender: alice }
+    call castVote(id, 1)
+    expect throw 102
+}
+
+test "voting on an unknown proposal throws" for Governor {
+    let admin: address = 0x0000000000000000000000000000000000000000000000000000000000000c03
+    let alice: address = 0x0000000000000000000000000000000000000000000000000000000000000a01
+    let bob: address   = 0x0000000000000000000000000000000000000000000000000000000000000a02
+
+    sys { now: 1000 }
+    deploy tok = ERC20Votes(alice, 1000)
+    deploy tl = TimelockController(3600, Governor.address(), Governor.address(), admin)
+    deploy gov = Governor(tok, tl, admin, 100, 600)
+
+    // The proposal mints 7 tokens to bob: `mint(address,uint256)`.
+    let data = evm::encodeCall(0x40c10f19, bob, 7)
+    let id = hashOf(tok, 0, data, 1)
+    call propose(tok, 0, data, 1)
+
+    sys { now: 1001 }
+    msg { sender: alice }
+    call castVote(id + 1, 1)
+    expect throw 101
+}
+
+test "voting on a cancelled proposal throws" for Governor {
+    let admin: address = 0x0000000000000000000000000000000000000000000000000000000000000c03
+    let alice: address = 0x0000000000000000000000000000000000000000000000000000000000000a01
+    let bob: address   = 0x0000000000000000000000000000000000000000000000000000000000000a02
+
+    sys { now: 1000 }
+    deploy tok = ERC20Votes(alice, 1000)
+    deploy tl = TimelockController(3600, Governor.address(), Governor.address(), admin)
+    deploy gov = Governor(tok, tl, admin, 100, 600)
+
+    // The proposal mints 7 tokens to bob: `mint(address,uint256)`.
+    let data = evm::encodeCall(0x40c10f19, bob, 7)
+    let id = hashOf(tok, 0, data, 1)
+    call propose(tok, 0, data, 1)
+
+    msg { sender: admin }
+    call cancel(id)
+    sys { now: 1001 }
+    msg { sender: alice }
+    call castVote(id, 1)
+    expect throw 101
+}
+
+test "voting without voting power throws" for Governor {
+    let admin: address = 0x0000000000000000000000000000000000000000000000000000000000000c03
+    let alice: address = 0x0000000000000000000000000000000000000000000000000000000000000a01
+    let bob: address   = 0x0000000000000000000000000000000000000000000000000000000000000a02
+
+    sys { now: 1000 }
+    deploy tok = ERC20Votes(alice, 1000)
+    deploy tl = TimelockController(3600, Governor.address(), Governor.address(), admin)
+    deploy gov = Governor(tok, tl, admin, 100, 600)
+
+    // The proposal mints 7 tokens to bob: `mint(address,uint256)`.
+    let data = evm::encodeCall(0x40c10f19, bob, 7)
+    let id = hashOf(tok, 0, data, 1)
+    call propose(tok, 0, data, 1)
+
+    sys { now: 1001 }
+    msg { sender: bob }
+    call castVote(id, 1)
+    expect throw 100
+}
+
+test "voting with an unknown support value throws" for Governor {
+    let admin: address = 0x0000000000000000000000000000000000000000000000000000000000000c03
+    let alice: address = 0x0000000000000000000000000000000000000000000000000000000000000a01
+    let bob: address   = 0x0000000000000000000000000000000000000000000000000000000000000a02
+
+    sys { now: 1000 }
+    deploy tok = ERC20Votes(alice, 1000)
+    deploy tl = TimelockController(3600, Governor.address(), Governor.address(), admin)
+    deploy gov = Governor(tok, tl, admin, 100, 600)
+
+    // The proposal mints 7 tokens to bob: `mint(address,uint256)`.
+    let data = evm::encodeCall(0x40c10f19, bob, 7)
+    let id = hashOf(tok, 0, data, 1)
+    call propose(tok, 0, data, 1)
+
+    sys { now: 1001 }
+    msg { sender: alice }
+    call castVote(id, 3)
+    expect throw 104
+}
+
+test "proposing again throws" for Governor {
+    let admin: address = 0x0000000000000000000000000000000000000000000000000000000000000c03
+    let alice: address = 0x0000000000000000000000000000000000000000000000000000000000000a01
+    let bob: address   = 0x0000000000000000000000000000000000000000000000000000000000000a02
+
+    sys { now: 1000 }
+    deploy tok = ERC20Votes(alice, 1000)
+    deploy tl = TimelockController(3600, Governor.address(), Governor.address(), admin)
+    deploy gov = Governor(tok, tl, admin, 100, 600)
+
+    // The proposal mints 7 tokens to bob: `mint(address,uint256)`.
+    let data = evm::encodeCall(0x40c10f19, bob, 7)
+    let id = hashOf(tok, 0, data, 1)
+    call propose(tok, 0, data, 1)
+
+    call propose(tok, 0, data, 1)
+    expect throw 600
+}
+
+test "a cancelled proposal cannot be proposed again" for Governor {
+    let admin: address = 0x0000000000000000000000000000000000000000000000000000000000000c03
+    let alice: address = 0x0000000000000000000000000000000000000000000000000000000000000a01
+    let bob: address   = 0x0000000000000000000000000000000000000000000000000000000000000a02
+
+    sys { now: 1000 }
+    deploy tok = ERC20Votes(alice, 1000)
+    deploy tl = TimelockController(3600, Governor.address(), Governor.address(), admin)
+    deploy gov = Governor(tok, tl, admin, 100, 600)
+
+    // The proposal mints 7 tokens to bob: `mint(address,uint256)`.
+    let data = evm::encodeCall(0x40c10f19, bob, 7)
+    let id = hashOf(tok, 0, data, 1)
+    call propose(tok, 0, data, 1)
+
+    msg { sender: admin }
+    call cancel(id)
+    call propose(tok, 0, data, 1)
+    expect throw 600
+}
+
+test "cancelling a queued proposal stops its execution" for Governor {
+    let admin: address = 0x0000000000000000000000000000000000000000000000000000000000000c03
+    let alice: address = 0x0000000000000000000000000000000000000000000000000000000000000a01
+    let bob: address   = 0x0000000000000000000000000000000000000000000000000000000000000a02
+
+    sys { now: 1000 }
+    deploy tok = ERC20Votes(alice, 1000)
+    deploy tl = TimelockController(3600, Governor.address(), Governor.address(), admin)
+    deploy gov = Governor(tok, tl, admin, 100, 600)
+
+    // The proposal mints 7 tokens to bob: `mint(address,uint256)`.
+    let data = evm::encodeCall(0x40c10f19, bob, 7)
+    let id = hashOf(tok, 0, data, 1)
+    call propose(tok, 0, data, 1)
+
+    sys { now: 1001 }
+    msg { sender: alice }
+    call castVote(id, 1)
+
+    sys { now: 1100 }
+    call settle(id)
+    call queue(id, tok, 0, data, 1)
+
+    msg { sender: admin }
+    call cancel(id)
+    sys { now: 4700 }
+    call execute(id, tok, 0, data, 1)
+    expect throw 300
+}
+
+test "cancelling an executed proposal throws" for Governor {
+    let admin: address = 0x0000000000000000000000000000000000000000000000000000000000000c03
+    let alice: address = 0x0000000000000000000000000000000000000000000000000000000000000a01
+    let bob: address   = 0x0000000000000000000000000000000000000000000000000000000000000a02
+
+    sys { now: 1000 }
+    deploy tok = ERC20Votes(alice, 1000)
+    deploy tl = TimelockController(3600, Governor.address(), Governor.address(), admin)
+    deploy gov = Governor(tok, tl, admin, 100, 600)
+
+    // The proposal mints 7 tokens to bob: `mint(address,uint256)`.
+    let data = evm::encodeCall(0x40c10f19, bob, 7)
+    let id = hashOf(tok, 0, data, 1)
+    call propose(tok, 0, data, 1)
+
+    sys { now: 1001 }
+    msg { sender: alice }
+    call castVote(id, 1)
+
+    sys { now: 1100 }
+    call settle(id)
+    call queue(id, tok, 0, data, 1)
+
+    sys { now: 4700 }
+    call execute(id, tok, 0, data, 1)
+    msg { sender: admin }
+    call cancel(id)
+    expect throw 401
 }

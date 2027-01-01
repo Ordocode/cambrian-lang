@@ -3,10 +3,10 @@
 
 //! Spec-step lint helpers (`test` / `property` / `fuzz` bodies).
 //!
-//! When authors write `call constructor()` immediately followed by
-//! `msg { sender: … }`, the init route executes under the prior `MsgCtx`
-//! (often `default` with `sender = 0`). Canonical order is `msg` first
-//! (see `docs/LANGUAGE.md`); validator **W11** warns on the bad pattern.
+//! Off the EVM domain, `call constructor()` immediately followed by
+//! `msg { sender: … }` runs the init route under the prior `MsgCtx`; validator
+//! **W11** warns on it. On the EVM domain the order is the reverse (the first
+//! init call is the factory deploy, **V81**); see `docs/LANGUAGE.md`.
 
 use crate::ast::{Entity, TestStep};
 

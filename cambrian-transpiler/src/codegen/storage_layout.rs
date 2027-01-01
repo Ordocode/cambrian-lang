@@ -24,6 +24,10 @@
 //!   shadow mapping slot, immediately after the parent mapping slot.
 //! * `_initialized: bool` (deterministic + non-identity init params) →
 //!   packed at the end like any other value type.
+//!
+//! An upgradeable entity's proxy storage ([`compute_layout_upgradeable`])
+//! differs: `_factory` and the identity members are storage variables, and
+//! `_initialized` is always present.
 
 use super::solidity::{has_non_identity_init_params, is_mapping_type, transforms_use_exists};
 use crate::ast::{Entity, EnumDecl, Program, Record, Type};
@@ -52,7 +56,7 @@ pub struct SlotInfo {
     pub offset: u8,
     /// Byte size of the value within the slot. Mappings / arrays report 32.
     /// Structs report total packed byte width across their slots.
-    pub size: u8,
+    pub size: u32,
     pub kind: SlotKind,
 }
 
@@ -96,44 +100,92 @@ pub fn compute_layout_with_program(
     deterministic: bool,
     program: &Program,
 ) -> StorageLayout {
-    compute_layout_with_records(
-        entity,
-        deterministic,
-        &program.records,
-        &program.enums,
-    )
+    // A map member's sidecars are the ones the contract declares (EVM-13):
+    // `_exists`, `_inner_exists`, and `_keys` / `_keys_index` when iterated.
+    let ctx = super::solidity::EvmCtx::build(program, true, true);
+    let sidecars = |member: &str| MapSidecars {
+        exists: ctx.member_has_exists_sidecar(&entity.name, member),
+        inner_exists: ctx.member_has_inner_exists(entity, member),
+        keys: ctx.hashmap_member_is_iterated(entity, member),
+    };
+    layout(entity, deterministic, false, &program.records, &program.enums, Some(&sidecars))
+}
+
+/// The layout of an upgradeable entity (proxy storage): `_factory` and the
+/// identity members are storage variables there, not immutables, ahead of
+/// the other members in declaration order; `_initialized` always follows.
+pub fn compute_layout_upgradeable(entity: &Entity, program: &Program) -> StorageLayout {
+    let ctx = super::solidity::EvmCtx::build(program, true, true);
+    let sidecars = |member: &str| MapSidecars {
+        exists: ctx.member_has_exists_sidecar(&entity.name, member),
+        inner_exists: ctx.member_has_inner_exists(entity, member),
+        keys: ctx.hashmap_member_is_iterated(entity, member),
+    };
+    layout(entity, true, true, &program.records, &program.enums, Some(&sidecars))
+}
+
+/// The storage variables the contract declares after a map member.
+pub struct MapSidecars {
+    pub exists: bool,
+    pub inner_exists: bool,
+    /// `<m>_keys` (dynamic array) and `<m>_keys_index` (mapping).
+    pub keys: bool,
 }
 
 /// Compute the slot layout, looking up record / enum definitions in
 /// `entity` then `program_records` / `program_enums` (PM-024 / PW3-O-003).
+/// Without the program the only map sidecar known is `_exists` from a
+/// transform's `.exists()`; [`compute_layout_with_program`] knows them all.
 pub fn compute_layout_with_records(
     entity: &Entity,
     deterministic: bool,
     program_records: &[Record],
     program_enums: &[EnumDecl],
 ) -> StorageLayout {
+    layout(entity, deterministic, false, program_records, program_enums, None)
+}
+
+fn layout(
+    entity: &Entity,
+    deterministic: bool,
+    upgradeable: bool,
+    program_records: &[Record],
+    program_enums: &[EnumDecl],
+    sidecars: Option<&dyn Fn(&str) -> MapSidecars>,
+) -> StorageLayout {
     let mut slots = Vec::new();
     let mut next_slot: u64 = 0;
     let mut used_in_slot: u8 = 0;
+    let scope = TypeScope { own: Some(entity), records: program_records, enums: program_enums };
 
-    // _factory immutable in deterministic mode — no slot.
+    // _factory immutable in deterministic mode — no slot; storage when upgradeable.
     let _ = deterministic;
+    if upgradeable {
+        slots.push(SlotInfo {
+            name: "_factory".to_string(),
+            ty: Some(Type::Simple("address".into())),
+            slot: 0,
+            offset: 0,
+            size: 20,
+            kind: SlotKind::Value,
+        });
+        used_in_slot = 20;
+    }
 
     for m in &entity.members {
-        if m.is_identity {
+        if m.is_identity && !upgradeable {
             // immutable — no storage slot
             continue;
         }
 
-        if let Some(rec) = lookup_record(entity, program_records, &m.ty) {
+        if let Some((fields, tag, inner)) = scope.struct_fields(&m.ty) {
             // Solidity structs always start a fresh slot and never pack
             // with neighboring state variables; fields pack internally.
             if used_in_slot > 0 {
                 next_slot += 1;
             }
             let start = next_slot;
-            let (end_slot, end_used, total_size) =
-                pack_record_fields(rec, entity, program_records, program_enums, next_slot);
+            let (end_slot, end_used, total_size) = pack_fields(&fields, tag, inner, next_slot);
             // After a struct, the next state variable starts at the next
             // unused slot (solc never continues packing into a partial
             // trailing struct slot from outside the struct).
@@ -144,33 +196,10 @@ pub fn compute_layout_with_records(
                 ty: Some(m.ty.clone()),
                 slot: start,
                 offset: 0,
-                size: total_size.min(255) as u8,
+                size: total_size,
                 kind: SlotKind::Struct,
             });
             continue;
-        }
-
-        if let Some(en) = lookup_enum(entity, program_enums, &m.ty) {
-            if is_payload_enum(en) {
-                if used_in_slot > 0 {
-                    next_slot += 1;
-                }
-                let start = next_slot;
-                let (end_slot, end_used, total_size) =
-                    pack_payload_enum_fields(en, entity, program_records, program_enums, next_slot);
-                next_slot = if end_used > 0 { end_slot + 1 } else { end_slot };
-                used_in_slot = 0;
-                slots.push(SlotInfo {
-                    name: m.name.clone(),
-                    ty: Some(m.ty.clone()),
-                    slot: start,
-                    offset: 0,
-                    size: total_size.min(255) as u8,
-                    kind: SlotKind::Struct,
-                });
-                continue;
-            }
-            // Unit enum: Solidity `enum` is uint8 and packs with neighbors.
         }
 
         let kind = if is_mapping_type(&m.ty) {
@@ -194,7 +223,7 @@ pub fn compute_layout_with_records(
                 (s, 0u8, 32u8)
             }
             SlotKind::Value => {
-                let size = value_nbytes(entity, program_records, program_enums, &m.ty);
+                let size = scope.value_nbytes(&m.ty);
                 if used_in_slot > 0 && used_in_slot + size > 32 {
                     next_slot += 1;
                     used_in_slot = 0;
@@ -217,31 +246,42 @@ pub fn compute_layout_with_records(
             ty: Some(m.ty.clone()),
             slot,
             offset,
-            size,
+            size: u32::from(size),
             kind,
         });
 
-        if matches!(kind_for_check, SlotKind::Mapping)
-            && transforms_use_exists(&entity.members, &m.name)
-        {
-            // Shadow mapping always occupies its own full slot.
-            if used_in_slot > 0 {
+        if matches!(kind_for_check, SlotKind::Mapping) {
+            let side = match sidecars {
+                Some(f) => f(&m.name),
+                None => MapSidecars {
+                    exists: transforms_use_exists(&entity.members, &m.name),
+                    inner_exists: false,
+                    keys: false,
+                },
+            };
+            // Each sidecar occupies its own full slot, in declaration order.
+            let mut push = |name: String, kind: SlotKind| {
+                if used_in_slot > 0 {
+                    next_slot += 1;
+                }
+                slots.push(SlotInfo { name, ty: None, slot: next_slot, offset: 0, size: 32, kind });
                 next_slot += 1;
+                used_in_slot = 0;
+            };
+            if side.exists {
+                push(format!("{}_exists", m.name), SlotKind::Mapping);
             }
-            slots.push(SlotInfo {
-                name: format!("{}_exists", m.name),
-                ty: None,
-                slot: next_slot,
-                offset: 0,
-                size: 32,
-                kind: SlotKind::Mapping,
-            });
-            next_slot += 1;
-            used_in_slot = 0;
+            if side.inner_exists {
+                push(format!("{}_inner_exists", m.name), SlotKind::Mapping);
+            }
+            if side.keys {
+                push(format!("{}_keys", m.name), SlotKind::DynamicArray);
+                push(format!("{}_keys_index", m.name), SlotKind::Mapping);
+            }
         }
     }
 
-    if deterministic && has_non_identity_init_params(entity) {
+    if upgradeable || (deterministic && has_non_identity_init_params(entity)) {
         // `_initialized: bool` packs like any other 1-byte value.
         let size = 1u8;
         if used_in_slot > 0 && used_in_slot + size > 32 {
@@ -254,7 +294,7 @@ pub fn compute_layout_with_records(
             ty: Some(Type::Simple("bool".into())),
             slot: next_slot,
             offset,
-            size,
+            size: u32::from(size),
             kind: SlotKind::Value,
         });
     }
@@ -262,160 +302,98 @@ pub fn compute_layout_with_records(
     StorageLayout { slots }
 }
 
-fn lookup_record<'a>(
-    entity: &'a Entity,
-    program_records: &'a [Record],
-    ty: &Type,
-) -> Option<&'a Record> {
-    let Type::Simple(name) = ty else {
-        return None;
-    };
-    entity
-        .records
-        .iter()
-        .find(|r| r.name == *name)
-        .or_else(|| program_records.iter().find(|r| r.name == *name))
+/// The records and enums a type name can mean: the entity's own first, then
+/// the program's.
+#[derive(Clone, Copy)]
+pub(crate) struct TypeScope<'a> {
+    pub own: Option<&'a Entity>,
+    pub records: &'a [Record],
+    pub enums: &'a [EnumDecl],
 }
 
-fn lookup_enum<'a>(
-    entity: &'a Entity,
-    program_enums: &'a [EnumDecl],
-    ty: &Type,
-) -> Option<&'a EnumDecl> {
-    let Type::Simple(name) = ty else {
-        return None;
-    };
-    entity
-        .enums
-        .iter()
-        .find(|e| e.name == *name)
-        .or_else(|| program_enums.iter().find(|e| e.name == *name))
-}
-
-fn is_payload_enum(decl: &EnumDecl) -> bool {
-    decl.variants.iter().any(|v| !v.fields.is_empty())
-}
-
-fn value_nbytes(
-    entity: &Entity,
-    program_records: &[Record],
-    program_enums: &[EnumDecl],
-    ty: &Type,
-) -> u8 {
-    if lookup_record(entity, program_records, ty).is_some() {
-        return 32;
+impl<'a> TypeScope<'a> {
+    fn declares(&self, name: &str) -> bool {
+        self.own.is_some_and(|e| e.records.iter().any(|r| r.name == name) || e.enums.iter().any(|x| x.name == name))
     }
-    if let Some(en) = lookup_enum(entity, program_enums, ty) {
-        if is_payload_enum(en) {
-            return 32;
+
+    /// The scope `name`'s declaration names its own fields in: an entity's
+    /// type of the same name does not reach into a program type.
+    fn of(self, name: &str) -> TypeScope<'a> {
+        if self.declares(name) {
+            self
+        } else {
+            TypeScope { own: None, ..self }
         }
-        return 1;
     }
-    sol_value_nbytes(ty).unwrap_or(32)
+
+    pub(crate) fn record(self, ty: &Type) -> Option<(&'a Record, TypeScope<'a>)> {
+        let Type::Simple(name) = ty else { return None };
+        let scope = self.of(name);
+        let records = scope.own.map_or(scope.records, |e| &e.records);
+        Some((records.iter().find(|r| r.name == *name)?, scope))
+    }
+
+    pub(crate) fn enumeration(self, ty: &Type) -> Option<(&'a EnumDecl, TypeScope<'a>)> {
+        let Type::Simple(name) = ty else { return None };
+        let scope = self.of(name);
+        let enums = scope.own.map_or(scope.enums, |e| &e.enums);
+        Some((enums.iter().find(|e| e.name == *name)?, scope))
+    }
+
+    /// The fields of the Solidity struct `ty` is stored as, with the bytes
+    /// ahead of them (the tag of a payload enum or an `Option`).
+    fn struct_fields(self, ty: &Type) -> Option<(Vec<Type>, u8, TypeScope<'a>)> {
+        if let Type::Generic(g, ps) = ty {
+            return (g == "Option" && ps.len() == 1).then(|| (ps.clone(), 1, self));
+        }
+        if let Some((rec, scope)) = self.record(ty) {
+            return Some((rec.fields.iter().map(|f| f.ty.clone()).collect(), 0, scope));
+        }
+        let (decl, scope) = self.enumeration(ty)?;
+        let fields: Vec<Type> = decl.variants.iter().flat_map(|v| v.fields.clone()).collect();
+        (!fields.is_empty()).then_some((fields, 1, scope))
+    }
+
+    /// Bytes of a value that is not stored as a struct.
+    fn value_nbytes(self, ty: &Type) -> u8 {
+        if self.enumeration(ty).is_some() {
+            // A unit enum: Solidity's `enum` is a uint8.
+            return 1;
+        }
+        sol_value_nbytes(ty).unwrap_or(32)
+    }
 }
 
-/// Pack record fields starting at `start_slot` with empty packing state.
-/// Returns `(next_slot_index, used_in_last_slot, total_bytes)`.
-fn pack_record_fields(
-    rec: &Record,
-    entity: &Entity,
-    program_records: &[Record],
-    program_enums: &[EnumDecl],
-    start_slot: u64,
-) -> (u64, u8, u32) {
+/// Pack `fields` starting at `start_slot`, of which `used_in_slot` bytes are
+/// taken. Returns `(next_slot_index, used_in_last_slot, total_bytes)`.
+fn pack_fields(fields: &[Type], used: u8, scope: TypeScope<'_>, start_slot: u64) -> (u64, u8, u32) {
     let mut next_slot = start_slot;
-    let mut used_in_slot: u8 = 0;
-    let mut total_bytes: u32 = 0;
+    let mut used_in_slot = used;
+    let mut total_bytes = u32::from(used);
 
-    for f in &rec.fields {
-        if let Some(nested) = lookup_record(entity, program_records, &f.ty) {
+    for ty in fields {
+        if let Some((nested, tag, inner)) = scope.struct_fields(ty) {
             if used_in_slot > 0 {
                 next_slot += 1;
             }
-            let (end_slot, end_used, nested_bytes) =
-                pack_record_fields(nested, entity, program_records, program_enums, next_slot);
+            let (end_slot, end_used, nested_bytes) = pack_fields(&nested, tag, inner, next_slot);
             total_bytes += nested_bytes;
             next_slot = if end_used > 0 { end_slot + 1 } else { end_slot };
             used_in_slot = 0;
             continue;
         }
 
-        if let Some(en) = lookup_enum(entity, program_enums, &f.ty) {
-            if is_payload_enum(en) {
-                if used_in_slot > 0 {
-                    next_slot += 1;
-                }
-                let (end_slot, end_used, nested_bytes) =
-                    pack_payload_enum_fields(en, entity, program_records, program_enums, next_slot);
-                total_bytes += nested_bytes;
-                next_slot = if end_used > 0 { end_slot + 1 } else { end_slot };
-                used_in_slot = 0;
-                continue;
-            }
-        }
-
-        if is_mapping_type(&f.ty) || is_dynamic_array(&f.ty) {
-            if used_in_slot > 0 {
-                next_slot += 1;
-            }
-            next_slot += 1;
-            used_in_slot = 0;
-            total_bytes += 32;
-            continue;
-        }
-
-        let size = value_nbytes(entity, program_records, program_enums, &f.ty);
+        // A mapping or dynamic array fills a slot of its own.
+        let size = scope.value_nbytes(ty);
         if used_in_slot > 0 && used_in_slot + size > 32 {
             next_slot += 1;
             used_in_slot = 0;
         }
         used_in_slot += size;
-        total_bytes += size as u32;
+        total_bytes += u32::from(size);
         if used_in_slot == 32 {
             next_slot += 1;
             used_in_slot = 0;
-        }
-    }
-
-    (next_slot, used_in_slot, total_bytes)
-}
-
-fn pack_payload_enum_fields(
-    decl: &EnumDecl,
-    entity: &Entity,
-    program_records: &[Record],
-    program_enums: &[EnumDecl],
-    start_slot: u64,
-) -> (u64, u8, u32) {
-    let mut next_slot = start_slot;
-    // tag: uint8
-    let mut used_in_slot: u8 = 1;
-    let mut total_bytes: u32 = 1;
-
-    for v in &decl.variants {
-        for fty in &v.fields {
-            if let Some(nested) = lookup_record(entity, program_records, fty) {
-                if used_in_slot > 0 {
-                    next_slot += 1;
-                }
-                let (end_slot, end_used, nested_bytes) =
-                    pack_record_fields(nested, entity, program_records, program_enums, next_slot);
-                total_bytes += nested_bytes;
-                next_slot = if end_used > 0 { end_slot + 1 } else { end_slot };
-                used_in_slot = 0;
-                continue;
-            }
-            let size = value_nbytes(entity, program_records, program_enums, fty);
-            if used_in_slot > 0 && used_in_slot + size > 32 {
-                next_slot += 1;
-                used_in_slot = 0;
-            }
-            used_in_slot += size;
-            total_bytes += size as u32;
-            if used_in_slot == 32 {
-                next_slot += 1;
-                used_in_slot = 0;
-            }
         }
     }
 

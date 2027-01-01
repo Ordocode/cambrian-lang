@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::ast::{Entity, Expr};
+use crate::ast::{Entity, Expr, ExprKind};
 
 /// Per-route temporal dependency info.
 #[derive(Debug, Clone)]
@@ -100,114 +100,121 @@ fn collect_temporal_refs(expr: &Expr) -> Vec<String> {
 }
 
 fn collect_temporal_refs_rec(expr: &Expr, refs: &mut Vec<String>) {
-    match expr {
-        Expr::TemporalRef(name) => refs.push(name.clone()),
-        Expr::BinOp(l, _, r) => {
+    match &expr.kind {
+        ExprKind::TemporalRef(name) => refs.push(name.clone()),
+        ExprKind::BinOp(l, _, r) => {
             collect_temporal_refs_rec(l, refs);
             collect_temporal_refs_rec(r, refs);
         }
-        Expr::UnaryOp(_, e) => collect_temporal_refs_rec(e, refs),
-        Expr::FieldAccess(e, _) => collect_temporal_refs_rec(e, refs),
-        Expr::Index(e, idx) => {
+        ExprKind::UnaryOp(_, e) => collect_temporal_refs_rec(e, refs),
+        ExprKind::FieldAccess(e, _) => collect_temporal_refs_rec(e, refs),
+        ExprKind::Index(e, idx) => {
             collect_temporal_refs_rec(e, refs);
             collect_temporal_refs_rec(idx, refs);
         }
-        Expr::MethodCall(e, _, args) => {
+        ExprKind::MethodCall(e, _, args) => {
             collect_temporal_refs_rec(e, refs);
             for a in args {
                 collect_temporal_refs_rec(a, refs);
             }
         }
-        Expr::FnCall(_, args) => {
+        ExprKind::FnCall(_, args) => {
             for a in args {
                 collect_temporal_refs_rec(a, refs);
             }
         }
-        Expr::If(cond, then_e, else_e) => {
+        ExprKind::If(cond, then_e, else_e) => {
             collect_temporal_refs_rec(cond, refs);
             collect_temporal_refs_rec(then_e, refs);
             if let Some(el) = else_e {
                 collect_temporal_refs_rec(el, refs);
             }
         }
-        Expr::Let(_, val, body) => {
+        ExprKind::Let(_, val, body) => {
             collect_temporal_refs_rec(val, refs);
             collect_temporal_refs_rec(body, refs);
         }
-        Expr::Block(stmts) => {
+        ExprKind::Block(stmts) => {
             for s in stmts {
                 collect_temporal_refs_rec(s, refs);
             }
         }
-        Expr::RecordConstruct(_, fields) => {
+        ExprKind::RecordConstruct(_, fields) => {
             for (_, v) in fields {
                 collect_temporal_refs_rec(v, refs);
             }
         }
-        Expr::RecordUpdate(base, fields) => {
+        ExprKind::RecordUpdate(base, fields) => {
             collect_temporal_refs_rec(base, refs);
             for (_, v) in fields {
                 collect_temporal_refs_rec(v, refs);
             }
         }
-        Expr::Closure(_, body) => collect_temporal_refs_rec(body, refs),
-        Expr::Cast(e, _) => collect_temporal_refs_rec(e, refs),
-        Expr::Tuple(elems) => {
+        ExprKind::Closure(_, body) => collect_temporal_refs_rec(body, refs),
+        ExprKind::Cast(e, _) => collect_temporal_refs_rec(e, refs),
+        ExprKind::Tuple(elems) => {
             for e in elems {
                 collect_temporal_refs_rec(e, refs);
             }
         }
-        Expr::MacroRef(_, args) => {
+        ExprKind::MacroRef(_, args) => {
             for a in args {
                 collect_temporal_refs_rec(a, refs);
             }
         }
-        Expr::Match(subject, arms) => {
+        ExprKind::Match(subject, arms) => {
             collect_temporal_refs_rec(subject, refs);
             for arm in arms {
                 collect_temporal_refs_rec(&arm.body, refs);
             }
         }
-        Expr::Some(inner) => collect_temporal_refs_rec(inner, refs),
-        Expr::ArrayLit(elems) => {
+        ExprKind::Some(inner) => collect_temporal_refs_rec(inner, refs),
+        ExprKind::ArrayLit(elems) => {
             for e in elems {
                 collect_temporal_refs_rec(e, refs);
             }
         }
-        Expr::EnumVariantWithData(_, _, args) => {
+        ExprKind::EnumVariantWithData(_, _, args) => {
             for a in args {
                 collect_temporal_refs_rec(a, refs);
             }
         }
-        Expr::NamespacedCall { args, .. } => {
+        ExprKind::NamespacedCall { args, .. } => {
             for a in args {
                 collect_temporal_refs_rec(a, refs);
             }
         }
-        Expr::Range(start, end) => {
+        ExprKind::Range(start, end) => {
             collect_temporal_refs_rec(start, refs);
             collect_temporal_refs_rec(end, refs);
         }
-        Expr::For(_, iter, body) => {
+        ExprKind::For(_, iter, body) => {
             collect_temporal_refs_rec(iter, refs);
             collect_temporal_refs_rec(body, refs);
         }
-        Expr::IntLiteral(_)
+        ExprKind::IntLiteral(_)
        
        
-        | Expr::StringLiteral(_)
-        | Expr::BytesLiteral(_)
-        | Expr::BoolLiteral(_)
-        | Expr::EmptyCollection
-        | Expr::Ident(_)
-        | Expr::MsgField(_)
-        | Expr::SysField(_)
-        | Expr::TraceField(_)
-        | Expr::TraceCall { .. }
-        | Expr::EnumVariant(_, _)
-        | Expr::None
-        | Expr::AddressOf { .. }
-        | Expr::Encode { .. } => {}
+        | ExprKind::StringLiteral(_)
+        | ExprKind::BytesLiteral(_)
+        | ExprKind::BoolLiteral(_)
+        | ExprKind::EmptyCollection
+        | ExprKind::Ident(_)
+        | ExprKind::MsgField(_)
+        | ExprKind::SysField(_)
+        | ExprKind::TraceField(_)
+        | ExprKind::TraceCall { .. }
+        | ExprKind::EnumVariant(_, _)
+        | ExprKind::None => {}
+        ExprKind::AddressOf { args, with_params, .. } => {
+            for a in args {
+                collect_temporal_refs_rec(a, refs);
+            }
+            for (_, v) in with_params {
+                collect_temporal_refs_rec(v, refs);
+            }
+        }
+        ExprKind::Encode { value, .. } => collect_temporal_refs_rec(value, refs),
     }
 }
 

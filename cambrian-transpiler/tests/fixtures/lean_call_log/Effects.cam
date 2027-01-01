@@ -1,0 +1,94 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// `expect effects` on Lean checks the ghost call log (P9-2): the entries a
+// call appended at its own call depth are exactly the listed calls, as on
+// Foundry. `Effects.lean` proves the generated statements. The raw transfer
+// goes to an in-program address with no receive route, so it stays a ledger
+// transfer: a call outside the program would go through the host, which may
+// revert (P9-3).
+
+entity Child {
+    routes {
+        #[factory_only]
+        constructor(v: u64) => []
+    }
+    identity m_id: u64
+    m_v: u64 { in constructor(v) => v }
+}
+
+entity Peer {
+    routes {
+        #[factory_only]
+        constructor() => []
+        hit(n: u64) => []
+        seen() => []
+    }
+    m_hits: u64 { in constructor() => 0  in hit(n) => m_hits + n }
+    m_value: U256 { in constructor() => 0  in seen() => msg::value }
+}
+
+entity Mid {
+    routes {
+        #[factory_only]
+        constructor() => []
+        relay(n: u64) => [ hit(n) ~> Peer.address() ]
+    }
+    m_seen: u64 { in constructor() => 0 }
+}
+
+entity Parent {
+    routes {
+        #[factory_only]
+        constructor() => []
+        spawn(id: u64) => [ deploy Child(id, 7) ]
+        poke(n: u64) => [ hit(n) ~> Peer.address() ]
+        both(n: u64) => [ hit(n) ~> Peer.address()  ~> Child.address(9)  hit(n + 1) ~> Peer.address() ]
+        chain(n: u64) => [ relay(n) ~> Mid.address() ]
+        forward() => [ seen() ~> Peer.address() ]
+        nothing() => []
+        guarded(n: u64) where n > 0 : throw 7 => [ hit(n) ~> Peer.address() ]
+    }
+    m_x: u64 { in constructor() => 0 }
+}
+
+test "no call has no effects" for Parent {
+    call nothing()
+    expect effects []
+}
+
+test "a deploy is one entry" for Parent {
+    call spawn(1)
+    expect effects [deploy Child(1, 7)]
+}
+
+test "a typed send carries its message" for Parent {
+    deploy peer = Peer()
+    call poke(5)
+    expect effects [hit(5) ~> Peer.address()]
+}
+
+test "order and count are exact" for Parent {
+    deploy peer = Peer()
+    call both(2)
+    expect effects [hit(2) ~> Peer.address(), ~> Child.address(9), hit(3) ~> Peer.address()]
+}
+
+test "a gap matches any run" for Parent {
+    deploy peer = Peer()
+    call both(2)
+    expect effects [.., hit(3) ~> Peer.address()]
+}
+
+test "a callee's calls are not direct calls" for Parent {
+    deploy peer = Peer()
+    deploy mid = Mid()
+    call chain(4)
+    expect effects [relay(4) ~> Mid.address()]
+}
+
+test "a reverted call has no effects" for Parent {
+    call guarded(0)
+    expect throw 7
+    expect effects []
+}

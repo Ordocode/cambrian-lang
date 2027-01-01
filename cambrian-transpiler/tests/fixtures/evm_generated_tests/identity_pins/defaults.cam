@@ -1,0 +1,24 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+entity IdentityDefaults {
+    identity owner: address
+    identity serial: u64
+    routes {
+        #[factory_only] constructor() => []
+        view read_owner() -> address => [ return(owner) ]
+        view read_serial() -> u64 => [ return(serial) ]
+    }
+}
+test "no identity pins retain defaults" for IdentityDefaults {
+    call read_owner()
+    expect return 0 as address
+    call read_serial()
+    expect return 0
+}
+test "partial identity pins retain absent default" for IdentityDefaults with { serial: 83 } {
+    call read_owner()
+    expect return 0 as address
+    call read_serial()
+    expect return 83
+}

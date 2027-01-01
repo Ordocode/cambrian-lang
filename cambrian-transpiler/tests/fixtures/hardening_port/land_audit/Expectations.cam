@@ -1,0 +1,69 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Land audit A / C (fbdb0b1d): a final expected throw keeps the checks before
+// it, and `expect state` reads the subject the last successful deploy made.
+// Some tests here are false on purpose; ProofsExpectations.lean says which.
+entity Counter {
+    routes {
+        #[factory_only] constructor() => []
+        put(v: U256) => []
+        view read() -> U256 => [ return(m_value) ]
+        stop(v: U256) where v > 0 : throw 71 => []
+    }
+    m_value: U256 { in put(v) => v }
+}
+
+test "wrong return then throw" for Counter {
+    call constructor()
+    call put(7)
+    call read()
+    expect return 8
+    call stop(0)
+    expect throw 71
+}
+test "wrong state then throw" for Counter {
+    call constructor()
+    call put(7)
+    expect state { m_value: 8 }
+    call stop(0)
+    expect throw 71
+}
+test "right return then throw" for Counter {
+    call constructor()
+    call put(7)
+    call read()
+    expect return 7
+    call stop(0)
+    expect throw 71
+}
+
+entity Gauge {
+    identity m_id: U256
+    routes {
+        #[factory_only] constructor() => []
+        put(v: U256) => []
+        view read() -> U256 => [ return(m_value) ]
+    }
+    m_value: U256 { in put(v) => v }
+}
+
+test "deployed subject" for Gauge {
+    deploy a = Gauge() with { m_id: 1 }
+    call a.put(7)
+    expect state { m_value: 7 }
+}
+test "deployed subject zero" for Gauge {
+    deploy a = Gauge() with { m_id: 1 }
+    call a.put(7)
+    expect state { m_value: 0 }
+}
+test "latest deployed subject" for Gauge {
+    deploy a = Gauge() with { m_id: 1 }
+    deploy b = Gauge() with { m_id: 2 }
+    call b.put(8)
+    call a.put(7)
+    expect state { m_value: 8 }
+    call read()
+    expect return 8
+}

@@ -1,0 +1,14 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+extern entity Foreign {
+    route ping(x: U256);
+}
+
+entity Src {
+    routes {
+        #[factory_only]
+        constructor() => []
+        fire(to: address) => [ msg(0) ~> to ]
+    }
+}

@@ -1,0 +1,11 @@
+# Copyright (C) 2025-2026 The Cambrian Authors
+# SPDX-License-Identifier: GPL-3.0-only
+
+name: lean_sha256
+target: lean
+output_dir: lean-bitvec/
+lean:
+  numerics: overflow-wrap
+  sha256: concrete
+sources:
+  - Digests.cam

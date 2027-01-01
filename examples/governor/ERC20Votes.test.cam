@@ -111,3 +111,120 @@ test "burn shrinks total supply and voter weight" for ERC20Votes {
     call getVotes(alice)
     expect return 600
 }
+
+// ---------------------------------------------------------------------
+// Voting history: `getPastVotes(who, t)` is the power at the end of
+// second `t`, whatever happens later.
+// ---------------------------------------------------------------------
+
+test "past votes follow each change" for ERC20Votes {
+    let alice: address = 0x0000000000000000000000000000000000000000000000000000000000000a01
+    let bob: address   = 0x0000000000000000000000000000000000000000000000000000000000000a02
+    let carol: address = 0x0000000000000000000000000000000000000000000000000000000000000a03
+
+    sys { now: 100 }
+    call constructor(alice, 1000)
+
+    sys { now: 200 }
+    msg { sender: alice }
+    call transfer(bob, 300)
+    sys { now: 300 }
+    call transfer(bob, 100)
+    sys { now: 400 }
+    call burn(50)
+    sys { now: 500 }
+    call mint(alice, 7)
+
+    sys { now: 1000 }
+    call getPastVotes(alice, 99)
+    expect return 0
+    call getPastVotes(alice, 100)
+    expect return 1000
+    call getPastVotes(alice, 199)
+    expect return 1000
+    call getPastVotes(alice, 200)
+    expect return 700
+    call getPastVotes(alice, 300)
+    expect return 600
+    call getPastVotes(alice, 400)
+    expect return 550
+    call getPastVotes(alice, 499)
+    expect return 550
+    call getPastVotes(alice, 999)
+    expect return 557
+    call getPastVotes(bob, 199)
+    expect return 0
+    call getPastVotes(bob, 200)
+    expect return 300
+    call getPastVotes(bob, 999)
+    expect return 400
+}
+
+test "changes in one second leave one checkpoint" for ERC20Votes {
+    let alice: address = 0x0000000000000000000000000000000000000000000000000000000000000a01
+    let bob: address   = 0x0000000000000000000000000000000000000000000000000000000000000a02
+    let carol: address = 0x0000000000000000000000000000000000000000000000000000000000000a03
+
+    sys { now: 100 }
+    call constructor(alice, 1000)
+
+    msg { sender: alice }
+    call transfer(bob, 300)
+    call transfer(bob, 100)
+    call transfer(alice, 50)
+    expect state { m_checkpoint_count[alice]: 1, m_checkpoint_count[bob]: 1 }
+
+    sys { now: 101 }
+    call getPastVotes(alice, 100)
+    expect return 600
+    call getPastVotes(bob, 100)
+    expect return 400
+}
+
+test "past votes follow delegation" for ERC20Votes {
+    let alice: address = 0x0000000000000000000000000000000000000000000000000000000000000a01
+    let bob: address   = 0x0000000000000000000000000000000000000000000000000000000000000a02
+    let carol: address = 0x0000000000000000000000000000000000000000000000000000000000000a03
+
+    sys { now: 100 }
+    call constructor(alice, 1000)
+
+    sys { now: 200 }
+    msg { sender: alice }
+    call delegate(carol)
+    sys { now: 300 }
+    call transfer(bob, 400)
+    sys { now: 400 }
+    msg { sender: bob }
+    call delegate(carol)
+
+    sys { now: 1000 }
+    call getPastVotes(alice, 199)
+    expect return 1000
+    call getPastVotes(alice, 200)
+    expect return 0
+    call getPastVotes(carol, 199)
+    expect return 0
+    call getPastVotes(carol, 200)
+    expect return 1000
+    call getPastVotes(carol, 300)
+    expect return 600
+    call getPastVotes(bob, 300)
+    expect return 400
+    call getPastVotes(carol, 400)
+    expect return 1000
+    call getPastVotes(bob, 400)
+    expect return 0
+}
+
+test "past votes of the current second throw" for ERC20Votes {
+    let alice: address = 0x0000000000000000000000000000000000000000000000000000000000000a01
+    let bob: address   = 0x0000000000000000000000000000000000000000000000000000000000000a02
+    let carol: address = 0x0000000000000000000000000000000000000000000000000000000000000a03
+
+    sys { now: 100 }
+    call constructor(alice, 1000)
+
+    call getPastVotes(alice, 100)
+    expect throw 3
+}

@@ -1,0 +1,82 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// EVM validation and typing defects found by hardening's tests (S13): the
+// valid forms next to the ones validation now refuses
+// (`test_hardening_port_fixes::evm_admission_refusals`).
+
+record Row { n: u8 }
+
+// An entity record hiding a program record of the same name: its `Option`
+// carrier is declared in the contract, over the entity's own `Row` (u64).
+entity Scoped {
+    record Row { n: u64 }
+    record Wrapper { item: Option<Row> }
+    routes {
+        #[factory_only] constructor() => []
+        view first() -> u64 => [
+            let w = Wrapper { item: some(Row { n: 300 }) };
+            let n = match w.item { some(r) => r.n, none => 0 };
+            return(n)
+        ]
+        view echo(x: Wrapper) -> Wrapper => [ return(x) ]
+        view mk() -> Wrapper => [ return(Wrapper { item: some(Row { n: 300 }) }) ]
+    }
+    m_dummy: u64 {}
+}
+
+test "an entity record's option carrier holds the entity record" for Scoped {
+    call first()
+    expect return 300
+}
+
+// A library `pure fn` over `Option<Alias>`: the carrier is declared although
+// nothing calls it.
+library Echo {
+    type Alias = Row
+    pure fn echo(x: Option<Alias>) -> Option<Alias> { x }
+}
+
+// Typed literal arithmetic in a constant is evaluated in the constant's type.
+library Values {
+    const SAFE: u8 = (254 as u8) + (1 as u8)
+    const HALF: u8 = (7 as u8) / (2 as u8)
+}
+
+entity Probe {
+    routes {
+        #[factory_only] constructor() => []
+        read(value: u64) -> u64 => [ return(value) ]
+        flag() -> bool => [ return(true) ]
+        view safe() -> u8 => [ return(Values::SAFE) ]
+        view half() -> u8 => [ return(Values::HALF) ]
+    }
+    m_value: u64 {}
+}
+
+// A test's own `let result` is not replaced by the last call's result.
+test "a let named result keeps its value" for Probe {
+    let result: u64 = 7
+    call flag()
+    call read(result)
+    expect return 7
+}
+
+test "typed constant arithmetic" for Probe {
+    call safe()
+    expect return 255
+    call half()
+    expect return 3
+}
+
+// A route parameter hides an identity member of the same name, whatever the
+// typed address each names: the send goes to the parameter's `Peer`.
+extern entity Peer { route echo() -> U256; }
+extern entity Other { route flag() -> bool; }
+entity Host {
+    identity p: Address<Other>
+    routes {
+        #[factory_only] constructor() => []
+        run(p: Address<Peer>) -> U256 => [ var answer = echo() ~> p; return(answer) ]
+    }
+}

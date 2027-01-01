@@ -1,0 +1,59 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+pure fn nextHeight(value: U256) -> U256 { value + 7 }
+entity SystemProbe {
+    const HEIGHT: U256 = 7351
+    routes {
+        #[factory_only] constructor() => []
+        view height() -> U256 => [ return(sys::block_number) ]
+        view network() -> U256 => [ return(sys::chainid) ]
+        view clock() -> U256 => [ return(sys::now) ]
+        view funds() -> U256 => [ return(sys::balance) ]
+        view sender() -> address => [ return(msg::sender) ]
+        view origin() -> address => [ return(sys::origin) ]
+        pay() -> U256 => [ return(msg::value) ]
+    }
+    m_seed: U256 { in constructor() => 80 }
+}
+test "height pin" for SystemProbe {
+    sys { block_number: 7351 }
+    call height() expect return 7351
+}
+test "network pin" for SystemProbe {
+    sys { chainid: 31338 }
+    call network() expect return 31338
+}
+test "constant and live source RHS" for SystemProbe {
+    call constructor()
+    sys { block_number: HEIGHT }
+    call height() expect return 7351
+    sys { block_number: nextHeight(m_seed) }
+    call height() expect return 87
+}
+test "ordered system pins" for SystemProbe {
+    sys { block_number: 100, chainid: 31338, now: 500 }
+    sys { block_number: sys::block_number + 7, chainid: sys::chainid + 5, timestamp: sys::now + 11 }
+    call height() expect return 107
+    call network() expect return 31343
+    call clock() expect return 511
+}
+test "system pins preserve caller origin and pending value" for SystemProbe {
+    call constructor()
+    msg { sender: 0x22, value: 513 }
+    sys { origin: 0x33, block_number: 7351, chainid: 31338, now: 500, balance: 997 }
+    call pay() expect return 513
+    call pay() expect return 0
+    call funds() expect return 1510
+    call sender() expect return 0x22
+    call origin() expect return 0x33
+    call height() expect return 7351
+    call network() expect return 31338
+}
+property "system context argument parity" (n: u64) for SystemProbe {
+    let h: U256 = (n as U256) % 18446744073709551615
+    sys { block_number: h, chainid: h + 1, now: h + 2 }
+    call height() expect return h
+    call network() expect return h + 1
+    call clock() expect return h + 2
+}

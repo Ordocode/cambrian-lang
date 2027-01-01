@@ -1,0 +1,29 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// PoC EVA-08: raw named send selector must use member type width (u64 not uint256).
+
+entity Sink {
+    routes {
+        #[factory_only]
+        constructor() => []
+        set(n: u64) => []
+    }
+
+    m_n: u64 {
+        in constructor() => 0
+        in set(n) => n
+    }
+}
+
+entity Ping {
+    identity m_n: u64
+
+    routes {
+        #[factory_only]
+        constructor(n: u64) => []
+        poke(dest: address) => [
+            set(m_n) ~> dest
+        ]
+    }
+}

@@ -24,16 +24,18 @@
 //! many entities). The two surfaces are intentionally separate so
 //! existing fixtures keep their free-function lowering.
 
-use super::ctx::{EmitScope, EvmCtx};
-use super::expr::gen_expr_hoisted;
+use super::ctx::EvmCtx;
 use super::scratch::EmitScratch;
 use super::types::*;
-use crate::ast::{Entity, LibraryDecl, Member, Program, Type};
+use super::pure::gen_selected;
+use crate::ast::{Entity, LibraryDecl, Program, Type};
+use crate::ir::checked::TypedProgram;
 use std::cell::RefCell;
 
 /// Emit `library <Name> { ... }` for every library in the program.
 pub(crate) fn gen_program_libraries(
     program: &Program,
+    typed: &TypedProgram,
     ctx: &EvmCtx,
     scratch: &RefCell<EmitScratch>,
 ) -> String {
@@ -42,13 +44,18 @@ pub(crate) fn gen_program_libraries(
     }
     let mut out = String::new();
     for lib in &program.libraries {
-        out.push_str(&gen_library(lib, ctx, scratch));
+        out.push_str(&gen_library(lib, typed, ctx, scratch));
         out.push('\n');
     }
     out
 }
 
-fn gen_library(lib: &LibraryDecl, ctx: &EvmCtx, scratch: &RefCell<EmitScratch>) -> String {
+fn gen_library(
+    lib: &LibraryDecl,
+    typed: &TypedProgram,
+    ctx: &EvmCtx,
+    scratch: &RefCell<EmitScratch>,
+) -> String {
     let mut out = format!("library {} {{\n", lib.name);
 
     // type aliases first (so subsequent fns can reference them)
@@ -65,16 +72,13 @@ fn gen_library(lib: &LibraryDecl, ctx: &EvmCtx, scratch: &RefCell<EmitScratch>) 
 
     // constants
     for c in &lib.constants {
-        let synthetic = synthetic_entity(&lib.name);
-        let scope = EmitScope::for_entity(&synthetic);
-        let (stmts, val) = gen_expr_hoisted(&c.value, &synthetic, ctx, &scope, scratch);
-        // Library constants don't allow non-trivial initialization
-        // (Solidity requires compile-time constants). If hoisting
-        // produced statements, fall back to inlining `val` directly
-        // and let solc reject any non-constant expressions with a
-        // clear diagnostic — this matches the validator's expectation
-        // that V47 / V48 reject impure expressions earlier.
-        debug_assert!(stmts.is_empty(), "library const cannot have hoisted stmts");
+        let val = crate::codegen::solidity::evm::entity::closed_constant(
+            typed,
+            crate::ir::ty::DeclarationScope::Library(lib.name.clone()),
+            &c.name,
+            ctx,
+            scratch,
+        );
         out.push_str(&format!(
             "    {} constant {} = {};\n",
             sol_type(&c.ty, false),
@@ -88,111 +92,7 @@ fn gen_library(lib: &LibraryDecl, ctx: &EvmCtx, scratch: &RefCell<EmitScratch>) 
 
     // pure fns
     for pf in &lib.pure_fns {
-        let exists_params = ctx
-            .lookup_pure_fn_exists_params(&pf.name, Some(&lib.name))
-            .unwrap_or_default();
-        let exists_param_set: std::collections::HashSet<&str> =
-            exists_params.iter().map(|(_, n)| n.as_str()).collect();
-        let keys_params = ctx
-            .lookup_pure_fn_keys_params(&pf.name, Some(&lib.name))
-            .unwrap_or_default();
-        let keys_param_set: std::collections::HashSet<&str> =
-            keys_params.iter().map(|(_, n)| n.as_str()).collect();
-
-        let synthetic = Entity {
-            name: format!("lib_{}_{}", lib.name, pf.name),
-            records: vec![],
-            enums: vec![],
-            type_aliases: vec![],
-            constants: vec![],
-            events: vec![],
-            errors: vec![],
-            macros: vec![],
-            routes: vec![],
-            members: pf
-                .params
-                .iter()
-                .map(|p| Member {
-                    name: p.name.clone(),
-                    ty: p.ty.clone(),
-                    is_identity: false,
-                    default_value: None,
-                    transforms: vec![],
-                    span: crate::ast::Span::none(),
-                })
-                .collect(),
-            span: crate::ast::Span::none(),
-        };
-
-        let (stmts, val) =
-            super::pure::gen_pure_fn_body_hoisted(pf, &synthetic, ctx, scratch);
-        let ret = match &pf.return_type {
-            Type::Tuple(items) => items
-                .iter()
-                .map(|t| {
-                    if is_mapping_type(t) {
-                        format!(
-                            "{} storage",
-                            sol_type_entity(&synthetic, t, false, ctx)
-                        )
-                    } else {
-                        sol_type_entity(&synthetic, t, true, ctx)
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(", "),
-            _ if is_mapping_type(&pf.return_type) => format!(
-                "{} storage",
-                sol_type_entity(&synthetic, &pf.return_type, false, ctx)
-            ),
-            _ => sol_type_entity(&synthetic, &pf.return_type, true, ctx),
-        };
-        let return_val =
-            coerce_return_value(&ret, val, &pf.body, &synthetic, ctx, scratch);
-        let body_src = format!("{}\n{}", stmts.join("\n"), return_val);
-        let mut params: Vec<String> = Vec::new();
-        for p in &pf.params {
-            let p_name = sol_sanitize_ident(&p.name);
-            if is_mapping_type(&p.ty) {
-                params.extend(format_hashmap_storage_params(
-                    &p.ty,
-                    &p_name,
-                    &body_src,
-                    exists_param_set.contains(p.name.as_str()),
-                    keys_param_set.contains(p.name.as_str()),
-                ));
-            } else {
-                params.push(format!(
-                    "{} {}",
-                    sol_type_entity(&synthetic, &p.ty, true, ctx),
-                    p_name
-                ));
-            }
-        }
-        let has_mapping_param = pf.params.iter().any(|p| is_mapping_type(&p.ty));
-        let purity = if has_mapping_param {
-            "internal view"
-        } else {
-            "internal pure"
-        };
-
-        out.push_str(&format!(
-            "    function {}({}) {} returns ({}) {{\n",
-            pf.name,
-            params.join(", "),
-            purity,
-            ret
-        ));
-        for s in &stmts {
-            out.push_str(&format!("        {}\n", s));
-        }
-        if !stmts
-            .iter()
-            .any(|s| s.trim_start().starts_with("revert("))
-        {
-            out.push_str(&format!("        return {};\n", return_val));
-        }
-        out.push_str("    }\n");
+        out.push_str(&gen_selected(pf, Some(&lib.name), typed, ctx, scratch));
     }
 
     out.push_str("}\n");

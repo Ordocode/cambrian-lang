@@ -1,0 +1,9 @@
+# Copyright (C) 2025-2026 The Cambrian Authors
+# SPDX-License-Identifier: GPL-3.0-only
+
+# INTENDED: points to existing phased fixture (W2-BC-08 / LEAN-FV-01)
+name: cumul-x01
+target: lean
+output_dir: build/
+sources:
+  - ax02_01_phased_temporal.cam

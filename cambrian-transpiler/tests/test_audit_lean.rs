@@ -9,6 +9,11 @@
 //!
 //! See [docs/AUDIT_EVM_LEAN.md](../../../docs/AUDIT_EVM_LEAN.md).
 
+#[path = "harness/tools.rs"]
+mod tools;
+#[path = "harness/valid.rs"]
+mod valid;
+use tools::has_lake;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -31,6 +36,10 @@ enum LeanAuditCheck {
     /// `route_name` body must contain every substring.
     RouteMustContainAll {
         required: &'static [&'static str],
+    },
+    /// Validation refuses the project with `code`, so nothing is generated.
+    ValidationRefuses {
+        code: &'static str,
     },
 }
 
@@ -75,10 +84,10 @@ const CASES: &[LeanAuditCase] = &[
             },
             LeanAuditCheck::RouteMustContainAll {
                 required: &[
-                    "if (n > ((100 : BitVec 64))) then",
-                    "return (s, (2 : BitVec 64))",
-                    "return (s, (1 : BitVec 64))",
-                    "return (s, (0 : BitVec 64))",
+                    "if (n > (100 : BitVec 64)) then",
+                    "return (w, (2 : BitVec 64))",
+                    "return (w, (1 : BitVec 64))",
+                    "return (w, (0 : BitVec 64))",
                 ],
             },
         ],
@@ -95,7 +104,7 @@ const CASES: &[LeanAuditCase] = &[
             LeanAuditCheck::RouteMustContainAll {
                 required: &[
                     "callParams",
-                    "value := (Cambrian.castWidth 256 (amount : BitVec 128))",
+                    "value := (Cambrian.castWidth 256 amount) }",
                     "withValue",
                 ],
             },
@@ -109,11 +118,11 @@ const CASES: &[LeanAuditCase] = &[
         project_yaml: "lean_h6_silent_send.yaml",
         routes_file: "Cambrian/Generated/SenderRoutes.lean",
         route_name: "ping",
-        checks: &[LeanAuditCheck::RouteMustContainAll {
-            // Unresolved cross-entity route must emit an L8 sentinel, not a
+        checks: &[LeanAuditCheck::ValidationRefuses {
+            // An unresolved cross-entity route is refused, not lowered to a
             // silent empty effect (LEAN-H6). Injection renames `credit` so the
             // resolver cannot find it on Treasury.
-            required: &["-- L8:"],
+            code: "V23",
         }],
         inject_unresolved_cross_send: true,
         skip_aggregate: false,
@@ -126,7 +135,11 @@ const CASES: &[LeanAuditCase] = &[
         route_name: "pay",
         checks: &[LeanAuditCheck::RouteMustContainAll {
             required: &[
-                "Cambrian.Generated.Dispatch.Payee.deposit",
+                // Receiver resolution: a live `Payee` runs `deposit` after the
+                // value moves (`WorldState.call`); any other address goes to the
+                // host after the value transfer.
+                "Cambrian.WorldState.call w { to := s₀.m_dest, src := Payer.address inst, value := (BitVec.ofNat 256 amount) }",
+                "host.Payee_deposit w' ctx'",
                 "Cambrian.WorldState.transfer",
             ],
         }],
@@ -198,14 +211,6 @@ fn unique_out_dir(tag: &str) -> PathBuf {
 
 fn lean_build_enabled() -> bool {
     std::env::var("CAMBRIAN_TEST_LEAN_BUILD").as_deref() == Ok("1")
-}
-
-fn has_lake() -> bool {
-    Command::new("lake")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
 }
 
 fn write_codegen_files(
@@ -377,6 +382,9 @@ fn run_check(route_body: &str, check: &LeanAuditCheck) -> Option<String> {
             }
             None
         }
+        LeanAuditCheck::ValidationRefuses { code } => {
+            Some(format!("`{code}` is checked before codegen; it must be the only check"))
+        }
     }
 }
 
@@ -387,6 +395,18 @@ struct LeanRun {
 
 fn run_audit_case(case: &LeanAuditCase) -> LeanRun {
     let yaml_path = audit_root().join("fixtures").join(case.project_yaml);
+    if let [LeanAuditCheck::ValidationRefuses { code }] = case.checks {
+        let mut project = Project::load(&yaml_path).expect("load project");
+        if case.inject_unresolved_cross_send {
+            inject_unresolved_cross_send(&mut project);
+        }
+        let errors = valid::project_errors(&project, cambrian_transpiler::target::Target::Lean);
+        let ok = errors.iter().any(|e| e.starts_with(&format!("{code} ")));
+        return LeanRun {
+            ok,
+            detail: format!("validation errors: {errors:?}"),
+        };
+    }
     let files = match transpile_audit_project(&yaml_path, case) {
         Ok(f) => f,
         Err(err) => {
@@ -699,7 +719,7 @@ fn audit_lean_t_lean_010_thread_local_no_leak() {
 
     let diff = format_marker_diff(&baseline, &after);
     eprintln!(
-        "{ID} {HYP}: sequential A(proof_helpers:false,numerics:nat) → B(defaults)\n{diff}"
+        "{ID} {HYP}: sequential A(proof_helpers:false,numerics:nat) → B(numerics:overflow-wrap)\n{diff}"
     );
 
     if after != baseline {

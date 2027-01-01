@@ -1,0 +1,16 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Low (review §3.3): `from Self(<own identity>)` on `receive` lowers to
+// `msg.sender == address(this)`, so `transfer` / `send` (2300-gas stipend) work.
+event Paid(v: U256);
+
+entity Gate {
+    identity m_id: U256
+
+    routes {
+        #[factory_only]
+        constructor(id: U256) => []
+        accept receive() from Gate(m_id) : throw 1 => [ emit Paid(msg::value); ]
+    }
+}

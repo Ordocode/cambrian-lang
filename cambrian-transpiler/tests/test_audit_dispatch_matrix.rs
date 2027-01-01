@@ -8,6 +8,9 @@
 //!   cargo test -p cambrian-transpiler --test test_audit_dispatch_matrix -- --nocapture
 //!   CAMBRIAN_TEST_LEAN_BUILD=1 cargo test -p cambrian-transpiler --test test_audit_dispatch_matrix -- --nocapture
 
+#[path = "harness/tools.rs"]
+mod tools;
+use tools::{has_forge, has_lake};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -52,22 +55,6 @@ fn unique_out_dir(tag: &str) -> PathBuf {
         std::process::id(),
         n
     ))
-}
-
-fn has_forge() -> bool {
-    Command::new("forge")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
-
-fn has_lake() -> bool {
-    Command::new("lake")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
 }
 
 fn lean_build_enabled() -> bool {
@@ -259,6 +246,7 @@ import Cambrian.Prelude
 import Cambrian.Generated.Wallet
 import Cambrian.Generated.World
 import Cambrian.Generated.WalletRoutes
+import Cambrian.Generated.Host
 
 #eval Id.run do
   let inst : Wallet.Identity := {}
@@ -268,7 +256,8 @@ import Cambrian.Generated.WalletRoutes
   let w := { w0 with balances := fun _ => 0#256 }
   let ctx := Cambrian.MsgCtx.default
   let recip : Cambrian.Address := 0x1#160
-  pure (Wallet.Routes.sendTooMuch w inst ctx recip).isOk
+  -- P9-3: the transfer to an unknown address fails before the host runs.
+  pure (Wallet.Routes.sendTooMuch default w inst ctx recip).isOk
 "#,
     }
 }
@@ -282,6 +271,7 @@ import Cambrian.Generated.Payer
 import Cambrian.Generated.Payee
 import Cambrian.Generated.World
 import Cambrian.Generated.PayerRoutes
+import Cambrian.Generated.Host
 
 #eval Id.run do
   let payee_inst : Payee.Identity := { m_id := 2 }
@@ -292,7 +282,8 @@ import Cambrian.Generated.PayerRoutes
     payee_inst Payee.State.default
   let w0 := { w0 with balances := fun _ => 0 }
   let amt : BitVec 128 := 1000
-  pure (Payer.Routes.pay w0 payer_inst Cambrian.MsgCtx.default amt).isOk
+  -- P9-3: the value transfer fails before the host runs.
+  pure (Payer.Routes.pay default w0 payer_inst Cambrian.MsgCtx.default amt).isOk
 "#,
     }
 }
@@ -306,6 +297,7 @@ import Cambrian.Generated.Payer
 import Cambrian.Generated.Payee
 import Cambrian.Generated.World
 import Cambrian.Generated.PayerRoutes
+import Cambrian.Generated.Host
 
 #eval Id.run do
   let payee_inst : Payee.Identity := { m_id := 2 }
@@ -314,7 +306,11 @@ import Cambrian.Generated.PayerRoutes
   let w0 := Cambrian.Generated.World.withPayee
     (Cambrian.Generated.World.withPayer Cambrian.Generated.World.default payer_inst ({ Payer.State.default with m_dest := dest }))
     payee_inst Payee.State.default
-  pure (Payer.Routes.callFail w0 payer_inst Cambrian.MsgCtx.default).isOk
+  -- P9-3: a host whose callee reverts. `create2Address` is opaque, so under
+  -- `#eval` every address coincides: `resolvePayee` finds no unique instance and
+  -- the claimed destination goes to the `_inProgram` host field, so both revert.
+  let host : Cambrian.Generated.Host := { (default : Cambrian.Generated.Host) with Payee_failAlways := fun _ _ _ => .error (Cambrian.ThrowCode.ofNat 1), Payee_failAlways_inProgram := fun _ _ _ => .error (Cambrian.ThrowCode.ofNat 1) }
+  pure (Payer.Routes.callFail host w0 payer_inst Cambrian.MsgCtx.default).isOk
 "#,
     }
 }
@@ -328,6 +324,7 @@ import Cambrian.Generated.Payer
 import Cambrian.Generated.Payee
 import Cambrian.Generated.World
 import Cambrian.Generated.PayerRoutes
+import Cambrian.Generated.Host
 
 #eval Id.run do
   let payee_inst : Payee.Identity := { m_id := 2 }
@@ -336,7 +333,11 @@ import Cambrian.Generated.PayerRoutes
   let w0 := Cambrian.Generated.World.withPayee
     (Cambrian.Generated.World.withPayer Cambrian.Generated.World.default payer_inst ({ Payer.State.default with m_dest := dest }))
     payee_inst Payee.State.default
-  pure (Payer.Routes.payZero w0 payer_inst Cambrian.MsgCtx.default).isOk
+  -- P9-3: a host whose callee reverts. `create2Address` is opaque, so under
+  -- `#eval` every address coincides: `resolvePayee` finds no unique instance and
+  -- the claimed destination goes to the `_inProgram` host field, so both revert.
+  let host : Cambrian.Generated.Host := { (default : Cambrian.Generated.Host) with Payee_failDeposit := fun _ _ _ => .error (Cambrian.ThrowCode.ofNat 1), Payee_failDeposit_inProgram := fun _ _ _ => .error (Cambrian.ThrowCode.ofNat 1) }
+  pure (Payer.Routes.payZero host w0 payer_inst Cambrian.MsgCtx.default).isOk
 "#,
     }
 }
@@ -376,7 +377,7 @@ fn pw3_g004_underfund_raw_lean_propagates_transfer_failure() {
     assert!(
         routes.contains("RouteResult")
             && routes.contains("WorldState.transfer")
-            && routes.contains("throw (Cambrian.ThrowCode.ofNat 90)")
+            && routes.contains(".error (Cambrian.WorldState.transferThrowCode e)")
             && !routes.contains("toOption.getD"),
         "PW3-G-004 row1 Lean baseline: raw transfer must fail-propagate (T-X-002):\n{routes}"
     );
@@ -412,20 +413,19 @@ fn pw3_g004_underfund_dynamic_lean_codegen_fail_closes() {
     let routes = files
         .get("Cambrian/Generated/PayerRoutes.lean")
         .expect("PayerRoutes");
-    let dispatch = files
-        .get("Cambrian/Generated/Dispatch.lean")
-        .expect("Dispatch");
+    // An `Address<E>` not resolved at run time is a call outside the program,
+    // after the value transfer (receiver resolution).
+    let host = files.get("Cambrian/Generated/Host.lean").expect("Host");
     assert!(
         routes.contains("RouteResult")
             && routes.contains("WorldState.transfer")
             && !routes.contains("toOption.getD")
-            && routes.contains("let w ←"),
+            && routes.contains("| .ok w' => (host.Payee_deposit w' ctx'"),
         "PW3-G-004 row2 Lean codegen: dynamic pay must fail-close (no getD):\n{routes}"
     );
     assert!(
-        (dispatch.contains("opaque deposit") || dispatch.contains("def deposit"))
-            && dispatch.contains("Except Cambrian.ThrowCode"),
-        "PW3-G-004 Dispatch module must emit Except wrappers:\n{dispatch}"
+        host.contains("  Payee_deposit : ") && host.contains("Except Cambrian.ThrowCode"),
+        "PW3-G-004 the host call may revert:\n{host}"
     );
 }
 
@@ -460,12 +460,10 @@ fn pw3_g004_fail_callee_evm_forge_reverts() {
 #[test]
 fn pw3_g004_fail_callee_lean_should_fail_closed() {
     let files = transpile_lean(&yaml("dispatch_fail_callee_lean.yaml")).expect("lean transpile");
-    let dispatch = files
-        .get("Cambrian/Generated/Dispatch.lean")
-        .expect("Dispatch");
+    let host = files.get("Cambrian/Generated/Host.lean").expect("Host");
     assert!(
-        dispatch.contains("def failAlways") && dispatch.contains("Except Cambrian.ThrowCode"),
-        "PW3-G-004 row3 Lean Dispatch must be Except (fail-close):\n{dispatch}"
+        host.contains("  Payee_failAlways : ") && host.contains("Except Cambrian.ThrowCode"),
+        "PW3-G-004 row3 the host call may revert (fail-close):\n{host}"
     );
     let (ok, detail) = eval_lean(
         &yaml("dispatch_fail_callee_lean.yaml"),

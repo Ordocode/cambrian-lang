@@ -1,0 +1,76 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+entity MinimumGate {
+    identity tag: u64
+    routes {
+        #[factory_only] constructor() => []
+        view current() -> u64 => [ return(tag) ]
+    }
+}
+property "minimum assumption"(sample:u64) for MinimumGate with {tag:sample} {
+    assume std::math::min(sample,3) == sample
+    assume std::math::max(sample,0) == sample
+    call current()
+    expect return sample
+    fuzz {sample in 0..4}
+}
+
+entity SignedAssume {
+    identity tag:i64
+    routes {
+        #[factory_only] constructor()=>[]
+        view current()->i64=>[return(tag)]
+    }
+}
+property "signed hygienic assumption"(t:i64) for SignedAssume with {tag:t} {
+    assume t >= 0
+    assume std::math::abs(t) <= 3
+    call current()
+    expect return t
+    fuzz {t in -3..=3}
+}
+
+entity BooleanAssume {
+    identity enabled:bool
+    routes {
+        #[factory_only] constructor()=>[]
+        view current()->bool=>[return(enabled)]
+    }
+}
+property "boolean assumption"(sample:u64) for BooleanAssume with {enabled:true} {
+    let flag = sample == 1
+    assume flag == true
+    call current()
+    expect return true
+    fuzz {sample in 0..2}
+}
+
+entity StateAssume {
+    identity seed:u64
+    m_count:u64{}
+    routes {
+        #[factory_only] constructor()=>[]
+        view current()->u64=>[return(m_count)]
+    }
+}
+property "pinned state assumption"(sample:u64) for StateAssume with {seed:sample,m_count:sample} {
+    let expected = m_count
+    assume m_count == expected && expected == sample
+    call current()
+    expect return sample
+    fuzz {sample in 0..4}
+}
+
+entity WideAssume {
+    identity tag:U256
+    routes {
+        #[factory_only] constructor()=>[]
+        view current()->U256=>[return(tag)]
+    }
+}
+property "wide admission"(sample:U256) for WideAssume with {tag:sample} {
+    call current()
+    expect return sample
+    fuzz {sample in 0..115792089237316195423570985008687907853269984665640564039457584007913129639935}
+}

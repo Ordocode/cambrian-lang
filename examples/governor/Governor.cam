@@ -8,8 +8,9 @@
 // Idiomatic Cambrian features exercised here:
 //   - Typed cross-contract handles: m_token: Address<ERC20Votes>,
 //     m_timelock: Address<TimelockController>.
-//   - EVM `var` capture: `castVote(...)` reads the caller's current voting
-//     power synchronously from the token contract before tallying it.
+//   - EVM `var` capture: `castVote(...)` reads the caller's voting power at
+//     the proposal's snapshot from the token contract before tallying it, and
+//     `queue(...)` reads the timelock's minimum delay before scheduling.
 //   - Per-phase `where`: the tally phase only runs if the captured weight
 //     is strictly positive (lifts the OZ "no zero-weight votes" guard
 //     into the language).
@@ -19,11 +20,9 @@
 //     `tally:` phase of `castVote`, with the captured `weight` in scope.
 //
 // Simplifications vs OZ v5.0.2 (each one cross-referenced in PLAN.md):
-//   - No checkpointed snapshot voting. `castVote(...)` queries the token's
-//     **current** votes, not the past balance at `proposalSnapshot(id)`.
-//     OZ uses `IVotes.getPastVotes(...)` which requires the token to keep
-//     historical checkpoints; Cambrian's ERC20Votes here is intentionally
-//     snapshot-free (see ERC20Votes.cam for the rationale).
+//   - No voting delay: the snapshot is the second in which the proposal is
+//     made, and voting opens in the next one. As in OZ, votes count as of
+//     `proposalSnapshot(id)`, so tokens moved later cannot vote twice.
 //   - Single-target proposals only; multi-target lists need a dynamic
 //     `address[] targets` parameter which is currently a transpiler gap.
 //   - No `castVoteBySig` (no `ecrecover`).
@@ -34,7 +33,9 @@
 //     (`sys::timestamp + voting_period`), not block numbers.
 //   - `cancel(...)` is gated on the constructor-supplied `m_admin`
 //     instead of OZ's "either proposer or governor" branching. Uses
-//     the now-supported address-member `from m_admin` clause.
+//     the now-supported address-member `from m_admin` clause. It does not
+//     cancel the timelock operation of a queued proposal; that operation
+//     can no longer run through `execute(...)`.
 //   - Vote tallying drops the `Abstain` bucket (OZ supports 3 supports:
 //     0=Against / 1=For / 2=Abstain). Abstain rolls into "neither for
 //     nor against" — the proposal can still hit quorum via `m_for`.
@@ -63,22 +64,36 @@ entity Governor {
         // Single-target only here; the proposal id is
         // hashOf(target, value, data, description_hash). The proposal
         // immediately becomes `Active` (no `Pending` voting-delay phase
-        // for v1) and stays Active until `m_proposal_deadline[id]`.
+        // for v1) and stays Active until `m_proposal_deadline[id]`. The
+        // same proposal cannot be made twice, so a finished or cancelled
+        // one is never reopened with its old tallies.
         propose(target:           address,
                 value:            U256,
                 data:             CamData,
-                description_hash: U256) => []
+                description_hash: U256)
+            where m_proposal_state[hashOf(target, value, data, description_hash)]
+                      == ProposalState::Pending : throw 600
+        => []
 
-        // OZ `castVote(proposalId, support)`. Two phases:
-        //   read:  pull the caller's current voting power off the token.
+        // OZ `castVote(proposalId, support)`. The route-level `where` admits
+        // one vote per address on an Active proposal, after its snapshot
+        // second and before its deadline, with a known `support` value. Two
+        // phases:
+        //   read:  pull the caller's voting power at the snapshot off the token.
         //   tally: gated on `weight > 0`, increment for / against tallies.
         //
         // The `where` lives on the `tally` phase, so the precondition is
         // checked **after** the cross-contract read but **before** any
         // tally SSTORE — exactly the desired ordering.
-        castVote(proposal_id: U256, support: u8) => [
+        castVote(proposal_id: U256, support: u8)
+            where m_proposal_state[proposal_id] == ProposalState::Active : throw 101 &&
+                  sys::timestamp < m_proposal_deadline[proposal_id]      : throw 102 &&
+                  !m_has_voted[hashOf(proposal_id, msg::sender)]         : throw 103 &&
+                  support <= 2                                           : throw 104 &&
+                  sys::timestamp > m_proposal_snapshot[proposal_id]      : throw 105
+        => [
             read: [
-                var weight = getVotes(msg::sender) ~> m_token;
+                var weight = getPastVotes(msg::sender, m_proposal_snapshot[proposal_id]) ~> m_token;
             ]
             tally where weight > 0 : throw 100 : [
             ]
@@ -89,26 +104,37 @@ entity Governor {
         // that mirrors OZ since the timelock itself has its own role
         // gating. Only Succeeded proposals can be queued (gap: this is
         // checked against the *recorded* state machine state, not the
-        // computed `state(id)` view).
+        // computed `state(id)` view), and only with the call that was voted
+        // on. Two phases:
+        //   read:   pull the minimum delay off the timelock.
+        //   submit: record `Queued`, then schedule with that delay.
         queue(proposal_id:      U256,
               target:           address,
               value:            U256,
               data:             CamData,
               description_hash: U256)
-            where m_proposal_state[proposal_id] == ProposalState::Succeeded : throw 200
+            where m_proposal_state[proposal_id] == ProposalState::Succeeded : throw 200 &&
+                  hashOf(target, value, data, description_hash) == proposal_id : throw 201
         => [
-            schedule(target, value, data, 0, proposal_id, m_min_delay) ~> m_timelock
+            read: [
+                var min_delay = minDelay() ~> m_timelock;
+            ]
+            submit: [
+                schedule(target, value, data, 0, proposal_id, min_delay) ~> m_timelock
+            ]
         ]
 
         // OZ `execute(...)`. Triggers the timelock, which in turn invokes
-        // `target` with `value` + `data`. The inner reentrancy guard is
-        // provided by the timelock's SSTORE-before-CALL on `m_op_state`.
+        // `target` with `value` + `data` once the delay has passed. Reentry
+        // from `target` finds the proposal `Executed` and the timelock
+        // operation `Done`, and both guards refuse it.
         execute(proposal_id:      U256,
                 target:           address,
                 value:            U256,
                 data:             CamData,
                 description_hash: U256)
-            where m_proposal_state[proposal_id] == ProposalState::Queued : throw 300
+            where m_proposal_state[proposal_id] == ProposalState::Queued : throw 300 &&
+                  hashOf(target, value, data, description_hash) == proposal_id : throw 301
         => [
             execute(target, value, data, 0, proposal_id) ~> m_timelock
         ]
@@ -116,7 +142,14 @@ entity Governor {
         // OZ `cancel(...)` — admin-only in v1. Uses the address-member
         // `from` clause; the explicit `: throw 400` annotation makes the
         // failed-sender revert match `expect throw 400` test assertions.
-        cancel(proposal_id: U256) from m_admin : throw 400 => []
+        // Only a proposal that can still lead to a call can be cancelled:
+        // not an unknown id, nor a defeated, executed or cancelled proposal.
+        cancel(proposal_id: U256)
+            from m_admin : throw 400
+            where (m_proposal_state[proposal_id] == ProposalState::Active ||
+                   m_proposal_state[proposal_id] == ProposalState::Succeeded ||
+                   m_proposal_state[proposal_id] == ProposalState::Queued) : throw 401
+        => []
 
         // Manual settle: anyone can flip a proposal whose deadline has
         // elapsed from `Active` to `Succeeded` or `Defeated`. v1 keeps
@@ -134,10 +167,13 @@ entity Governor {
         view timelock() -> address  => [ return(m_timelock) ]
         view admin()    -> address  => [ return(m_admin)    ]
         view quorum()   -> U256     => [ return(m_quorum)   ]
-        view minDelay() -> u64      => [ return(m_min_delay) ]
 
         view state(id: U256) -> ProposalState => [
             return(m_proposal_state[id])
+        ]
+
+        view proposalSnapshot(id: U256) -> u64 => [
+            return(m_proposal_snapshot[id])
         ]
 
         view proposalDeadline(id: U256) -> u64 => [
@@ -146,6 +182,10 @@ entity Governor {
 
         view forVotes(id: U256)     -> U256 => [ return(m_for[id])     ]
         view againstVotes(id: U256) -> U256 => [ return(m_against[id]) ]
+
+        view hasVoted(id: U256, voter: address) -> bool => [
+            return(m_has_voted[hashOf(id, voter)])
+        ]
     }
 
     m_token: Address<ERC20Votes> {
@@ -168,14 +208,6 @@ entity Governor {
         in constructor(_, _, _, _, quorum_votes) => quorum_votes
     }
 
-    // Min-delay echoed from the timelock at deploy time. Hard-coded to 0
-    // for v1 because reading it would require a constructor-time `var`
-    // capture, which is not part of the grammar yet (constructor `var`
-    // capture would be a separate gap).
-    m_min_delay: u64 {
-        in constructor(_, _, _, _, _) => 0
-    }
-
     // Proposal lifecycle. Initial state for an unknown id is
     // `ProposalState::Pending` (the enum's first variant, which is the
     // default for absent map entries on EVM). A successful `propose(...)`
@@ -187,7 +219,7 @@ entity Governor {
             m_proposal_state.update(
                 hashOf(target, value, data, description_hash),
                 ProposalState::Active)
-        in queue(proposal_id, _, _, _, _) =>
+        in queue(proposal_id, _, _, _, _) => submit:
             m_proposal_state.update(proposal_id, ProposalState::Queued)
         in execute(proposal_id, _, _, _, _) =>
             m_proposal_state.update(proposal_id, ProposalState::Executed)
@@ -203,11 +235,25 @@ entity Governor {
         }
     }
 
+    // The second whose final voting power counts for the proposal.
+    m_proposal_snapshot: HashMap<U256, u64> {
+        in propose(target, value, data, description_hash) =>
+            m_proposal_snapshot.update(
+                hashOf(target, value, data, description_hash),
+                sys::timestamp as u64)
+    }
+
     m_proposal_deadline: HashMap<U256, u64> {
         in propose(target, value, data, description_hash) =>
             m_proposal_deadline.update(
                 hashOf(target, value, data, description_hash),
-                sys::timestamp + m_voting_period)
+                (sys::timestamp + m_voting_period) as u64)
+    }
+
+    // Who has voted on what, keyed by `hashOf(proposal_id, voter)`.
+    m_has_voted: HashMap<U256, bool> {
+        in castVote(proposal_id, _) => tally:
+            m_has_voted.update(hashOf(proposal_id, msg::sender), true)
     }
 
     // For-votes tally. Phase-tagged to `tally:` so `weight` (captured in

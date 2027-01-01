@@ -1,0 +1,47 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// ERC-1822 upgrades (`evm.erc1822_entities`): `evm::upgradeToAndCall` runs
+// LedgerV2.migrate in the proxy right after the switch. The bootstrap is
+// `__cam_bootstrap`, so `initialize` stays an ordinary route here.
+
+entity Ledger {
+    routes {
+        #[factory_only] constructor(admin: address) => []
+        add(x: u64) => []
+        initialize(x: u64) => []
+        upgrade(target: address, data: bytes)
+            where msg::sender == m_admin : throw Unauthorized() => [
+                evm::upgradeToAndCall(target, data)
+            ]
+    }
+
+    m_admin: address { in constructor(admin) => admin }
+    m_total: u64 {
+        in add(x) => m_total + x
+        in initialize(x) => x
+    }
+}
+
+entity LedgerV2 {
+    error MigrationRefused();
+
+    routes {
+        #[factory_only] constructor(admin: address) => []
+        add(x: u64) => []
+        initialize(x: u64) => []
+        upgrade(target: address, data: bytes)
+            where msg::sender == m_admin : throw Unauthorized() => [
+                evm::upgradeToAndCall(target, data)
+            ]
+        migrate(factor: u64)
+            where factor > 0 : throw MigrationRefused() => []
+    }
+
+    m_admin: address { in constructor(admin) => admin }
+    m_total: u64 {
+        in add(x) => m_total + x
+        in initialize(x) => x
+        in migrate(factor) => m_total * factor
+    }
+}

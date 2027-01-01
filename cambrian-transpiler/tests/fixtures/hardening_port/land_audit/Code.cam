@@ -1,0 +1,43 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Land audit I (fbdb0b1d), owner rulings: `evm::codeSize` on Lean. A live
+// program instance has its entity's runtime code (positive, otherwise
+// unknown); any other address reads the environment, 0 in the fresh world;
+// an init route Solidity runs inline sees no code at its own address.
+entity Token {
+    routes { #[factory_only] constructor() => [] }
+}
+entity Guard {
+    routes {
+        #[factory_only] constructor() => []
+        check(t: address) where evm::codeSize(t) > 0 : throw 101 => []
+        view size(t: address) -> U256 => [ return(evm::codeSize(t)) ]
+    }
+}
+entity Inline {
+    routes {
+        #[factory_only] constructor() where evm::codeSize(sys::address) == 0 : throw 102 => []
+    }
+}
+entity Split {
+    routes {
+        #[factory_only] constructor(seed: U256) where evm::codeSize(sys::address) > 0 : throw 103 => []
+    }
+}
+test "foreign address has no code" for Guard {
+    call constructor()
+    call check(0x00000000000000000000000000000000000000f1)
+    expect throw 101
+}
+test "deployed token has code" for Guard {
+    call constructor()
+    deploy t = Token()
+    call check(t)
+}
+test "inline constructor sees no own code" for Inline {
+    call constructor()
+}
+test "initializer sees own code" for Split {
+    call constructor(1)
+}

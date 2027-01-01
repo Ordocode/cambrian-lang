@@ -1,4 +1,6 @@
-// SPDX-License-Identifier: UNLICENSED
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
 pragma solidity ^0.8.24;
 
 import "forge-std/Test.sol";
@@ -93,5 +95,26 @@ contract StdMathMatrixTest is Test {
 
     function test_std_math_muldiv_u256_wide() public {
         assertEq(matrix.runMuldivU256Wide(), uint256(1) << 128);
+    }
+
+    function panics(bytes memory data, uint256 code) internal {
+        (bool ok, bytes memory ret) = address(matrix).call(data);
+        assertFalse(ok);
+        assertEq(ret, abi.encodeWithSignature("Panic(uint256)", code));
+    }
+
+    function test_std_math_muldiv_panics() public {
+        uint256 max = type(uint256).max;
+        // The quotient needs 257 bits, then 512; both in the helper itself.
+        panics(abi.encodeCall(matrix.runMuldivU256, (uint256(1) << 255, 2, 1)), 0x11);
+        panics(abi.encodeCall(matrix.runMuldivU256, (max, max, 1)), 0x11);
+        panics(abi.encodeCall(matrix.runMuldivU256, (max, max, 0)), 0x12);
+        panics(abi.encodeCall(matrix.runMuldivU256, (0, max, 0)), 0x12);
+        assertEq(matrix.runMuldivU256(max, max, max), max);
+        assertEq(matrix.runMuldivU256(max, max - 1, max), max - 1);
+        // A `u64` quotient fits the helper's word, not the result type.
+        panics(abi.encodeCall(matrix.runMuldiv, (type(uint64).max, 2, 1)), 0x11);
+        panics(abi.encodeCall(matrix.runMuldivmod, (type(uint64).max, 2, 1)), 0x11);
+        panics(abi.encodeCall(matrix.runMuldivmod, (1, 2, 0)), 0x12);
     }
 }

@@ -6,7 +6,7 @@
 entity EvmNsControl {
     routes {
         view get() -> u64 => [
-            return(evm::keccak256(0))
+            return(evm::keccak256(0) as u64)
         ]
     }
 

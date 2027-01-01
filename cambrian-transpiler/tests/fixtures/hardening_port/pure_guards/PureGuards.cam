@@ -1,0 +1,54 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// A guard, a precondition or an argument that applies a `pure fn`. The proof
+// ladder of a `test` or `property` unfolds the pure fns its statement can
+// evaluate: left opaque, `n == plain(n)` in a condition is a rewrite rule that
+// loops, and the Lean build failed instead of falling back to `sorry`.
+pure fn same(value: address) -> address { value }
+pure fn outer(value: address) -> address { same(value) }
+pure fn plain(n: U256) -> U256 { n }
+
+entity Owned {
+    routes {
+        #[factory_only] constructor(o: address) => []
+        guarded() where msg::sender == outer(owner) : throw 7 => []
+        touch() where msg::sender == owner : throw 7 => []
+        set(n: U256) where n == plain(limit) : throw 8 => []
+    }
+    owner: address { in constructor(o) => o }
+    limit: U256 { in constructor(_) => 9 }
+    calls: U256 { in constructor(_) => 0 in touch() => calls + 1 in guarded() => calls + 1 in set(_) => calls + 1 }
+}
+
+test "guard" for Owned {
+    call constructor(0x1111111111111111111111111111111111111111 as address)
+    msg { sender: 0x1111111111111111111111111111111111111111 as address }
+    call guarded()
+    expect state { calls: 1 }
+}
+test "nested pure argument" for Owned {
+    call constructor(outer(0x1111111111111111111111111111111111111111 as address))
+    msg { sender: 0x1111111111111111111111111111111111111111 as address }
+    call touch()
+    expect state { calls: 1 }
+}
+test "number guard" for Owned {
+    call constructor(0x1111111111111111111111111111111111111111 as address)
+    call set(9)
+    expect state { calls: 1 }
+}
+
+entity Box {
+    routes { #[factory_only] constructor() => [] put(n: U256) => [] put2(n: U256) where n == plain(n) : throw 3 => [] }
+    held: U256 { in constructor() => 0 in put(n) => n in put2(n) => n }
+}
+property "precondition" (n: U256) for Box {
+    assume n == plain(n)
+    call put(n)
+    expect held == n
+}
+property "guard on a parameter" (n: U256) for Box {
+    call put2(n)
+    expect held == n
+}

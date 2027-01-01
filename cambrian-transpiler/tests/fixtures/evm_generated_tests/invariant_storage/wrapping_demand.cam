@@ -1,0 +1,29 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+library Totals {
+    pure fn sum(values: HashMap<u64,u64>) -> u64 {
+        values.values().fold(0 as u64, |acc,value| acc + value)
+    }
+}
+entity Host {
+    identity id: u64
+    routes {
+        #[factory_only] constructor() => []
+        noop() => []
+        put(key: u64, value: u64) => []
+        view total() -> u64 => [return(m_total)]
+    }
+    values: HashMap<u64,u64> {
+        in constructor() => {}.insert(1,id)
+        in put(key,value) => values.insert(key,value)
+    }
+    m_total: u64 { in constructor() => id }
+}
+invariant "wrapping_owned" for {left: Host, right: Host} {
+    init left {id: 1}
+    init right {id: 2}
+    action left.noop() {}
+    action right.noop() {}
+    check Totals::sum(left.values) == (left.total() +% (0 as u64))
+}

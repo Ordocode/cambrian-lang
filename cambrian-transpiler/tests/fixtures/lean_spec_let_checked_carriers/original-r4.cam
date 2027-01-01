@@ -1,0 +1,70 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+type Actor = address
+
+entity BinderProbe {
+    routes {
+        #[factory_only]
+        constructor() => []
+        view echo_address(value: address) -> address => [ return(value) ]
+        view echo_word(value: U256) -> U256 => [ return(value) ]
+        view echo_signed(value: i64) -> i64 => [ return(value) ]
+        view echo_bool(value: bool) -> bool => [ return(value) ]
+        view echo_bytes(value: bytes) -> bytes => [ return(value) ]
+    }
+}
+
+test "literal address" for BinderProbe {
+    let actor: address = 0xa01
+    call echo_address(actor)
+    expect return actor
+}
+
+test "alias address" for BinderProbe {
+    let actor: Actor = 0xa02
+    call echo_address(actor)
+    expect return actor
+}
+
+test "literal word" for BinderProbe {
+    let amount: U256 = 257
+    call echo_word(amount)
+    expect return amount
+}
+
+test "literal signed" for BinderProbe {
+    let signed: i64 = 7
+    call echo_signed(signed)
+    expect return signed
+}
+
+test "nonliteral address" for BinderProbe {
+    let actor: address = msg::sender
+    call echo_address(actor)
+    expect return actor
+}
+
+test "unannotated address" for BinderProbe {
+    let actor = msg::sender
+    call echo_address(actor)
+    expect return actor
+}
+
+test "continuation width" for BinderProbe {
+    let actor: address = 0xa04
+    call echo_address(actor)
+    expect return actor
+    let amount = 258
+    call echo_word(amount)
+    expect return amount
+}
+
+test "self typed controls" for BinderProbe {
+    let flag: bool = true
+    call echo_bool(flag)
+    expect return flag
+    let payload: bytes = b""
+    call echo_bytes(payload)
+    expect return payload
+}

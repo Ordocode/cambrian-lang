@@ -1,0 +1,11 @@
+# Copyright (C) 2025-2026 The Cambrian Authors
+# SPDX-License-Identifier: GPL-3.0-only
+
+name: lean-names-storage
+target: lean
+lean:
+  numerics: nat
+  proof_helpers: false
+sources:
+  - Storage.cam
+output_dir: build-lean-storage/

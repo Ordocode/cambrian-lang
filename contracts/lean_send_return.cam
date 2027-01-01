@@ -11,7 +11,7 @@ entity Counter {
 
         // View-style self-call target: returns the post-increment.
         bumped(n: u64) -> u64 => [
-            return(m_count + n)
+            return(^m_count + n)
         ]
 
         // Send-bearing route that captures the self-call result via a

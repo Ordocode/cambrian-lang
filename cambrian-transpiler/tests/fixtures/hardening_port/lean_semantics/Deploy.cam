@@ -1,0 +1,29 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// `deploy tok = Token()` runs Token's argument-free constructor, as
+// `deploy sp = Spender(tok)` runs Spender's.
+entity Token {
+    const INITIAL_SUPPLY: U256 = 1000
+    routes {
+        #[factory_only] constructor() => []
+        view totalSupply() -> U256 => [ return(m_total) ]
+    }
+    m_total: U256 { in constructor() => INITIAL_SUPPLY }
+}
+
+entity Spender {
+    routes {
+        #[factory_only] constructor(token: address) => []
+        view tokenAddr() -> address => [ return(m_token) ]
+    }
+    m_token: address { in constructor(token) => token }
+}
+
+property "cross entity deploy" (amount: U256) for Spender {
+    assume amount > 0 && amount <= Token.INITIAL_SUPPLY
+    deploy tok = Token()
+    deploy sp = Spender(tok)
+    call tok.totalSupply()
+    expect return Token.INITIAL_SUPPLY
+}

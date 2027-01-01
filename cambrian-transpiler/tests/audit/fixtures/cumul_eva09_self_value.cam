@@ -1,0 +1,18 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// PoC EVA-09 (value): a same-entity send with value to a private route must compile.
+entity SelfPay {
+    routes {
+        #[factory_only]
+        constructor() => []
+        outerVal() => [
+            pay() ~> SelfPay.address() with { value: 1 }
+        ]
+        private pay() => []
+    }
+    m_paid: U256 {
+        in constructor() => 0
+        in pay() => m_paid + 1
+    }
+}

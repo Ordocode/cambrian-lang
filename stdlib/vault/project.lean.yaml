@@ -1,0 +1,23 @@
+# Copyright (C) 2025-2026 The Cambrian Authors
+# SPDX-License-Identifier: GPL-3.0-only
+
+# Lean build of the standard-library vault suite: the sources of
+# `project.yaml`, lowered to Lean 4. Integer scalars lower to `Nat`, as in the
+# token suite's Lean project.
+name: stdlib-vault
+target: lean
+deterministic_addresses: true
+output_dir: build-lean/
+lean:
+  numerics: nat
+sources:
+  - ../token/ERC20Multi.cam
+  - fixtures/FeeAsset.cam
+  - ERC4626Min.cam
+  - ERC4626Min.test.cam
+  - ERC4626Min.fuzz.cam
+  - ERC4626Min.invariant.cam
+  - ERC4626.cam
+  - ERC4626.test.cam
+  - ERC4626.fuzz.cam
+  - ERC4626.invariant.cam

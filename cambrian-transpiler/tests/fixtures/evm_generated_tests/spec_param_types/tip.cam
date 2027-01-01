@@ -1,0 +1,28 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Separate nominal-receiver companion, not a rewrite of the retained original.
+entity Receiver {
+    routes { msg(amount: u64) => [] }
+    m_received: u64 { in msg(amount) => m_received + amount }
+}
+entity Vault {
+    routes { #[factory_only] constructor() => [] credit(amount: u64) => [] }
+    m_total: u64 { in constructor() => 0 in credit(amount) => m_total + amount }
+}
+entity Payer {
+    routes {
+        #[factory_only]
+        constructor() => []
+        tip(to: Address<Receiver>, amount: u64) => [ msg(amount) ~> to ]
+    }
+    m_sent: u64 { in constructor() => 0 in tip(to, amount) => m_sent + amount }
+}
+invariant "legacy multi send" for { v: Vault, p: Payer } {
+    init v { m_total: 0 }
+    init p { m_sent: 0 }
+    action v.credit(amount: u64) { bound amount in 1..50 }
+    action p.tip(to: Address<Receiver>, amount: u64) { bound amount in 1..10 }
+    check v.m_total >= 0
+    check p.m_sent >= 0
+}

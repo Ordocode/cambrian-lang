@@ -1,0 +1,11 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Ported from cambrian-hardening `foundry_effect_values/vm-import-hygiene.cam`, which renames the framework's name; land refuses the source (E33).
+entity VmSafe {routes{#[factory_only] constructor()=>[]}}
+entity Sender {routes{#[factory_only] constructor()=>[] send(to:address)=>[~>to]}}
+test "source cannot shadow the issued VM type alias" for Sender {
+ let _CamFoundryVm:address=0x00000000000000000000000000000000000000a1
+ call send(_CamFoundryVm)
+ expect effects [~>_CamFoundryVm]
+}

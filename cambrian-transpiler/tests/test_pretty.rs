@@ -260,99 +260,99 @@ fn roundtrip_fixture_payment_channel() { roundtrip_fixture("payment_channel.cam"
 
 #[test]
 fn fmt_expr_int_literal() {
-    let e = cambrian_transpiler::ast::Expr::IntLiteral(U256::from_u128(42));
+    let e = cambrian_transpiler::ast::Expr::new(cambrian_transpiler::ast::ExprKind::IntLiteral(U256::from_u128(42)));
     assert_eq!(fmt_expr(&e), "42");
 }
 
 #[test]
 fn fmt_expr_hex_literal() {
-    let e = cambrian_transpiler::ast::Expr::IntLiteral(U256::from_hex_digits("ff").unwrap());
+    let e = cambrian_transpiler::ast::Expr::new(cambrian_transpiler::ast::ExprKind::IntLiteral(U256::from_hex_digits("ff").unwrap()));
     // TYPED-LIT: fits_u128 literals pretty-print as decimal (AST has no radix).
     assert_eq!(fmt_expr(&e), "255");
 }
 
 #[test]
 fn fmt_expr_bool_literal() {
-    assert_eq!(fmt_expr(&cambrian_transpiler::ast::Expr::BoolLiteral(true)), "true");
-    assert_eq!(fmt_expr(&cambrian_transpiler::ast::Expr::BoolLiteral(false)), "false");
+    assert_eq!(fmt_expr(&cambrian_transpiler::ast::Expr::new(cambrian_transpiler::ast::ExprKind::BoolLiteral(true))), "true");
+    assert_eq!(fmt_expr(&cambrian_transpiler::ast::Expr::new(cambrian_transpiler::ast::ExprKind::BoolLiteral(false))), "false");
 }
 
 #[test]
 fn fmt_expr_string_literal() {
-    let e = cambrian_transpiler::ast::Expr::StringLiteral("hello".to_string());
+    let e = cambrian_transpiler::ast::Expr::new(cambrian_transpiler::ast::ExprKind::StringLiteral("hello".to_string()));
     assert_eq!(fmt_expr(&e), "\"hello\"");
 }
 
 #[test]
 fn fmt_expr_none() {
-    assert_eq!(fmt_expr(&cambrian_transpiler::ast::Expr::None), "none");
+    assert_eq!(fmt_expr(&cambrian_transpiler::ast::Expr::new(cambrian_transpiler::ast::ExprKind::None)), "none");
 }
 
 #[test]
 fn fmt_expr_some() {
-    let e = cambrian_transpiler::ast::Expr::Some(Box::new(cambrian_transpiler::ast::Expr::IntLiteral(U256::from_u128(1))));
+    let e = cambrian_transpiler::ast::Expr::new(cambrian_transpiler::ast::ExprKind::Some(Box::new(cambrian_transpiler::ast::Expr::new(cambrian_transpiler::ast::ExprKind::IntLiteral(U256::from_u128(1))))));
     assert_eq!(fmt_expr(&e), "some(1)");
 }
 
 #[test]
 fn fmt_expr_empty_collection() {
-    assert_eq!(fmt_expr(&cambrian_transpiler::ast::Expr::EmptyCollection), "{}");
+    assert_eq!(fmt_expr(&cambrian_transpiler::ast::Expr::new(cambrian_transpiler::ast::ExprKind::EmptyCollection)), "{}");
 }
 
 #[test]
 fn fmt_expr_temporal_ref() {
-    let e = cambrian_transpiler::ast::Expr::TemporalRef("m_x".to_string());
+    let e = cambrian_transpiler::ast::Expr::new(cambrian_transpiler::ast::ExprKind::TemporalRef("m_x".to_string()));
     assert_eq!(fmt_expr(&e), "^m_x");
 }
 
 #[test]
 fn fmt_expr_msg_field() {
-    let e = cambrian_transpiler::ast::Expr::MsgField("sender".to_string());
+    let e = cambrian_transpiler::ast::Expr::new(cambrian_transpiler::ast::ExprKind::MsgField("sender".to_string()));
     assert_eq!(fmt_expr(&e), "msg::sender");
 }
 
 #[test]
 fn fmt_expr_sys_field() {
-    let e = cambrian_transpiler::ast::Expr::SysField("now".to_string());
+    let e = cambrian_transpiler::ast::Expr::new(cambrian_transpiler::ast::ExprKind::SysField("now".to_string()));
     assert_eq!(fmt_expr(&e), "sys::now");
 }
 
 #[test]
 fn fmt_expr_binop_add() {
     use cambrian_transpiler::ast::*;
-    let e = Expr::BinOp(Box::new(Expr::IntLiteral(U256::from_u128(1))), BinOp::Add, Box::new(Expr::IntLiteral(U256::from_u128(2))));
+    let e = Expr::new(ExprKind::BinOp(Box::new(Expr::new(ExprKind::IntLiteral(U256::from_u128(1)))), BinOp::Add, Box::new(Expr::new(ExprKind::IntLiteral(U256::from_u128(2))))));
     assert_eq!(fmt_expr(&e), "(1 + 2)");
 }
 
 #[test]
 fn fmt_expr_binop_wrapping() {
     use cambrian_transpiler::ast::*;
-    let e = Expr::BinOp(Box::new(Expr::Ident("a".into())), BinOp::WrappingAdd, Box::new(Expr::Ident("b".into())));
+    let e = Expr::new(ExprKind::BinOp(Box::new(Expr::new(ExprKind::Ident("a".into()))), BinOp::WrappingAdd, Box::new(Expr::new(ExprKind::Ident("b".into())))));
     assert_eq!(fmt_expr(&e), "(a +% b)");
 }
 
 #[test]
 fn fmt_expr_unary_not() {
     use cambrian_transpiler::ast::*;
-    let e = Expr::UnaryOp(UnaryOp::Not, Box::new(Expr::BoolLiteral(true)));
+    let e = Expr::new(ExprKind::UnaryOp(UnaryOp::Not, Box::new(Expr::new(ExprKind::BoolLiteral(true)))));
     assert_eq!(fmt_expr(&e), "!true");
 }
 
 #[test]
 fn fmt_expr_range() {
     use cambrian_transpiler::ast::*;
-    let e = Expr::Range(Box::new(Expr::IntLiteral(U256::ZERO)), Box::new(Expr::IntLiteral(U256::from_u128(10))));
+    let e = Expr::new(ExprKind::Range(Box::new(Expr::new(ExprKind::IntLiteral(U256::ZERO))), Box::new(Expr::new(ExprKind::IntLiteral(U256::from_u128(10))))));
     assert_eq!(fmt_expr(&e), "0..10");
 }
 
 #[test]
 fn fmt_expr_for() {
     use cambrian_transpiler::ast::*;
-    let e = Expr::For(
+    let e = Expr::new(ExprKind::For(
         Pattern::Ident("x".into()),
-        Box::new(Expr::Range(Box::new(Expr::IntLiteral(U256::ZERO)), Box::new(Expr::IntLiteral(U256::from_u128(5))))),
-        Box::new(Expr::Ident("x".into())),
-    );
+        Box::new(Expr::new(ExprKind::Range(Box::new(Expr::new(ExprKind::IntLiteral(U256::ZERO))), Box::new(Expr::new(ExprKind::IntLiteral(U256::from_u128(5))))))),
+        Box::new(Expr::new(ExprKind::Ident("x".into()))),
+    ));
     assert_eq!(fmt_expr(&e), "for x in 0..5 { x }");
 }
 

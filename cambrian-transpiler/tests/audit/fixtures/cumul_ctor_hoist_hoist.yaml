@@ -1,0 +1,9 @@
+# Copyright (C) 2025-2026 The Cambrian Authors
+# SPDX-License-Identifier: GPL-3.0-only
+name: cumul_ctor_hoist_hoist
+target: evm
+deterministic_addresses: true
+output_dir: build/
+sources:
+  - cumul_ctor_hoist_vault.cam
+  - cumul_ctor_hoist_vault.test.cam

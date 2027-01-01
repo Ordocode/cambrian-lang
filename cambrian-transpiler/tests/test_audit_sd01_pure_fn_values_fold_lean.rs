@@ -3,6 +3,9 @@
 
 //! SD-01-VFOLD — chained `HashMap.values().fold` / `keys().fold` in `pure fn` on Lean.
 
+#[path = "harness/tools.rs"]
+mod tools;
+use tools::has_lake;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -20,19 +23,8 @@ fn unique_out_dir() -> PathBuf {
 }
 
 fn transpiler_bin() -> PathBuf {
-    let mut path = std::env::current_exe().expect("current_exe");
-    path.pop();
-    path.pop();
-    path.push("cambrian-transpiler");
-    path
-}
-
-fn has_lake() -> bool {
-    Command::new("lake")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    // The test executable's own path is no guide: cargo 1.100 moved it.
+    PathBuf::from(env!("CARGO_BIN_EXE_cambrian-transpiler"))
 }
 
 fn write_fixture(dir: &Path, cam: &str) {
@@ -130,9 +122,11 @@ fn run_lean_gate(test_name: &str, assert_pure: fn(&str)) {
 #[test]
 fn sd01_pure_fn_values_fold_chain_lean_build() {
     run_lean_gate("sd01_pure_fn_values_fold_chain_lean_build", |pure| {
+        // P11b-6f: a map parameter's values are its keys' values, in the map's
+        // own key order (the checked printer).
         assert!(
-            pure.contains("Cambrian.AddressMap.values"),
-            "values chain must lower via AddressMap.values:\n{pure}"
+            pure.contains("((Cambrian.AddressMap.keys m).map (fun __k => (Cambrian.AddressMap.lookup m __k |>.get!)))"),
+            "values chain must lower via the map's keys:\n{pure}"
         );
         let bad = pure.lines().any(|l| {
             l.contains("def sum_values")
@@ -189,14 +183,16 @@ entity MapFoldHost {
             && pure.contains(" m)"),
         "iter().fold must still fold the bare AddressMap pair list:\n{pure}"
     );
+    // P11b-6f: the checked printer pairs each key of a map parameter with its
+    // value (`AddressMap.keys` then `lookup`), in the map's own order.
     assert!(
-        !pure.contains("AddressMap.keys m)"),
-        "iter-only chain must not expand to keys list:\n{pure}"
+        pure.contains("((Cambrian.AddressMap.keys m).map (fun __k => (__k, (Cambrian.AddressMap.lookup m __k |>.get!))))"),
+        "iter chain over a map parameter pairs its keys with their values:\n{pure}"
     );
 }
 
 #[test]
-fn sd01_record_field_values_fold_emits_address_map() {
+fn sd01_record_field_values_fold_is_x01_on_lean() {
     const FIELD_FOLD: &str = r#"
 record Bag { balances: HashMap<address, U256> }
 
@@ -216,26 +212,14 @@ entity MapFoldHost {
     let _ = fs::remove_dir_all(&work);
     fs::create_dir_all(&work).expect("mkdir work");
     write_fixture(&work, FIELD_FOLD);
-    let out_dir = transpile_lean(&work);
-    let pure = read_pure_lean(&out_dir);
-
-    assert!(
-        pure.contains("Cambrian.AddressMap.values"),
-        "record-field values chain must lower via AddressMap.values:\n{pure}"
-    );
-    assert!(
-        !pure.contains("_keys"),
-        "must not treat record-field map as this entity's state sidecar:\n{pure}"
-    );
-
-    if std::env::var("CAMBRIAN_TEST_LEAN_BUILD").ok().as_deref() == Some("1") {
-        if !has_lake() {
-            panic!("sd01_record_field_values_fold_emits_address_map: lake required when CAMBRIAN_TEST_LEAN_BUILD=1");
-        }
-        let (ok, log) = lake_build(&out_dir);
-        let _ = fs::remove_dir_all(&work);
-        assert!(ok, "lake build failed:\n{log}");
-    } else {
-        let _ = fs::remove_dir_all(&work);
-    }
+    // P11b-6f: the checked IR does not select a fold over a map field of a
+    // record parameter (EVM refuses it too); the default Lean profile no
+    // longer falls back to the legacy printer, so it is X01.
+    let output = Command::new(transpiler_bin())
+        .args(["--project", work.join("project.lean.yaml").to_str().unwrap()])
+        .output()
+        .expect("transpile");
+    let _ = fs::remove_dir_all(&work);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success() && stderr.contains("`sum_bag`") && stderr.contains("X01"), "{stderr}");
 }

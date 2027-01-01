@@ -1,0 +1,71 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Route forms the checked printers lower (P11b-6b): a `var` captured in a
+// branch and read after the `if` (zero when the branch did not run), an action `for` over map
+// entries / keys / values in key-array order and over a storage `Vec`, the
+// alternate `sys::` spellings, a record member, transform binders named apart
+// from the route parameters, another entity's constant. The Lean oracle decides the EVM results of
+// `P11bRouteResiduals.t.sol`.
+
+record Span { lo: U256, hi: U256, marks: Vec<u64> }
+
+entity Peeker {
+    const K: U256 = 7
+    routes {
+        #[factory_only]
+        constructor() => []
+        view look(n: u64) -> u64 => [ return(n + 1) ]
+    }
+}
+
+entity RouteProbe {
+    event Seen(k: u64, v: U256);
+
+    routes {
+        #[factory_only]
+        constructor() => []
+        put(k: u64, v: U256) => []
+        drop(k: u64) => []
+        add(v: U256) => []
+        pick(n: u64) -> u64 => [
+            if n > 10 => [
+                var v = look(n) ~> Peeker.address();
+            ] else [
+                var u = look(n + 100) ~> Peeker.address();
+            ]
+            return(v * 1000 + u)
+        ]
+        maybe(n: u64) -> u64 => [
+            if n > 10 => [
+                var v = look(n) ~> Peeker.address();
+            ] else []
+            return(v)
+        ]
+        walk() => [ for (k, v) in m => [ emit Seen(k, v); ] ]
+        walk_keys() => [ for k in m.keys() => [ emit Seen(k, 0); ] ]
+        walk_values() => [ for v in m.values() => [ emit Seen(0, v); ] ]
+        walk_vec() => [ for x in xs => [ emit Seen(1, x); ] ]
+        view blk() -> U256 => [ return(sys::blockNumber + sys::number) ]
+        view chain() -> U256 => [ return(sys::chainId) ]
+        set_span(a: U256, b: U256) => []
+        view span_width() -> U256 => [ return(span.lo - span.hi) ]
+        view get_diff() -> U256 => [ return(diff) ]
+        view span_marks() -> usize => [ return(span.marks.len()) ]
+        view k() -> U256 => [ return(Peeker.K * 2) ]
+    }
+    span: Span {
+        in set_span(x, y) => Span { lo: x, hi: y, marks: array(1, 2, 3) }
+    }
+    diff: U256 {
+        in set_span(b, a) => b * 10 - a
+    }
+    m: HashMap<u64, U256> {
+        in constructor() => HashMap::new()
+        in put(k, v) => m.insert(k, v)
+        in drop(k) => m.remove(k)
+    }
+    xs: Vec<U256> {
+        in add(v) => xs.push(v)
+    }
+}

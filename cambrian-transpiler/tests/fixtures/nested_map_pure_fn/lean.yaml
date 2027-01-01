@@ -1,0 +1,8 @@
+# Copyright (C) 2025-2026 The Cambrian Authors
+# SPDX-License-Identifier: GPL-3.0-only
+
+name: nested_map_pure_fn
+target: lean
+deterministic_addresses: true
+sources: [nested_map_pure_fn.cam]
+output_dir: build-lean

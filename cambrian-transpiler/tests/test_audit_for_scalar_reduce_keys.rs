@@ -1,8 +1,14 @@
 // Copyright (C) 2025-2026 The Cambrian Authors
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! TI-02 — `gen_for_scalar_reduce` uses return-type hint over key element type.
+//! TI-02 — a pure fn iterating a map parameter's keys passes the key array and
+//! leaves the otherwise unread mapping parameter unnamed (solc 5667 under
+//! `deny = "warnings"`). The original fixture, `for k in m.keys() { k + 1 }` as a
+//! `u64`, is ill-typed (an `address` has no `+`, a `for` value is a `Vec`).
 
+#[path = "harness/tools.rs"]
+mod tools;
+use tools::has_forge;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -11,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const FIXTURE: &str = r#"
 library TokenSpec {
     pure fn count_key_slots(m: HashMap<address, u128>) -> u64 {
-        for k in m.keys() { k + 1 }
+        m.keys().fold(0, |acc, _k| acc + 1)
     }
 }
 
@@ -39,19 +45,8 @@ fn unique_out_dir() -> PathBuf {
 }
 
 fn transpiler_bin() -> PathBuf {
-    let mut path = std::env::current_exe().expect("current_exe");
-    path.pop();
-    path.pop();
-    path.push("cambrian-transpiler");
-    path
-}
-
-fn has_forge() -> bool {
-    Command::new("forge")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    // The test executable's own path is no guide: cargo 1.100 moved it.
+    PathBuf::from(env!("CARGO_BIN_EXE_cambrian-transpiler"))
 }
 
 fn write_fixture_cam(dir: &Path) {
@@ -71,16 +66,8 @@ fn ensure_forge_std(out_dir: &Path) {
     if out_dir.join("lib/forge-std").is_dir() {
         return;
     }
-    let _ = Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(out_dir)
-        .status();
-    let status = Command::new("forge")
-        .args(["install", "foundry-rs/forge-std", "--no-git"])
-        .current_dir(out_dir)
-        .status()
-        .expect("forge install");
-    assert!(status.success(), "forge install forge-std failed");
+    cambrian_transpiler::codegen::evm_test_codegen::install_forge_std(out_dir)
+        .unwrap_or_else(|e| panic!("{e}"));
 }
 
 #[test]
@@ -129,12 +116,12 @@ fn scalar_reduce_keys_uses_return_type_for_acc_forge_build() {
         "unused mapping param must be unnamed so solc 5667 cannot fail the build:\n{combined}"
     );
     assert!(
-        combined.contains("uint64 _cam_tmp") || combined.contains("uint64 _cam_tmp0"),
-        "scalar reduce acc must be uint64 from return hint:\n{combined}"
+        combined.contains("uint64 acc = 0;"),
+        "the accumulator takes the return type:\n{combined}"
     );
     assert!(
-        combined.contains("uint64(uint160(") || combined.contains("uint64 (uint160("),
-        "address key + literal must narrow to return width, not uint256(uint160):\n{combined}"
+        combined.contains("count_key_slots(m_map, m_map_keys)"),
+        "the caller passes the key array:\n{combined}"
     );
 
     fs::write(
@@ -168,4 +155,25 @@ lint_on_build = false
     let _ = fs::remove_dir_all(&work);
 
     assert!(forge.status.success(), "forge build failed:\n{log}");
+}
+
+#[test]
+fn scalar_reduce_over_address_keys_is_a_type_error() {
+    let work = unique_out_dir();
+    let _ = fs::remove_dir_all(&work);
+    fs::create_dir_all(&work).expect("mkdir work");
+    write_fixture_cam(&work);
+    fs::write(
+        work.join("key_count.cam"),
+        FIXTURE.replace("m.keys().fold(0, |acc, _k| acc + 1)", "for k in m.keys() { k + 1 }"),
+    )
+    .expect("write cam");
+    let output = Command::new(transpiler_bin())
+        .args(["--project", work.join("project.yaml").to_str().unwrap()])
+        .output()
+        .expect("transpile");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let _ = fs::remove_dir_all(&work);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("[Y03]") && stderr.contains("`+` is not defined on `address`"), "{stderr}");
 }

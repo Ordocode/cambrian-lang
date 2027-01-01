@@ -1,0 +1,98 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Solidity printer and harness defects found by hardening's tests (S13).
+
+record Payload { unrelated: bool }
+enum Mode { Off, On, Done }
+
+// Forall `init { * }`: a `bool` sample is declared `bool`, and a unit enum is
+// sampled among its variants (any other byte panics on read, 0x21).
+entity Sampled {
+    routes {
+        #[factory_only] constructor() => []
+        touch() => []
+    }
+    anchor: u64 { in constructor() => 123 }
+    flag: bool { in touch() => !flag }
+    mode: Mode {}
+}
+
+invariant "forall bool and enum samples" for Sampled {
+    init { *, anchor: 7 }
+    action touch() { }
+    check anchor == 7
+    check mode == Mode::Off || mode == Mode::On || mode == Mode::Done
+}
+
+// Handler parameters `calldata` and `_calldata` stay distinct.
+entity Keywords {
+    routes {
+        #[factory_only] constructor() => []
+        store(calldata: u64, _calldata: u64) => []
+    }
+    m_first: u64 { in store(calldata, _) => calldata }
+    m_second: u64 { in store(_, _calldata) => _calldata }
+}
+
+invariant "escaped names stay distinct" for Keywords {
+    action store(calldata: u64, _calldata: u64) {
+        bound calldata in 0..9
+        bound _calldata in 10..19
+    }
+    check m_first <= 9
+    check m_second == 0 || m_second >= 10
+}
+
+// The interface `IPeer` names the entity's records through it (`Peer.Payload`,
+// not the program record of the same name), and a route of another entity
+// declares a capture of `Peer.Payload` by its owner.
+entity Peer {
+    record Payload { value: u64 }
+    routes {
+        view recordPair() -> (Payload, u64) => [ return(Payload { value: 13 }, 17) ]
+        view single() -> Payload => [ return(Payload { value: 13 }) ]
+    }
+}
+
+entity Remote {
+    record Payload { other: bool }
+    routes {
+        scoped(peer: Address<Peer>) -> u64 => [ var answer = recordPair() ~> peer; return(answer.0.value) ]
+        single(peer: Address<Peer>) -> u64 => [ var answer = single() ~> peer; return(answer.value) ]
+    }
+}
+
+test "peer record in a tuple capture" for Remote { deploy peer = Peer() call scoped(peer) expect return 13 }
+test "peer record capture" for Remote { deploy peer = Peer() call single(peer) expect return 13 }
+
+// A return lens through a record field to a `Vec` prints Solidity's `.length`.
+entity Lens {
+    record Result { values: Vec<u64>, batches: Vec<Vec<u64>> }
+    routes {
+        read() -> Result => [ let result = { Result { values: array(256, 1), batches: array(array(4, 5, 6)) } }; return(result) ]
+    }
+    m_x: u64 {}
+}
+
+test "record vector length" for Lens { call read() expect return.values.len == 2 }
+test "indexed vector length" for Lens { call read() expect return.batches[0].len == 3 }
+
+// `Option` types used only in a macro body are declared: `some(value)` of a
+// macro parameter, and `some(x)` over a `Vec` element in a closure.
+entity Options {
+    record Item { n: u8 }
+    macro flagValue(value: bool) -> u64 = { match some(value) { some(payload) => { if payload { 7 as u64 } else { 9 as u64 } }, none => 255 as u64 } }
+    macro itemValue(value: Item) -> u64 = { match some(value) { some(payload) => payload.n as u64, none => 255 as u64 } }
+    macro mappedSum(value: Vec<u8>) -> u64 = { value.map(|x| some(x)).map(|o| { match o { some(v) => v as u64, none => 0 as u64 } }).fold(0 as u64, |a, n| a + n) }
+    routes {
+        view readFlag(value: bool) -> u64 => [ return(@flagValue(value)) ]
+        view readItem(value: Item) -> u64 => [ return(@itemValue(value)) ]
+        view sum(value: Vec<u8>) -> u64 => [ return(@mappedSum(value)) ]
+    }
+    m_x: u64 {}
+}
+
+test "option of a bool parameter" for Options { call readFlag(false) expect return 9 }
+test "option of a record parameter" for Options { call readItem(Item { n: 4 }) expect return 4 }
+test "option of a vector element" for Options { call sum(array(1 as u8, 2 as u8, 3 as u8)) expect return 6 }

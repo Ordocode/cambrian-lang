@@ -15,6 +15,8 @@ Header:
 
 Skipped (not ours, generated, or not source):
   tvm-cell/, examples/**/ref/, examples/reference/, **/goldens/,
+  reference-contracts/, the imported fixtures that
+  cambrian-transpiler/tests/fixtures/.gitattributes keeps private,
   LICENSE, JSON (no comments), files that already have this notice,
   files with a different SPDX, files with a third-party Copyright line.
 """
@@ -22,6 +24,7 @@ Skipped (not ours, generated, or not source):
 from __future__ import annotations
 
 import argparse
+import functools
 import subprocess
 import sys
 from pathlib import Path
@@ -46,7 +49,15 @@ LEAN_EXTS = {".lean"}
 SKIP_PREFIXES = (
     "tvm-cell/",
     "examples/reference/",
+    # UNLICENSED and MIT sources, third-party requirement texts; its registry
+    # binds every file by hash.
+    "reference-contracts/",
 )
+
+# Fixtures imported from cambrian-hardening that stay out of the public tree.
+# Their origin is mixed (copies of reference-contracts/, captures of outside
+# projects) and some are bound by hash, so they carry no Cambrian notice.
+FIXTURES = "cambrian-transpiler/tests/fixtures"
 
 SKIP_PATH_PARTS = (
     "/ref/",
@@ -81,6 +92,24 @@ def git_ls_files() -> list[str]:
     return [p for p in out.split("\0") if p]
 
 
+@functools.cache
+def private_fixtures() -> tuple[str, ...]:
+    """Paths listed in the fixtures' .gitattributes; directories end in `/`."""
+    lines = (ROOT / FIXTURES / ".gitattributes").read_text().splitlines()
+    return tuple(
+        FIXTURES + line.split()[0]
+        for line in lines
+        if line.startswith("/") and "export-ignore" in line.split()[1:]
+    )
+
+
+def is_private_fixture(rel: str) -> bool:
+    return any(
+        rel.startswith(p) if p.endswith("/") else rel == p
+        for p in private_fixtures()
+    )
+
+
 def comment_style(rel: str) -> str | None:
     name = Path(rel).name
     if name in ("Makefile", "Makefile.am", "GNUmakefile") or name.startswith(
@@ -104,6 +133,8 @@ def should_skip_path(rel: str) -> str | None:
         return "skip-list"
     if rel.startswith(SKIP_PREFIXES):
         return "path prefix"
+    if is_private_fixture(rel):
+        return "private imported fixture"
     posix = "/" + rel.replace("\\", "/")
     for part in SKIP_PATH_PARTS:
         if part in posix:

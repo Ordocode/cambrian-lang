@@ -1,0 +1,62 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Generated tests run behind the proxy: deploys go through the factory, state
+// pins write proxy storage, the bootstrap is the re-init target.
+
+test "bump counts in proxy storage" for Vault {
+    call constructor(0x00000000000000000000000000000000000000ad)
+    call bump()
+    call bump()
+    expect state { m_count: 2, m_generation: 0 }
+}
+
+test "pinned state lands in proxy storage" for Vault with { m_count: 41 } {
+    call bump()
+    expect state { m_count: 42 }
+}
+
+test "only the admin upgrades" for Vault {
+    call constructor(0x00000000000000000000000000000000000000ad)
+    msg { sender: 0x00000000000000000000000000000000000000be }
+    call upgrade(0x00000000000000000000000000000000000000ef, 0)
+    expect throw Unauthorized()
+}
+
+test "registry puts through the proxy" for Registry {
+    call constructor(0x00000000000000000000000000000000000000ad)
+    call put(3, 0x00000000000000000000000000000000000000aa, 5)
+    expect state { m_small: 1, m_flag: true }
+    call has(3)
+    expect return true
+}
+
+test "registry pins after a map" for Registry with { m_small: 9, m_flag: true } {
+    call put(4, 0x00000000000000000000000000000000000000aa, 5)
+    expect state { m_small: 10, m_flag: true }
+}
+
+test "ledger initialize is a route" for Ledger {
+    call constructor(0x00000000000000000000000000000000000000ad)
+    call initialize(7)
+    call add(2)
+    expect state { m_total: 9 }
+}
+
+invariant "vault count only grows" for Vault {
+    init { m_count: 0 }
+    action bump() {}
+    check m_count >= 0
+}
+
+// The record member `m_last` has no getter form, so its check runs in the
+// test-only harness contract, which the test installs as the proxy's
+// implementation.
+invariant "registry keys track puts" for Registry {
+    init { m_small: 0 }
+    action put(key: u64, owner: address, amount: U256) {
+        assume m_small < 200
+    }
+    check m_keys.len() == m_small as usize
+    check m_small == 0 || m_last.active
+}

@@ -1,0 +1,62 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// T-STD-DIFF-003: `std::math::{divc,divr,pow}` against exact values
+// (`std_div_pow_wide.tsv`) on EVM and in every `lean.numerics` mode.
+
+pure fn pureDivc(x: U256, y: U256) -> U256 { std::math::divc(x, y) }
+pure fn pureDivr(x: U256, y: U256) -> U256 { std::math::divr(x, y) }
+pure fn purePow(x: U256, y: u64) -> U256 { std::math::pow(x, y) }
+// Fails through a call only.
+pure fn callsPow(x: U256, y: u64) -> U256 { purePow(x, y) }
+// Literals that fit cannot fail.
+pure fn literalPow() -> U256 { std::math::pow(10, 77) }
+
+entity StdDivPowWide {
+    routes {
+        #[factory_only]
+        constructor() => []
+
+        view divc8(x: u8, y: u8) -> u8 => [ return(std::math::divc(x, y)) ]
+        view divc64(x: u64, y: u64) -> u64 => [ return(std::math::divc(x, y)) ]
+        view divc128(x: u128, y: u128) -> u128 => [ return(std::math::divc(x, y)) ]
+        view divc256(x: U256, y: U256) -> U256 => [ return(std::math::divc(x, y)) ]
+
+        view divr8(x: u8, y: u8) -> u8 => [ return(std::math::divr(x, y)) ]
+        view divr64(x: u64, y: u64) -> u64 => [ return(std::math::divr(x, y)) ]
+        view divr128(x: u128, y: u128) -> u128 => [ return(std::math::divr(x, y)) ]
+        view divr256(x: U256, y: U256) -> U256 => [ return(std::math::divr(x, y)) ]
+
+        view pow8(x: u8, y: u64) -> u8 => [ return(std::math::pow(x, y)) ]
+        view pow64(x: u64, y: u64) -> u64 => [ return(std::math::pow(x, y)) ]
+        view pow128(x: u128, y: u64) -> u128 => [ return(std::math::pow(x, y)) ]
+        view pow256(x: U256, y: u64) -> U256 => [ return(std::math::pow(x, y)) ]
+
+        view pureDivc256(x: U256, y: U256) -> U256 => [ return(pureDivc(x, y)) ]
+        view pureDivr256(x: U256, y: U256) -> U256 => [ return(pureDivr(x, y)) ]
+        view purePow256(x: U256, y: u64) -> U256 => [ return(callsPow(x, y)) ]
+        view literalPow256() -> U256 => [ return(literalPow()) ]
+
+        // `usize` is `Nat` on Lean and 256 bits on EVM.
+        view usizeDivc256(x: U256, y: U256) -> U256 => [ return(std::math::divc(x as usize, y as usize) as U256) ]
+        view usizeDivr256(x: U256, y: U256) -> U256 => [ return(std::math::divr(x as usize, y as usize) as U256) ]
+        view usizePow256(x: U256, y: u64) -> U256 => [ return(std::math::pow(x as usize, y as usize) as U256) ]
+
+        storeDivc256(x: U256, y: U256) => []
+        storeDivr256(x: U256, y: U256) => []
+        storePow8(x: u8, y: u64) => []
+        storePow256(x: U256, y: u64) => []
+    }
+
+    m_word: U256 {
+        in constructor() => 0
+        in storeDivc256(x, y) => std::math::divc(x, y)
+        in storeDivr256(x, y) => std::math::divr(x, y)
+        in storePow256(x, y) => std::math::pow(x, y)
+    }
+    m_byte: u8 {
+        in constructor() => 0
+        in storePow8(x, y) => std::math::pow(x, y)
+    }
+    m_scale: U256 = std::math::pow(10, 18) {}
+}

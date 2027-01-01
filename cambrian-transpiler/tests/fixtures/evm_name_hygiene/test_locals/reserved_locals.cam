@@ -1,0 +1,33 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+entity ReservedLocals {
+    routes {
+        #[factory_only] constructor() => []
+        bump() => []
+        pure echo(value: U256) -> U256 => [ return(value) ]
+    }
+    m_x: U256 {
+        in constructor() => 0
+        in bump() => m_x + 1
+    }
+}
+
+test "unit reserved local" for ReservedLocals {
+    let partial: U256 = 1
+    call bump()
+    expect state { m_x: partial }
+}
+
+property "fuzz reserved local" (value: U256) for ReservedLocals {
+    let reference: U256 = value
+    call echo(reference)
+    expect return reference
+}
+
+property "assume reserved local" (value: U256) for ReservedLocals {
+    let final: U256 = value
+    assume final != 0
+    call echo(final)
+    expect return final
+}

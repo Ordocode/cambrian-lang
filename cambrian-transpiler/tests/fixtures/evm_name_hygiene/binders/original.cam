@@ -1,0 +1,4 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+entity Probe { routes { view sum(after:u64,_after:u64)->u64 => [return(after+_after)] } }

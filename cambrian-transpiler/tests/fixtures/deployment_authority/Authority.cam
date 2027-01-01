@@ -1,0 +1,51 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+entity AuthorityRoot {
+    identity key: U256
+    routes {
+        #[factory_only]
+        constructor() => [ deploy AuthorityRegistry(sys::address) ]
+        allocate(order: U256) => [ allocate(order) ~> AuthorityRegistry.address(sys::address) ]
+        occupy(order: U256) => [ deploy AuthorityHolding(sys::address, order) ]
+    }
+}
+
+entity AuthorityRegistry {
+    identity token: address
+    routes {
+        #[factory_only]
+        constructor() from token : throw 710 => []
+        allocate(order: U256) from token : throw 711 => [ deploy AuthorityHolding(token, order) ]
+    }
+}
+
+entity AuthorityHolding {
+    identity token: address
+    identity order: U256
+    routes {
+        #[factory_only]
+        constructor() from AuthorityRegistry(token) : throw 712 => []
+    }
+}
+
+entity AuthorityStranger {
+    routes {
+        #[factory_only]
+        constructor() => []
+        occupyRegistry(token: address) => [ deploy AuthorityRegistry(token) ]
+        occupyHolding(token: address, order: U256) => [ deploy AuthorityHolding(token, order) ]
+    }
+}
+
+entity AuthorityParamChild {
+    identity owner: address
+    identity key: U256
+    routes {
+        #[factory_only]
+        constructor(seed: U256) from owner : throw 713
+            where seed > 0 : throw 714 => []
+        view seed() -> U256 => [ return(m_seed) ]
+    }
+    m_seed: U256 { in constructor(seed) => seed }
+}

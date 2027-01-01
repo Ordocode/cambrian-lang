@@ -1,0 +1,11 @@
+# Copyright (C) 2025-2026 The Cambrian Authors
+# SPDX-License-Identifier: GPL-3.0-only
+
+name: lean-semantics-domains
+target: lean
+sources: [Domains.cam, DomainProperties.cam, NominalDomains.cam]
+output_dir: build-domains
+lean:
+  numerics: overflow-wrap
+  intrinsics: executable
+  proof_helpers: false

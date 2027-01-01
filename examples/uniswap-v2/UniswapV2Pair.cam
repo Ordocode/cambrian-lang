@@ -346,10 +346,10 @@ entity UniswapV2Pair {
     // transforms. The OZ contract uses a 32-bit downcast; we keep the
     // full u64 here.
     m_block_timestamp_last: u64 {
-        in mint(_)          => tally:  sys::timestamp
-        in burn(_)          => payout: sys::timestamp
-        in swap(_, _, _, _) => check:  sys::timestamp
-        in sync()           => commit: sys::timestamp
+        in mint(_)          => tally:  sys::timestamp as u64
+        in burn(_)          => payout: sys::timestamp as u64
+        in swap(_, _, _, _) => check:  sys::timestamp as u64
+        in sync()           => commit: sys::timestamp as u64
     }
 
     // UQ112x112 cumulative-price oracle (upstream:

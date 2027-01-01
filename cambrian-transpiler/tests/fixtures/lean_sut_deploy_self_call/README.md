@@ -8,5 +8,3 @@ Minimal two-entity project exercising:
 4. Property body with the same pattern.
 
 Gate: `cargo test --release -p cambrian-transpiler --test test_lean_sut_deploy_self_call`
-
-Plan: [`docs/plans/int004-sut-deploy-self-call.md`](../../../docs/plans/int004-sut-deploy-self-call.md)

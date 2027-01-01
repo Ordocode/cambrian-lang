@@ -1,0 +1,27 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+entity LeanNameHygiene {
+    identity instance: U256
+    identity instance_: U256
+    routes {
+        #[factory_only] constructor() => []
+        initialize(instance: U256, instance_: U256, s: U256, s_p: U256)
+            where (instance > 0) : throw 1 => []
+        view initialize_() -> U256 => [ return(m_value) ]
+        view at() -> U256 => [ return(instance) ]
+    }
+    m_value: U256 {
+        in constructor() => 0
+        in initialize(instance, instance_, s, s_p) => instance + instance_ + s + s_p
+    }
+}
+
+property "keyword symbols and binder collisions" () for LeanNameHygiene
+with { instance: 11, instance_: 22 } {
+    call initialize(1, 2, 3, 4)
+    call initialize_()
+    expect return 10
+    call at()
+    expect return 11
+}

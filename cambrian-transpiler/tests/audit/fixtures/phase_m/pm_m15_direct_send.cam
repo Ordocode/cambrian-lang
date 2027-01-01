@@ -1,0 +1,25 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Separate lawful PM-015 companion; the original untyped alias stays refused.
+entity Treasury {
+    identity tid: u64
+    routes {
+        #[factory_only]
+        init create() => []
+        credit() => []
+    }
+    m_total: u64 {
+        in create() => 0
+        in credit() => m_total
+    }
+}
+entity Sender {
+    identity sid: u64
+    routes {
+        #[factory_only]
+        init create() => []
+        ping(tid: u64) => [credit() ~> Treasury.address(tid)]
+    }
+    m_x: u64 {}
+}

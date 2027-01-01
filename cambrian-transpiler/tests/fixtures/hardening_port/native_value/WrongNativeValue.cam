@@ -1,0 +1,62 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// False claims about the same entity: each fails under Forge, and
+// ProofsWrong.lean proves its negation on the Lean model.
+entity Seats {
+    routes {
+        #[factory_only] constructor() => []
+        book() where m_free > 0 : throw 101 => []
+        bump() => []
+        free() -> u64 => [ return(m_free) ]
+        pair() -> (u64, U256) => [ return((m_free, m_got)) ]
+        pay() => []
+        accept take() => [ call bump() ]
+    }
+    m_free: u64 {
+        in constructor() => 3
+        in book() => m_free - 1
+        in bump() => m_free + 1
+    }
+    m_got: U256 {
+        in constructor() => 0
+        in pay() => m_got + msg::value
+    }
+}
+
+test "book succeeds with value" for Seats {
+    msg { value: 1 }
+    call book()
+    expect m_free == 2
+}
+
+test "the guard answers first" for Seats with { m_free: 0 } {
+    msg { value: 1 }
+    call book()
+    expect throw 101
+}
+
+test "bump succeeds with value" for Seats {
+    msg { value: 1 }
+    call bump()
+    expect m_free == 4
+}
+
+test "free answers with value" for Seats {
+    msg { value: 1 }
+    call free()
+    expect return 3
+}
+
+property "any value books" (v: U256) for Seats {
+    msg { value: v }
+    call book()
+    expect m_free == 2
+
+    fuzz { v in 1..100 }
+}
+
+property "any context value books" for Seats ctx { msg::value: * } {
+    call book()
+    expect m_free == 2
+}

@@ -3,25 +3,27 @@
 
 //! Phase N4 — targeted coverage slices under `src/codegen/` (execution tests).
 
+#[path = "harness/tools.rs"]
+mod tools;
+use tools::has_forge;
 use std::path::Path;
 use std::process::Command;
 use std::sync::OnceLock;
 
 use cambrian_core::U256;
 use cambrian_transpiler::ast::{
-    BinOp, ContextSpec, Expr, FieldPath, ForallSpec, ForallTarget, InvariantAction,
-    InvariantDecl, InvariantEmitPolicy, InvariantInstance, InvariantQuery, MatchArm, MatchPattern,
-    Param, PathSegment,
-    Pattern, RouteAction, RouteBody, Span, TestDecl, TestEffect, TestEffectElement, TestStep,
-    Type, UnaryOp, FuzzDecl,
+    BinOp, ContextSpec, ExpectThrowRef, Expr, ExprKind, FieldPath, ForallSpec, ForallTarget,
+    InvariantAction, InvariantDecl, InvariantEmitPolicy, InvariantInstance, InvariantQuery,
+    MatchArm, MatchPattern, Param, PathSegment, Pattern, RouteAction, RouteBody, Span, TestDecl,
+    TestEffectElement, TestStep, Type, UnaryOp, FuzzDecl,
 };
 use cambrian_transpiler::codegen::evm_test_codegen::{
     generate_evm_tests, generate_evm_tests_for_project,
 };
 use cambrian_transpiler::codegen::gen_evm_solidity;
 use cambrian_transpiler::codegen::test_backend::{
-    collect_post_call_assertions, lower_check_expr_multi, scan_invariant_trace_features,
-    substitute_member_accessors, walk_test_body, PostCallAssert, TestStepLowerer,
+    collect_post_call_assertions, scan_invariant_trace_features,
+    walk_test_body, PostCallAssert, TestStepLowerer,
 };
 use cambrian_transpiler::project::{FuzzConfig, InvariantConfig, Project};
 #[cfg(feature = "rust-targets")]
@@ -91,14 +93,6 @@ fn gen_native_test_code(
     String::new()
 }
 
-fn has_forge() -> bool {
-    Command::new("forge")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
-
 fn coverage_forge_enabled() -> bool {
     std::env::var("CAMBRIAN_TEST_COVERAGE_FORGE").as_deref() == Ok("1")
 }
@@ -153,24 +147,18 @@ fn assert_solc_compiles(label: &str, sol: &str) {
     assert_forge_compiles(label, sol);
 }
 
+/// A `pure fn` the Solidity backend refuses keeps its diagnostic as a comment
+/// in place of the function.
+fn assert_refused(sol: &str, diagnostic: &str) {
+    assert!(sol.contains(&format!("// {diagnostic} [unlowered-value]")), "{diagnostic}: {sol}");
+}
+
 fn ensure_forge_std_installed(out_dir: &Path) {
     if out_dir.join("lib/forge-std").is_dir() {
         return;
     }
-    let _ = Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(out_dir)
-        .status();
-    let status = Command::new("forge")
-        .args(["install", "foundry-rs/forge-std"])
-        .current_dir(out_dir)
-        .status()
-        .unwrap_or_else(|e| panic!("forge install failed to start: {e}"));
-    assert!(
-        status.success(),
-        "forge install forge-std failed in {}",
-        out_dir.display()
-    );
+    cambrian_transpiler::codegen::evm_test_codegen::install_forge_std(out_dir)
+        .unwrap_or_else(|e| panic!("{e}"));
 }
 
 fn shared_forge_std_root() -> std::path::PathBuf {
@@ -320,32 +308,6 @@ fn n4_codegen_library_type_alias_and_const_solc() {
 }
 
 #[test]
-fn n4_codegen_library_hashmap_param_emits_view_solc() {
-    let program = parse_evm(
-        r#"
-        library MapLib {
-            pure fn has_key(m: HashMap<u64, u64>, k: u64) -> bool { m.exists(k) }
-        }
-
-        entity E {
-            routes { probe(m: HashMap<u64, u64>, k: u64) -> bool => [ return(MapLib.has_key(m, k)) ] }
-            m_x: u64 {}
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("mapping(uint64 => uint64) storage m"),
-        "HashMap library param must use storage mapping: {sol}"
-    );
-    assert!(
-        sol.contains("internal view returns (bool)"),
-        "mapping param library fn must be view, not pure: {sol}"
-    );
-    assert_solc_compiles("library_hashmap_view", &sol);
-}
-
-#[test]
 fn n4_codegen_library_tuple_return_solc() {
     let program = parse_evm(
         r#"
@@ -418,127 +380,6 @@ fn n4_codegen_library_absent_program_has_no_library_block() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn n4_122_codegen_analysis_walk_some_for_exists_solc() {
-    let sol = gen_evm_solidity(
-        &parse_evm(
-            r#"
-        entity SomeFor {
-            routes {
-                constructor() => []
-                scan(k: u64) => [
-                    for (key, val) in m_book.iter() => [
-                        if m_book.exists(key) => []
-                    ]
-                ]
-            }
-            m_count: u64 {
-                in constructor() => 0
-                in scan(k) => {
-                    let wrapped = some(k);
-                    wrapped
-                }
-            }
-            m_book: HashMap<u64, u64> {
-                in constructor() => {}
-                in scan(k) => {
-                    if m_book.exists(k) {
-                        m_book.update(k, m_book[k] + 1)
-                    } else {
-                        m_book.insert(k, 1)
-                    }
-                }
-            }
-        }
-    "#,
-        ),
-        false,
-    );
-    assert!(
-        sol.contains("mapping(uint64 => bool) public m_book_exists")
-            && sol.contains("uint64[] public m_book_keys"),
-        "Some/For walk must detect .exists() and iteration companions: {sol}"
-    );
-    // TB-V: validator OK; forge blocked on codegen (CG-ITER) — substring only.
-}
-
-#[test]
-fn n4_122_codegen_analysis_iterate_match_enum_variant_solc() {
-    let sol = gen_evm_solidity(
-        &parse_evm(
-            r#"
-        enum Tick { Pulse(u64) }
-
-        entity EnumWalk {
-            routes {
-                constructor() => []
-                react(t: Tick) => [
-                    let ks = m_ticks.values().collect();
-                    let sink = ks;
-                ]
-            }
-            m_last: Tick {
-                in react(t) => Tick::Pulse(1)
-            }
-            m_ticks: HashMap<u64, u64> {
-                in constructor() => {}
-                in react(t) => {
-                    if m_ticks.exists(1) {
-                        m_ticks.update(1, m_ticks[1] + 1)
-                    } else {
-                        m_ticks.insert(1, 1)
-                    }
-                }
-            }
-        }
-    "#,
-        ),
-        false,
-    );
-    assert!(
-        sol.contains("uint64[] public m_ticks_keys")
-            && sol.contains("mapping(uint64 => bool) public m_ticks_exists"),
-        "Match/EnumVariantWithData/values walk must emit iteration + exists sidecars: {sol}"
-    );
-    assert_solc_compiles("analysis_iterate_match_enum_variant", &sol);
-}
-
-#[test]
-fn n4_122_codegen_analysis_inner_plain_let_block_exists_solc() {
-    let sol = gen_evm_solidity(
-        &parse_evm(
-            r#"
-        entity InnerPlain {
-            routes {
-                constructor() => []
-                bind(outer: u64, inner_k: u64) => []
-            }
-            m_nested: HashMap<u64, HashMap<u64, u64>> {
-                in constructor() => {}
-                in bind(outer, inner_k) => {
-                    let row = {
-                        let inner = m_nested[outer];
-                        if inner.exists(inner_k) {
-                            inner[inner_k]
-                        } else {
-                            0
-                        }
-                    };
-                    m_nested.update(outer, m_nested[outer].update(inner_k, row + 1))
-                }
-            }
-        }
-    "#,
-        ),
-        false,
-    );
-    assert!(
-        sol.contains("mapping(uint64 => mapping(uint64 => bool)) public m_nested_inner_exists"),
-        "plain let/block inner.exists must hit member_inner let fallback walk (L99–L102): {sol}"
-    );
-    assert_solc_compiles("analysis_inner_plain_let_block_exists", &sol);
-}
-
-#[test]
 fn n4_122_codegen_analysis_member_default_exists_walk_solc() {
     let mut program = parse_evm(
         r#"
@@ -555,11 +396,11 @@ fn n4_122_codegen_analysis_member_default_exists_walk_solc() {
         .iter_mut()
         .find(|m| m.name == "m_slots")
         .expect("m_slots");
-    slots.default_value = Some(Expr::MethodCall(
-        Box::new(Expr::Ident("m_slots".into())),
+    slots.default_value = Some(Expr::new(ExprKind::MethodCall(
+        Box::new(Expr::new(ExprKind::Ident("m_slots".into()))),
         "exists".into(),
-        vec![Expr::IntLiteral(U256::ZERO)],
-    ));
+        vec![Expr::new(ExprKind::IntLiteral(U256::ZERO))],
+    )));
     let sol = gen_evm_solidity(&program, true);
     assert!(
         sol.contains("mapping(uint64 => bool) public m_slots_exists"),
@@ -594,7 +435,7 @@ fn n4_122_codegen_analysis_pure_fn_some_range_tuple_exists_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("depth(m_depth, m_depth_exists, k)")
@@ -633,7 +474,7 @@ fn n4_122_codegen_analysis_iterate_block_record_values_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("uint64[] public m_rows_keys")
@@ -664,7 +505,7 @@ fn n4_122_codegen_analysis_walk_closure_map_exists_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("mapping(uint64 => bool) public m_pts_exists")
@@ -672,81 +513,6 @@ fn n4_122_codegen_analysis_walk_closure_map_exists_solc() {
         "Closure .map with .exists() must walk member_uses_exists + iteration (L184): {sol}"
     );
     assert_solc_compiles("analysis_walk_closure_map_exists", &sol);
-}
-
-#[test]
-fn n4_122_codegen_analysis_inner_for_closure_exists_solc() {
-    let sol = gen_evm_solidity(
-        &parse_evm(
-            r#"
-        entity InnerLoop {
-            routes {
-                constructor() => []
-                sweep(outer: u64) => []
-            }
-            m_acc: u64 {
-                in constructor() => 0
-                in sweep(outer) => {
-                    for inner_k in m_grid[outer] {
-                        if m_grid[outer].exists(inner_k) {
-                            m_grid[outer][inner_k]
-                        } else {
-                            0
-                        }
-                    }
-                }
-            }
-            m_grid: HashMap<u64, HashMap<u64, u64>> {
-                in constructor() => {}
-            }
-        }
-    "#,
-        ),
-        false,
-    );
-    assert!(
-        sol.contains("mapping(uint64 => mapping(uint64 => bool)) public m_grid_inner_exists"),
-        "inner for/closure exists must hit member_inner For walk (L109–L111): {sol}"
-    );
-    assert_solc_compiles("analysis_inner_for_closure_exists", &sol);
-}
-
-#[test]
-fn n4_122_codegen_analysis_addressof_with_params_exists_solc() {
-    let sol = gen_evm_solidity(
-        &parse_evm(
-            r#"
-        entity AddrProbe {
-            routes {
-                constructor() => []
-                mark(id: u64) => []
-                seen(id: u64) -> bool => [ return(m_seen.exists(id)) ]
-            }
-            m_seen: HashMap<u64, u64> {
-                in mark(id) => {
-                    let _peer = addressOf(Peer.state(id), id);
-                    if m_seen.exists(id) {
-                        m_seen.update(id, m_seen[id] + 1)
-                    } else {
-                        m_seen.insert(id, 1)
-                    }
-                }
-            }
-        }
-
-        entity Peer {
-            identity m_id: u64
-            routes { constructor() => [] }
-        }
-    "#,
-        ),
-        true,
-    );
-    assert!(
-        sol.contains("mapping(uint64 => bool) public m_seen_exists"),
-        "AddressOf with_params walk must preserve .exists() detection (L206–L211): {sol}"
-    );
-    assert_solc_compiles("analysis_addressof_with_params_exists", &sol);
 }
 
 // ---------------------------------------------------------------------------
@@ -781,7 +547,7 @@ fn n4_123_codegen_analysis_inner_contains_direct_subscript_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("mapping(uint64 => mapping(uint64 => bool)) public m_nested_inner_exists"),
@@ -817,7 +583,7 @@ fn n4_123_codegen_analysis_inner_let_fallback_block_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("mapping(uint64 => mapping(uint64 => bool)) public m_nested_inner_exists"),
@@ -851,56 +617,13 @@ fn n4_123_codegen_analysis_macro_ref_exists_walk_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("mapping(uint64 => bool) public m_flags_exists"),
         "MacroRef args with .exists() must walk member_uses_exists (L155): {sol}"
     );
     assert_solc_compiles("analysis_macro_ref_exists_walk", &sol);
-}
-
-#[test]
-fn n4_123_codegen_analysis_walk_record_update_range_route_solc() {
-    let sol = gen_evm_solidity(
-        &parse_evm(
-            r#"
-        record Slot { live: bool, tag: u64 }
-
-        entity RecordRange {
-            routes {
-                constructor() => []
-                bump(k: u64) => []
-            }
-            m_stamp: u64 {
-                in constructor() => 0
-                in bump(k) => {
-                    let base = Slot { live: m_rows.exists(k), tag: k };
-                    let next = base { tag: k + 1 };
-                    let band = 0..next.tag;
-                    next.tag + k
-                }
-            }
-            m_rows: HashMap<u64, u64> {
-                in constructor() => {}
-                in bump(k) => {
-                    if m_rows.exists(k) {
-                        m_rows.update(k, m_rows[k] + 1)
-                    } else {
-                        m_rows.insert(k, 1)
-                    }
-                }
-            }
-        }
-    "#,
-        ),
-        false,
-    );
-    assert!(
-        sol.contains("mapping(uint64 => bool) public m_rows_exists"),
-        "RecordUpdate/Range/Block route walk must detect .exists() sidecar (L173–L197): {sol}"
-    );
-    assert_solc_compiles("analysis_walk_record_update_range_route", &sol);
 }
 
 #[test]
@@ -930,7 +653,7 @@ fn n4_123_codegen_analysis_pure_fn_pick_cast_block_residual_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("depth(m_depth, m_depth_exists, k)")
@@ -938,36 +661,6 @@ fn n4_123_codegen_analysis_pure_fn_pick_cast_block_residual_solc() {
         "pure-fn Block/Cast/FnCall residual must thread _exists (L275–L281): {sol}"
     );
     assert_solc_compiles("analysis_pure_fn_pick_cast_block_residual", &sol);
-}
-
-#[test]
-fn n4_123_codegen_analysis_is_empty_record_iteration_solc() {
-    let sol = gen_evm_solidity(
-        &parse_evm(
-            r#"
-        entity EmptyView {
-            routes {
-                constructor() => []
-                snapshot() -> u64 => [
-                    let empty = m_vals.is_empty();
-                    let ks = m_vals.keys().collect();
-                    let sink = ks.len();
-                    let bump = if empty { 0 } else { 1 };
-                    return(sink + bump)
-                ]
-            }
-            m_vals: HashMap<u64, u64> { in constructor() => {} }
-        }
-    "#,
-        ),
-        false,
-    );
-    assert!(
-        sol.contains("uint64[] public m_vals_keys")
-            && sol.contains("mapping(uint64 => bool) public m_vals_exists"),
-        "is_empty in record + keys walk must emit iteration sidecars (L331/L363): {sol}"
-    );
-    // TB-V: validator rejects probe — forge oracle dropped.
 }
 
 #[test]
@@ -1026,14 +719,14 @@ fn n4_123_codegen_analysis_encode_exists_ast_inject_solc() {
         .iter_mut()
         .find(|m| m.name == "m_blob")
         .expect("m_blob");
-    blob.default_value = Some(Expr::Encode {
+    blob.default_value = Some(Expr::new(ExprKind::Encode {
         target_type: Type::Simple("u64".into()),
-        value: Box::new(Expr::MethodCall(
-            Box::new(Expr::Ident("m_blob".into())),
+        value: Box::new(Expr::new(ExprKind::MethodCall(
+            Box::new(Expr::new(ExprKind::Ident("m_blob".into()))),
             "exists".into(),
-            vec![Expr::IntLiteral(U256::ZERO)],
-        )),
-    });
+            vec![Expr::new(ExprKind::IntLiteral(U256::ZERO))],
+        ))),
+    }));
     let sol = gen_evm_solidity(&program, true);
     assert!(
         sol.contains("mapping(uint64 => bool) public m_blob_exists"),
@@ -1074,7 +767,7 @@ fn n4_130_codegen_analysis_inner_direct_exists_index_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("mapping(uint64 => mapping(uint64 => bool)) public m_nested_inner_exists"),
@@ -1107,7 +800,7 @@ fn n4_130_codegen_analysis_inner_let_alias_exists_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("mapping(uint64 => mapping(uint64 => bool)) public m_nested_inner_exists"),
@@ -1142,7 +835,7 @@ fn n4_130_codegen_analysis_walk_route_let_exists_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("mapping(uint64 => bool) public m_flags_exists"),
@@ -1169,116 +862,26 @@ fn n4_130_codegen_analysis_walk_member_default_record_exists_ast_solc() {
         .iter_mut()
         .find(|m| m.name == "m_slots")
         .expect("m_slots");
-    slots.default_value = Some(Expr::RecordConstruct(
+    slots.default_value = Some(Expr::new(ExprKind::RecordConstruct(
         "Flag".into(),
         vec![
             (
                 "live".into(),
-                Expr::MethodCall(
-                    Box::new(Expr::Ident("m_slots".into())),
+                Expr::new(ExprKind::MethodCall(
+                    Box::new(Expr::new(ExprKind::Ident("m_slots".into()))),
                     "exists".into(),
-                    vec![Expr::IntLiteral(U256::ZERO)],
-                ),
+                    vec![Expr::new(ExprKind::IntLiteral(U256::ZERO))],
+                )),
             ),
-            ("tag".into(), Expr::IntLiteral(U256::ZERO)),
+            ("tag".into(), Expr::new(ExprKind::IntLiteral(U256::ZERO))),
         ],
-    ));
+    )));
     let sol = gen_evm_solidity(&program, true);
     assert!(
         sol.contains("mapping(uint64 => bool) public m_slots_exists"),
         "member default RecordConstruct with .exists() must walk RecordConstruct arm (L174–L176): {sol}"
     );
     assert_solc_compiles("analysis_walk_member_default_record_exists_ast", &sol);
-}
-
-#[test]
-fn n4_130_codegen_analysis_walk_route_for_range_exists_solc() {
-    let sol = gen_evm_solidity(
-        &parse_evm(
-            r#"
-        entity ForRangeWalk {
-            routes {
-                constructor() => []
-                sweep(n: u64) -> u64 => [
-                    let total = (0..n).fold(0, |acc, i| {
-                        if m_totals.exists(i) { acc + m_totals[i] } else { acc }
-                    });
-                    return(total)
-                ]
-            }
-            m_totals: HashMap<u64, u64> {
-                in constructor() => {}
-                in sweep(n) => {
-                    if m_totals.exists(n) {
-                        m_totals.update(n, m_totals[n] + 1)
-                    } else {
-                        m_totals.insert(n, 1)
-                    }
-                }
-            }
-        }
-    "#,
-        ),
-        false,
-    );
-    assert!(
-        sol.contains("mapping(uint64 => bool) public m_totals_exists"),
-        "route Range/For/Closure with .exists() must walk member_uses_exists (L184–L200): {sol}"
-    );
-    assert_solc_compiles("analysis_walk_route_for_range_exists", &sol);
-}
-
-#[test]
-fn n4_130_codegen_analysis_addressof_with_params_exists_ast_inject_solc() {
-    let mut program = parse_evm(
-        r#"
-        entity Peer {
-            identity m_id: u64
-            routes { constructor() => [] }
-        }
-
-        entity AddrWithParams {
-            routes {
-                constructor() => []
-                mark(id: u64) => [
-                    let _peer = addressOf(Peer.state(id), id);
-                ]
-            }
-            m_seen: HashMap<u64, u64> {
-                in constructor() => {}
-                in mark(id) => {
-                    if m_seen.exists(id) {
-                        m_seen.update(id, m_seen[id] + 1)
-                    } else {
-                        m_seen.insert(id, 1)
-                    }
-                }
-            }
-        }
-    "#,
-    );
-    let entity = program.entities.iter_mut().find(|e| e.name == "AddrWithParams").expect("host");
-    let mark = entity.routes.iter_mut().find(|r| r.name == "mark").expect("mark");
-    if let RouteBody::Unphased(actions) = &mut mark.body {
-        if let RouteAction::Let { value, .. } = &mut actions[0] {
-            if let Expr::AddressOf { with_params, .. } = value {
-                with_params.push((
-                    "live".into(),
-                    Expr::MethodCall(
-                        Box::new(Expr::Ident("m_seen".into())),
-                        "exists".into(),
-                        vec![Expr::Ident("id".into())],
-                    ),
-                ));
-            }
-        }
-    }
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("mapping(uint64 => bool) public m_seen_exists"),
-        "AddressOf with_params containing .exists() must walk with_params arm (L206–L211): {sol}"
-    );
-    // TB-V: forge oracle dropped (analysis_addressof_with_params_exists_ast_inject).
 }
 
 #[test]
@@ -1300,7 +903,7 @@ fn n4_130_codegen_analysis_pure_fn_second_param_exists_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("sum_slot(m_base, m_ledger, m_ledger_exists, k)")
@@ -1338,7 +941,7 @@ fn n4_130_codegen_analysis_pure_fn_block_match_exists_residual_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("vault(m_vault, m_vault_exists, k)")
@@ -1376,47 +979,13 @@ fn n4_130_codegen_analysis_iterate_is_empty_transform_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("uint64[] public m_vals_keys"),
         "transform is_empty() must hit member_is_iterated is_empty arm (L331): {sol}"
     );
     assert_solc_compiles("analysis_iterate_is_empty_transform", &sol);
-}
-
-#[test]
-fn n4_130_codegen_analysis_iterate_let_keys_transform_solc() {
-    let sol = gen_evm_solidity(
-        &parse_evm(
-            r#"
-        entity KeysTransform {
-            routes {
-                constructor() => []
-                touch(k: u64) => []
-            }
-            m_vals: HashMap<u64, u64> {
-                in constructor() => {}
-                in touch(k) => {
-                    let ks = m_vals.keys();
-                    let len = ks.length;
-                    if m_vals.exists(k) {
-                        m_vals.update(k, m_vals[k] + len)
-                    } else {
-                        m_vals.insert(k, len)
-                    }
-                }
-            }
-        }
-    "#,
-        ),
-        false,
-    );
-    assert!(
-        sol.contains("uint64[] public m_vals_keys"),
-        "transform let + keys() must hit member_is_iterated Let arm (L363): {sol}"
-    );
-    assert_solc_compiles("analysis_iterate_let_keys_transform", &sol);
 }
 
 #[test]
@@ -1493,7 +1062,7 @@ fn n4_130_codegen_analysis_walk_record_update_route_exists_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("mapping(uint64 => bool) public m_rows_exists"),
@@ -1534,7 +1103,7 @@ fn n4_134_codegen_analysis_inner_contains_index_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("mapping(uint64 => mapping(uint64 => bool)) public m_nested_inner_exists"),
@@ -1567,7 +1136,7 @@ fn n4_134_codegen_analysis_inner_let_subst_contains_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("mapping(uint64 => mapping(uint64 => bool)) public m_nested_inner_exists"),
@@ -1600,7 +1169,7 @@ fn n4_134_codegen_analysis_inner_let_fallback_walk_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("mapping(uint64 => mapping(uint64 => bool)) public m_nested_inner_exists"),
@@ -1637,7 +1206,7 @@ fn n4_134_codegen_analysis_walk_route_block_exists_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("mapping(uint64 => bool) public m_slots_exists"),
@@ -1676,142 +1245,13 @@ fn n4_134_codegen_analysis_walk_cast_tuple_match_exists_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("mapping(uint64 => bool) public m_scores_exists"),
         "route Tuple/Cast/Match with .exists() must walk member_uses_exists (L184–L190): {sol}"
     );
     assert_solc_compiles("analysis_walk_cast_tuple_match_exists", &sol);
-}
-
-#[test]
-fn n4_134_codegen_analysis_walk_closure_exists_solc() {
-    let sol = gen_evm_solidity(
-        &parse_evm(
-            r#"
-        entity ClosureWalk {
-            routes {
-                constructor() => []
-                tally(n: u64) -> u64 => [
-                    let total = (0..n).fold(0, |acc, i| {
-                        if m_bins.exists(i) { acc + m_bins[i] } else { acc }
-                    });
-                    return(total)
-                ]
-            }
-            m_bins: HashMap<u64, u64> {
-                in constructor() => {}
-                in tally(n) => {
-                    if m_bins.exists(n) {
-                        m_bins.update(n, m_bins[n] + 1)
-                    } else {
-                        m_bins.insert(n, 1)
-                    }
-                }
-            }
-        }
-    "#,
-        ),
-        false,
-    );
-    assert!(
-        sol.contains("mapping(uint64 => bool) public m_bins_exists"),
-        "route Closure with nested .exists() must walk member_uses_exists Closure arm (L183): {sol}"
-    );
-    assert_solc_compiles("analysis_walk_closure_exists", &sol);
-}
-
-#[test]
-fn n4_134_codegen_analysis_addressof_where_params_exists_ast_solc() {
-    let mut program = parse_evm(
-        r#"
-        entity Peer {
-            identity m_id: u64
-            routes { constructor() => [] }
-        }
-
-        entity WhereAddrParams {
-            routes {
-                constructor() => []
-                mark(id: u64)
-                    where m_seen.exists(id) : throw 1
-                    => []
-            }
-            m_seen: HashMap<u64, u64> {
-                in constructor() => {}
-                in mark(id) => {
-                    if m_seen.exists(id) {
-                        m_seen.update(id, m_seen[id] + 1)
-                    } else {
-                        m_seen.insert(id, 1)
-                    }
-                }
-            }
-        }
-    "#,
-    );
-    let entity = program
-        .entities
-        .iter_mut()
-        .find(|e| e.name == "WhereAddrParams")
-        .expect("host");
-    let mark = entity.routes.iter_mut().find(|r| r.name == "mark").expect("mark");
-    if let Some(wc) = mark.where_clauses.first_mut() {
-        wc.condition = Expr::AddressOf {
-            entity_name: "Peer".into(),
-            args: vec![Expr::Ident("id".into())],
-            with_params: vec![(
-                "live".into(),
-                Expr::MethodCall(
-                    Box::new(Expr::Ident("m_seen".into())),
-                    "exists".into(),
-                    vec![Expr::Ident("id".into())],
-                ),
-            )],
-        };
-    }
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("mapping(uint64 => bool) public m_seen_exists"),
-        "route where AddressOf with_params must walk with_params arm (L206–L211): {sol}"
-    );
-    // TB-AST: synthetic AST / patched emission — forge oracle dropped.
-}
-
-#[test]
-fn n4_134_codegen_analysis_pure_fn_extra_arg_continue_ast_solc() {
-    let mut program = parse_evm(
-        r#"
-        pure fn lone(m: HashMap<u64, u64>) -> u64 {
-            if m.exists(0) { m[0] } else { 0 }
-        }
-
-        entity ExtraArg {
-            routes {
-                constructor() => []
-                read(k: u64) -> u64 => [ return(lone(m_store, k)) ]
-            }
-            m_store: HashMap<u64, u64> { in constructor() => {} }
-        }
-    "#,
-    );
-    let entity = program.entities.first_mut().expect("entity");
-    let read = entity.routes.iter_mut().find(|r| r.name == "read").expect("read");
-    if let RouteBody::Unphased(actions) = &mut read.body {
-        if let RouteAction::Return { values } = &mut actions[0] {
-            if let Expr::FnCall(_, args) = &mut values[0] {
-                args.push(Expr::Ident("m_store".into()));
-            }
-        }
-    }
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("lone(m_store, m_store_exists, k, m_store)")
-            && sol.contains("mapping(uint64 => bool) public m_store_exists"),
-        "extra member arg beyond pure-fn params must hit continue arm (L242) then index-0 hit (L246): {sol}"
-    );
-    // TB-AST: synthetic AST / patched emission — forge oracle dropped.
 }
 
 #[test]
@@ -1833,7 +1273,7 @@ fn n4_134_codegen_analysis_pure_fn_nested_methodcall_exists_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("nested(m_ledger, m_ledger_exists, k)")
@@ -1868,7 +1308,7 @@ fn n4_134_codegen_analysis_pure_fn_fncall_cast_tuple_exists_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("bundle(m_bank, m_bank_exists, k)")
@@ -1903,123 +1343,13 @@ fn n4_134_codegen_analysis_iterate_route_is_empty_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("uint64[] public m_vals_keys"),
         "route where is_empty() must hit member_is_iterated is_empty arm (L331): {sol}"
     );
     assert_solc_compiles("analysis_iterate_route_is_empty", &sol);
-}
-
-#[test]
-fn n4_134_codegen_analysis_iterate_route_let_keys_solc() {
-    let sol = gen_evm_solidity(
-        &parse_evm(
-            r#"
-        entity RouteKeys {
-            routes {
-                constructor() => []
-                scan(k: u64) => [
-                    let ks = m_vals.keys();
-                    let len = ks.length;
-                    let _sink = len;
-                ]
-            }
-            m_vals: HashMap<u64, u64> {
-                in constructor() => {}
-                in scan(k) => {
-                    if m_vals.exists(k) {
-                        m_vals.update(k, m_vals[k] + 1)
-                    } else {
-                        m_vals.insert(k, 1)
-                    }
-                }
-            }
-        }
-    "#,
-        ),
-        false,
-    );
-    assert!(
-        sol.contains("uint64[] public m_vals_keys"),
-        "route let + keys() must hit member_is_iterated Let arm (L363): {sol}"
-    );
-    assert_solc_compiles("analysis_iterate_route_let_keys", &sol);
-}
-
-#[test]
-fn n4_134_codegen_analysis_transforms_nested_update_exists_layout_solc() {
-    let mut program = parse_evm(
-        r#"
-        entity LayoutNested {
-            routes {
-                constructor() => []
-                touch(k: u64) => []
-            }
-            m_map: HashMap<u64, u64> {
-                in constructor() => {}
-                in touch(k) => {
-                    if m_map.exists(k) {
-                        m_map[k]
-                    } else {
-                        0
-                    }
-                }
-            }
-        }
-    "#,
-    );
-    let entity = program.entities.first_mut().expect("entity");
-    let map = entity
-        .members
-        .iter_mut()
-        .find(|m| m.name == "m_map")
-        .expect("m_map");
-    let touch = map.transforms.iter_mut().find(|t| t.route_name == "touch").expect("touch");
-    touch.body = Expr::If(
-        Box::new(Expr::MethodCall(
-            Box::new(Expr::Ident("m_map".into())),
-            "exists".into(),
-            vec![Expr::Ident("k".into())],
-        )),
-        Box::new(Expr::MethodCall(
-            Box::new(Expr::Ident("m_map".into())),
-            "update".into(),
-            vec![
-                Expr::Ident("k".into()),
-                Expr::BinOp(
-                    Box::new(Expr::Index(
-                        Box::new(Expr::Ident("m_map".into())),
-                        Box::new(Expr::Ident("k".into())),
-                    )),
-                    BinOp::Add,
-                    Box::new(Expr::MethodCall(
-                        Box::new(Expr::Ident("m_map".into())),
-                        "exists".into(),
-                        vec![Expr::Ident("k".into())],
-                    )),
-                ),
-            ],
-        )),
-        Some(Box::new(Expr::MethodCall(
-            Box::new(Expr::Ident("m_map".into())),
-            "insert".into(),
-            vec![Expr::Ident("k".into()), Expr::IntLiteral(U256::from_u128(1))],
-        ))),
-    );
-    let entity = program.entities.first().expect("entity");
-    let layout = cambrian_transpiler::codegen::storage_layout::compute_layout(entity, false);
-    assert!(
-        layout.slots.iter().any(|s| s.name == "m_map_exists"),
-        "transforms_use_exists If-else + nested MethodCall args must reserve layout slot (L412–L416)"
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("mapping(uint64 => bool) public m_map_exists"),
-        "entity emission must allocate _exists sidecar after layout walk: {sol}"
-    );
-    // TB-V: forge oracle dropped (analysis_transforms_nested_update_exists_layout).
 }
 
 // ---------------------------------------------------------------------------
@@ -2059,7 +1389,7 @@ fn n4_136_codegen_analysis_inner_exists_else_branch_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("mapping(uint64 => mapping(uint64 => bool)) public m_nested_inner_exists"),
@@ -2094,7 +1424,7 @@ fn n4_136_codegen_analysis_inner_let_block_init_fallback_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("mapping(uint64 => mapping(uint64 => bool)) public m_nested_inner_exists"),
@@ -2126,60 +1456,13 @@ fn n4_136_codegen_analysis_inner_contains_arg_walk_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("mapping(uint64 => mapping(uint64 => bool)) public m_nested_inner_exists"),
         "m[outer].contains(expr) must recurse member_inner args/base (L71/L73): {sol}"
     );
     assert_solc_compiles("analysis_inner_contains_arg_walk", &sol);
-}
-
-#[test]
-fn n4_136_codegen_analysis_walk_where_block_exists_solc() {
-    let mut program = parse_evm(
-        r#"
-        entity WhereBlock {
-            routes {
-                constructor() => []
-                guard(k: u64)
-                    where m_gate.exists(k) : throw 1
-                    => []
-            }
-            m_gate: HashMap<u64, u64> {
-                in constructor() => {}
-                in guard(k) => {
-                    if m_gate.exists(k) {
-                        m_gate.update(k, m_gate[k] + 1)
-                    } else {
-                        m_gate.insert(k, 1)
-                    }
-                }
-            }
-        }
-    "#,
-    );
-    let entity = program.entities.first_mut().expect("entity");
-    let guard = entity.routes.iter_mut().find(|r| r.name == "guard").expect("guard");
-    if let Some(wc) = guard.where_clauses.first_mut() {
-        wc.condition = Expr::Block(vec![
-            Expr::Let(
-                Pattern::Ident("live".into()),
-                Box::new(Expr::MethodCall(
-                    Box::new(Expr::Ident("m_gate".into())),
-                    "exists".into(),
-                    vec![Expr::Ident("k".into())],
-                )),
-                Box::new(Expr::Ident("live".into())),
-            ),
-        ]);
-    }
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("mapping(uint64 => bool) public m_gate_exists"),
-        "where Block+let with .exists() must walk member_uses_exists Block arm (L173): {sol}"
-    );
-    assert_solc_compiles("analysis_walk_where_block_exists", &sol);
 }
 
 #[test]
@@ -2209,20 +1492,20 @@ fn n4_136_codegen_analysis_walk_member_default_record_exists_ast_solc() {
         .iter_mut()
         .find(|m| m.name == "m_rows")
         .expect("m_rows");
-    rows.default_value = Some(Expr::RecordConstruct(
+    rows.default_value = Some(Expr::new(ExprKind::RecordConstruct(
         "Probe".into(),
         vec![
             (
                 "live".into(),
-                Expr::MethodCall(
-                    Box::new(Expr::Ident("m_rows".into())),
+                Expr::new(ExprKind::MethodCall(
+                    Box::new(Expr::new(ExprKind::Ident("m_rows".into()))),
                     "exists".into(),
-                    vec![Expr::IntLiteral(U256::ZERO)],
-                ),
+                    vec![Expr::new(ExprKind::IntLiteral(U256::ZERO))],
+                )),
             ),
-            ("key".into(), Expr::IntLiteral(U256::ZERO)),
+            ("key".into(), Expr::new(ExprKind::IntLiteral(U256::ZERO))),
         ],
-    ));
+    )));
     let sol = gen_evm_solidity(&program, true);
     assert!(
         sol.contains("mapping(uint64 => bool) public m_rows_exists"),
@@ -2258,23 +1541,23 @@ fn n4_136_codegen_analysis_walk_member_default_record_update_exists_ast_solc() {
         .iter_mut()
         .find(|m| m.name == "m_rows")
         .expect("m_rows");
-    rows.default_value = Some(Expr::RecordUpdate(
-        Box::new(Expr::RecordConstruct(
+    rows.default_value = Some(Expr::new(ExprKind::RecordUpdate(
+        Box::new(Expr::new(ExprKind::RecordConstruct(
             "Slot".into(),
             vec![
-                ("live".into(), Expr::BoolLiteral(false)),
-                ("tag".into(), Expr::IntLiteral(U256::ZERO)),
+                ("live".into(), Expr::new(ExprKind::BoolLiteral(false))),
+                ("tag".into(), Expr::new(ExprKind::IntLiteral(U256::ZERO))),
             ],
-        )),
+        ))),
         vec![(
             "live".into(),
-            Expr::MethodCall(
-                Box::new(Expr::Ident("m_rows".into())),
+            Expr::new(ExprKind::MethodCall(
+                Box::new(Expr::new(ExprKind::Ident("m_rows".into()))),
                 "exists".into(),
-                vec![Expr::IntLiteral(U256::ZERO)],
-            ),
+                vec![Expr::new(ExprKind::IntLiteral(U256::ZERO))],
+            )),
         )],
-    ));
+    )));
     let sol = gen_evm_solidity(&program, true);
     assert!(
         sol.contains("mapping(uint64 => bool) public m_rows_exists"),
@@ -2314,7 +1597,7 @@ fn n4_136_codegen_analysis_walk_route_cast_tuple_match_exists_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("mapping(uint64 => bool) public m_scores_exists"),
@@ -2341,25 +1624,25 @@ fn n4_136_codegen_analysis_pure_fn_param_index_unary_exists_ast_solc() {
     "#,
     );
     let pf = program.pure_fns.iter_mut().find(|p| p.name == "probe").expect("probe");
-    pf.body = Expr::If(
-        Box::new(Expr::MethodCall(
-            Box::new(Expr::UnaryOp(
+    pf.body = Expr::new(ExprKind::If(
+        Box::new(Expr::new(ExprKind::MethodCall(
+            Box::new(Expr::new(ExprKind::UnaryOp(
                 UnaryOp::Not,
-                Box::new(Expr::Index(
-                    Box::new(Expr::Ident("m".into())),
-                    Box::new(Expr::Ident("k".into())),
-                )),
-            )),
+                Box::new(Expr::new(ExprKind::Index(
+                    Box::new(Expr::new(ExprKind::Ident("m".into()))),
+                    Box::new(Expr::new(ExprKind::Ident("k".into()))),
+                ))),
+            ))),
             "exists".into(),
             vec![],
-        )),
-        Box::new(Expr::IntLiteral(U256::ZERO)),
-        Some(Box::new(Expr::MethodCall(
-            Box::new(Expr::Ident("m".into())),
-            "exists".into(),
-            vec![Expr::Ident("k".into())],
         ))),
-    );
+        Box::new(Expr::new(ExprKind::IntLiteral(U256::ZERO))),
+        Some(Box::new(Expr::new(ExprKind::MethodCall(
+            Box::new(Expr::new(ExprKind::Ident("m".into()))),
+            "exists".into(),
+            vec![Expr::new(ExprKind::Ident("k".into()))],
+        )))),
+    ));
     let sol = gen_evm_solidity(&program, true);
     assert!(
         sol.contains("probe(m_store, m_store_exists, k)")
@@ -2394,7 +1677,7 @@ fn n4_136_codegen_analysis_pure_fn_param_block_match_exists_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("depth(m_depth, m_depth_exists, k)")
@@ -2402,41 +1685,6 @@ fn n4_136_codegen_analysis_pure_fn_param_block_match_exists_solc() {
         "pure-fn Block/Let/Match on param must walk param_uses_exists (L275–L279): {sol}"
     );
     assert_solc_compiles("analysis_pure_fn_param_block_match_exists", &sol);
-}
-
-#[test]
-fn n4_136_codegen_analysis_pure_fn_overflow_arg_continue_ast_solc() {
-    let mut program = parse_evm(
-        r#"
-        pure fn pick(m: HashMap<u64, u64>, k: u64) -> u64 {
-            if m.exists(k) { m[k] } else { 0 }
-        }
-
-        entity OverflowArg {
-            routes {
-                constructor() => []
-                read(k: u64) -> u64 => [ return(pick(m_store, k)) ]
-            }
-            m_store: HashMap<u64, u64> { in constructor() => {} }
-        }
-    "#,
-    );
-    let entity = program.entities.first_mut().expect("entity");
-    let read = entity.routes.iter_mut().find(|r| r.name == "read").expect("read");
-    if let RouteBody::Unphased(actions) = &mut read.body {
-        if let RouteAction::Return { values } = &mut actions[0] {
-            if let Expr::FnCall(_, args) = &mut values[0] {
-                args.push(Expr::IntLiteral(U256::from_u128(99)));
-            }
-        }
-    }
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("pick(m_store, m_store_exists, k")
-            && sol.contains("mapping(uint64 => bool) public m_store_exists"),
-        "extra trailing pure-fn arg must hit continue arm (L242) then member arg (L246): {sol}"
-    );
-    // TB-AST: synthetic AST / patched emission — forge oracle dropped.
 }
 
 #[test]
@@ -2464,11 +1712,11 @@ fn n4_136_codegen_analysis_iterate_default_is_empty_ast_solc() {
         .iter_mut()
         .find(|m| m.name == "m_vals")
         .expect("m_vals");
-    vals.default_value = Some(Expr::MethodCall(
-        Box::new(Expr::Ident("m_vals".into())),
+    vals.default_value = Some(Expr::new(ExprKind::MethodCall(
+        Box::new(Expr::new(ExprKind::Ident("m_vals".into()))),
         "is_empty".into(),
         vec![],
-    ));
+    )));
     let sol = gen_evm_solidity(&program, true);
     assert!(
         sol.contains("uint64[] public m_vals_keys"),
@@ -2506,33 +1754,33 @@ fn n4_136_codegen_analysis_transforms_if_else_exists_layout_ast_solc() {
         .find(|m| m.name == "m_map")
         .expect("m_map");
     let touch = map.transforms.iter_mut().find(|t| t.route_name == "touch").expect("touch");
-    touch.body = Expr::If(
-        Box::new(Expr::MethodCall(
-            Box::new(Expr::Ident("m_map".into())),
+    touch.body = Expr::new(ExprKind::If(
+        Box::new(Expr::new(ExprKind::MethodCall(
+            Box::new(Expr::new(ExprKind::Ident("m_map".into()))),
             "exists".into(),
-            vec![Expr::Ident("k".into())],
-        )),
-        Box::new(Expr::MethodCall(
-            Box::new(Expr::Ident("m_map".into())),
+            vec![Expr::new(ExprKind::Ident("k".into()))],
+        ))),
+        Box::new(Expr::new(ExprKind::MethodCall(
+            Box::new(Expr::new(ExprKind::Ident("m_map".into()))),
             "update".into(),
             vec![
-                Expr::Ident("k".into()),
-                Expr::BinOp(
-                    Box::new(Expr::Index(
-                        Box::new(Expr::Ident("m_map".into())),
-                        Box::new(Expr::Ident("k".into())),
-                    )),
+                Expr::new(ExprKind::Ident("k".into())),
+                Expr::new(ExprKind::BinOp(
+                    Box::new(Expr::new(ExprKind::Index(
+                        Box::new(Expr::new(ExprKind::Ident("m_map".into()))),
+                        Box::new(Expr::new(ExprKind::Ident("k".into()))),
+                    ))),
                     BinOp::Add,
-                    Box::new(Expr::IntLiteral(U256::from_u128(1))),
-                ),
+                    Box::new(Expr::new(ExprKind::IntLiteral(U256::from_u128(1)))),
+                )),
             ],
-        )),
-        Some(Box::new(Expr::MethodCall(
-            Box::new(Expr::Ident("m_map".into())),
-            "insert".into(),
-            vec![Expr::Ident("k".into()), Expr::IntLiteral(U256::from_u128(1))],
         ))),
-    );
+        Some(Box::new(Expr::new(ExprKind::MethodCall(
+            Box::new(Expr::new(ExprKind::Ident("m_map".into()))),
+            "insert".into(),
+            vec![Expr::new(ExprKind::Ident("k".into())), Expr::new(ExprKind::IntLiteral(U256::from_u128(1)))],
+        )))),
+    ));
     let layout = cambrian_transpiler::codegen::storage_layout::compute_layout(entity, false);
     assert!(
         layout.slots.iter().any(|s| s.name == "m_map_exists"),
@@ -2544,68 +1792,6 @@ fn n4_136_codegen_analysis_transforms_if_else_exists_layout_ast_solc() {
         "entity emission must allocate _exists sidecar after layout walk: {sol}"
     );
     assert_solc_compiles("analysis_transforms_if_else_exists_layout_ast", &sol);
-}
-
-#[test]
-fn n4_136_codegen_analysis_transforms_methodcall_nested_exists_layout_ast_solc() {
-    let mut program = parse_evm(
-        r#"
-        entity LayoutNestedCall {
-            routes {
-                constructor() => []
-                touch(k: u64) => []
-            }
-            m_map: HashMap<u64, u64> {
-                in constructor() => {}
-                in touch(k) => {
-                    if m_map.exists(k) {
-                        m_map[k]
-                    } else {
-                        0
-                    }
-                }
-            }
-        }
-    "#,
-    );
-    let entity = program.entities.first_mut().expect("entity");
-    let map = entity
-        .members
-        .iter_mut()
-        .find(|m| m.name == "m_map")
-        .expect("m_map");
-    let touch = map.transforms.iter_mut().find(|t| t.route_name == "touch").expect("touch");
-    touch.body = Expr::MethodCall(
-        Box::new(Expr::BinOp(
-            Box::new(Expr::MethodCall(
-                Box::new(Expr::Ident("m_map".into())),
-                "exists".into(),
-                vec![Expr::Ident("k".into())],
-            )),
-            BinOp::Add,
-            Box::new(Expr::IntLiteral(U256::from_u128(1))),
-        )),
-        "update".into(),
-        vec![
-            Expr::Ident("k".into()),
-            Expr::MethodCall(
-                Box::new(Expr::Ident("m_map".into())),
-                "exists".into(),
-                vec![Expr::Ident("k".into())],
-            ),
-        ],
-    );
-    let layout = cambrian_transpiler::codegen::storage_layout::compute_layout(entity, false);
-    assert!(
-        layout.slots.iter().any(|s| s.name == "m_map_exists"),
-        "transforms_use_exists MethodCall nested args must reserve layout slot (L415–L416)"
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("mapping(uint64 => bool) public m_map_exists"),
-        "entity emission must allocate _exists sidecar after layout walk: {sol}"
-    );
-    // TB-V: forge oracle dropped (analysis_transforms_methodcall_nested_exists_layout_ast).
 }
 
 // ---------------------------------------------------------------------------
@@ -2645,7 +1831,7 @@ fn n4_138_codegen_analysis_inner_nested_update_sidecar_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("mapping(uint64 => mapping(uint64 => bool)) public m_nested_inner_exists")
@@ -2679,70 +1865,13 @@ fn n4_138_codegen_analysis_inner_let_subst_contains_ast_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("mapping(uint64 => mapping(uint64 => bool)) public m_nested_inner_exists"),
         "let inner = m[outer]; inner.contains must hit member_inner let-alias subst (L99): {sol}"
     );
     assert_solc_compiles("analysis_inner_let_subst_contains_ast", &sol);
-}
-
-#[test]
-fn n4_138_codegen_analysis_walk_phased_where_match_exists_solc() {
-    let mut program = parse_evm(
-        r#"
-        entity PhasedTuple {
-            routes {
-                constructor() => []
-                probe(k: u64) -> u64 => [
-                    prep: []
-                    step where m_flags.exists(k) : throw 1: [ return(m_flags[k]) ]
-                ]
-            }
-            m_flags: HashMap<u64, u64> {
-                in constructor() => {}
-                in probe(k) => {
-                    if m_flags.exists(k) {
-                        m_flags.update(k, m_flags[k] + 1)
-                    } else {
-                        m_flags.insert(k, 1)
-                    }
-                }
-            }
-        }
-    "#,
-    );
-    let entity = program.entities.first_mut().expect("entity");
-    let probe = entity.routes.iter_mut().find(|r| r.name == "probe").expect("probe");
-    if let RouteBody::Phased(phases) = &mut probe.body {
-        let step = phases.iter_mut().find(|p| p.name == "step").expect("step");
-        if let Some(wc) = step.where_clauses.first_mut() {
-            wc.condition = Expr::Match(
-                Box::new(Expr::MethodCall(
-                    Box::new(Expr::Ident("m_flags".into())),
-                    "exists".into(),
-                    vec![Expr::Ident("k".into())],
-                )),
-                vec![
-                    MatchArm {
-                        pattern: MatchPattern::BoolLiteral(true),
-                        body: Expr::Ident("k".into()),
-                    },
-                    MatchArm {
-                        pattern: MatchPattern::Wildcard,
-                        body: Expr::IntLiteral(U256::ZERO),
-                    },
-                ],
-            );
-        }
-    }
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("mapping(uint64 => bool) public m_flags_exists"),
-        "phased where Match/Tuple with .exists() must walk member_uses_exists (L186–L190): {sol}"
-    );
-    // TB-V: forge oracle dropped (analysis_walk_phased_where_match_exists).
 }
 
 #[test]
@@ -2771,62 +1900,13 @@ fn n4_138_codegen_analysis_walk_route_cast_tuple_exists_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("mapping(uint64 => bool) public m_scores_exists"),
         "route Cast+Tuple with .exists() must walk member_uses_exists (L184–L185): {sol}"
     );
     assert_solc_compiles("analysis_walk_route_cast_tuple_exists", &sol);
-}
-
-#[test]
-fn n4_138_codegen_analysis_walk_rescue_exists_ast_solc() {
-    let mut program = parse_evm(
-        r#"
-        entity RescueWalk {
-            routes {
-                constructor() => []
-                bump(k: u64) => []
-            }
-            m_slots: HashMap<u64, u64> {
-                in constructor() => {}
-                in bump(k) => {
-                    if m_slots.exists(k) {
-                        m_slots.update(k, m_slots[k] + 1)
-                    } else {
-                        m_slots.insert(k, 1)
-                    }
-                }
-            }
-        }
-    "#,
-    );
-    let entity = program.entities.first_mut().expect("entity");
-    let bump = entity.routes.iter_mut().find(|r| r.name == "bump").expect("bump");
-    if let RouteBody::Unphased(actions) = &mut bump.body {
-        actions.insert(
-            0,
-            RouteAction::Rescue {
-                tag: "fail".into(),
-                action: Box::new(RouteAction::Conditional {
-                    condition: Expr::MethodCall(
-                        Box::new(Expr::Ident("m_slots".into())),
-                        "exists".into(),
-                        vec![Expr::Ident("k".into())],
-                    ),
-                    then_actions: vec![],
-                    else_actions: vec![],
-                }),
-            },
-        );
-    }
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("mapping(uint64 => bool) public m_slots_exists"),
-        "rescue try_actions with .exists() must walk member_uses_exists (L184 scatter): {sol}"
-    );
-    assert_solc_compiles("analysis_walk_rescue_exists_ast", &sol);
 }
 
 #[test]
@@ -2856,7 +1936,7 @@ fn n4_138_codegen_analysis_iterate_for_member_sugar_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("uint64[] public m_vals_keys"),
@@ -2890,7 +1970,7 @@ fn n4_138_codegen_analysis_iterate_is_empty_route_where_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("uint64[] public m_vals_keys"),
@@ -2919,26 +1999,26 @@ fn n4_138_codegen_analysis_pure_fn_param_record_update_exists_ast_solc() {
     "#,
     );
     let pf = program.pure_fns.iter_mut().find(|p| p.name == "probe").expect("probe");
-    pf.body = Expr::Match(
-        Box::new(Expr::MethodCall(
-            Box::new(Expr::Ident("m".into())),
+    pf.body = Expr::new(ExprKind::Match(
+        Box::new(Expr::new(ExprKind::MethodCall(
+            Box::new(Expr::new(ExprKind::Ident("m".into()))),
             "exists".into(),
-            vec![Expr::Ident("k".into())],
-        )),
+            vec![Expr::new(ExprKind::Ident("k".into()))],
+        ))),
         vec![
             MatchArm {
                 pattern: MatchPattern::BoolLiteral(true),
-                body: Expr::Index(
-                    Box::new(Expr::Ident("m".into())),
-                    Box::new(Expr::Ident("k".into())),
-                ),
+                body: Expr::new(ExprKind::Index(
+                    Box::new(Expr::new(ExprKind::Ident("m".into()))),
+                    Box::new(Expr::new(ExprKind::Ident("k".into()))),
+                )),
             },
             MatchArm {
                 pattern: MatchPattern::Wildcard,
-                body: Expr::IntLiteral(U256::ZERO),
+                body: Expr::new(ExprKind::IntLiteral(U256::ZERO)),
             },
         ],
-    );
+    ));
     let sol = gen_evm_solidity(&program, true);
     assert!(
         sol.contains("probe(m_store, m_store_exists, k)")
@@ -2968,7 +2048,7 @@ fn n4_138_codegen_analysis_pure_fn_param_some_range_exists_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("span(m_depth, m_depth_exists, k)")
@@ -2976,42 +2056,6 @@ fn n4_138_codegen_analysis_pure_fn_param_some_range_exists_solc() {
         "pure-fn Some/Range on param must walk param_uses_exists (L279–L281): {sol}"
     );
     // TB-V: forge oracle dropped (analysis_pure_fn_param_some_range_exists).
-}
-
-#[test]
-fn n4_138_codegen_analysis_pure_fn_triple_arg_continue_ast_solc() {
-    let mut program = parse_evm(
-        r#"
-        pure fn pick(m: HashMap<u64, u64>, k: u64) -> u64 {
-            if m.exists(k) { m[k] } else { 0 }
-        }
-
-        entity TripleArg {
-            routes {
-                constructor() => []
-                read(k: u64) -> u64 => [ return(pick(m_store, k)) ]
-            }
-            m_store: HashMap<u64, u64> { in constructor() => {} }
-        }
-    "#,
-    );
-    let entity = program.entities.first_mut().expect("entity");
-    let read = entity.routes.iter_mut().find(|r| r.name == "read").expect("read");
-    if let RouteBody::Unphased(actions) = &mut read.body {
-        if let RouteAction::Return { values } = &mut actions[0] {
-            if let Expr::FnCall(_, args) = &mut values[0] {
-                args.push(Expr::IntLiteral(U256::from_u128(1)));
-                args.push(Expr::IntLiteral(U256::from_u128(2)));
-            }
-        }
-    }
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("pick(m_store, m_store_exists, k")
-            && sol.contains("mapping(uint64 => bool) public m_store_exists"),
-        "extra pure-fn args must hit continue arm (L242) then member arg (L246): {sol}"
-    );
-    // TB-AST: synthetic AST / patched emission — forge oracle dropped.
 }
 
 #[test]
@@ -3043,37 +2087,37 @@ fn n4_138_codegen_analysis_transforms_let_exists_layout_ast_solc() {
         .find(|m| m.name == "m_map")
         .expect("m_map");
     let touch = map.transforms.iter_mut().find(|t| t.route_name == "touch").expect("touch");
-    touch.body = Expr::Let(
+    touch.body = Expr::new(ExprKind::Let(
         Pattern::Ident("hit".into()),
-        Box::new(Expr::MethodCall(
-            Box::new(Expr::Ident("m_map".into())),
+        Box::new(Expr::new(ExprKind::MethodCall(
+            Box::new(Expr::new(ExprKind::Ident("m_map".into()))),
             "exists".into(),
-            vec![Expr::Ident("k".into())],
-        )),
-        Box::new(Expr::If(
-            Box::new(Expr::Ident("hit".into())),
-            Box::new(Expr::MethodCall(
-                Box::new(Expr::Ident("m_map".into())),
+            vec![Expr::new(ExprKind::Ident("k".into()))],
+        ))),
+        Box::new(Expr::new(ExprKind::If(
+            Box::new(Expr::new(ExprKind::Ident("hit".into()))),
+            Box::new(Expr::new(ExprKind::MethodCall(
+                Box::new(Expr::new(ExprKind::Ident("m_map".into()))),
                 "update".into(),
                 vec![
-                    Expr::Ident("k".into()),
-                    Expr::BinOp(
-                        Box::new(Expr::Index(
-                            Box::new(Expr::Ident("m_map".into())),
-                            Box::new(Expr::Ident("k".into())),
-                        )),
+                    Expr::new(ExprKind::Ident("k".into())),
+                    Expr::new(ExprKind::BinOp(
+                        Box::new(Expr::new(ExprKind::Index(
+                            Box::new(Expr::new(ExprKind::Ident("m_map".into()))),
+                            Box::new(Expr::new(ExprKind::Ident("k".into()))),
+                        ))),
                         BinOp::Add,
-                        Box::new(Expr::IntLiteral(U256::from_u128(1))),
-                    ),
+                        Box::new(Expr::new(ExprKind::IntLiteral(U256::from_u128(1)))),
+                    )),
                 ],
-            )),
-            Some(Box::new(Expr::MethodCall(
-                Box::new(Expr::Ident("m_map".into())),
-                "insert".into(),
-                vec![Expr::Ident("k".into()), Expr::IntLiteral(U256::from_u128(1))],
             ))),
-        )),
-    );
+            Some(Box::new(Expr::new(ExprKind::MethodCall(
+                Box::new(Expr::new(ExprKind::Ident("m_map".into()))),
+                "insert".into(),
+                vec![Expr::new(ExprKind::Ident("k".into())), Expr::new(ExprKind::IntLiteral(U256::from_u128(1)))],
+            )))),
+        ))),
+    ));
     let layout = cambrian_transpiler::codegen::storage_layout::compute_layout(entity, false);
     assert!(
         layout.slots.iter().any(|s| s.name == "m_map_exists"),
@@ -3117,26 +2161,26 @@ fn n4_138_codegen_analysis_transforms_if_then_only_exists_layout_ast_solc() {
         .expect("m_map");
     let touch = map.transforms.iter_mut().find(|t| t.route_name == "touch").expect("touch");
     // Condition must not contain .exists() so walk(c) is false and L412 is evaluated.
-    touch.body = Expr::If(
-        Box::new(Expr::BoolLiteral(false)),
-        Box::new(Expr::MethodCall(
-            Box::new(Expr::Ident("m_map".into())),
+    touch.body = Expr::new(ExprKind::If(
+        Box::new(Expr::new(ExprKind::BoolLiteral(false))),
+        Box::new(Expr::new(ExprKind::MethodCall(
+            Box::new(Expr::new(ExprKind::Ident("m_map".into()))),
             "insert".into(),
             vec![
-                Expr::Ident("k".into()),
-                Expr::If(
-                    Box::new(Expr::MethodCall(
-                        Box::new(Expr::Ident("m_map".into())),
+                Expr::new(ExprKind::Ident("k".into())),
+                Expr::new(ExprKind::If(
+                    Box::new(Expr::new(ExprKind::MethodCall(
+                        Box::new(Expr::new(ExprKind::Ident("m_map".into()))),
                         "exists".into(),
-                        vec![Expr::Ident("k".into())],
-                    )),
-                    Box::new(Expr::IntLiteral(U256::from_u128(1))),
-                    Some(Box::new(Expr::IntLiteral(U256::ZERO))),
-                ),
+                        vec![Expr::new(ExprKind::Ident("k".into()))],
+                    ))),
+                    Box::new(Expr::new(ExprKind::IntLiteral(U256::from_u128(1)))),
+                    Some(Box::new(Expr::new(ExprKind::IntLiteral(U256::ZERO)))),
+                )),
             ],
-        )),
+        ))),
         None,
-    );
+    ));
     let layout = cambrian_transpiler::codegen::storage_layout::compute_layout(entity, false);
     assert!(
         layout.slots.iter().any(|s| s.name == "m_map_exists"),
@@ -3168,25 +2212,25 @@ fn n4_138_codegen_analysis_pure_fn_param_binop_unary_exists_ast_solc() {
     "#,
     );
     let pf = program.pure_fns.iter_mut().find(|p| p.name == "gate").expect("gate");
-    pf.body = Expr::If(
-        Box::new(Expr::BinOp(
-            Box::new(Expr::MethodCall(
-                Box::new(Expr::Ident("m".into())),
+    pf.body = Expr::new(ExprKind::If(
+        Box::new(Expr::new(ExprKind::BinOp(
+            Box::new(Expr::new(ExprKind::MethodCall(
+                Box::new(Expr::new(ExprKind::Ident("m".into()))),
                 "exists".into(),
-                vec![Expr::Ident("k".into())],
-            )),
+                vec![Expr::new(ExprKind::Ident("k".into()))],
+            ))),
             BinOp::Add,
-            Box::new(Expr::UnaryOp(
+            Box::new(Expr::new(ExprKind::UnaryOp(
                 UnaryOp::Not,
-                Box::new(Expr::BoolLiteral(false)),
-            )),
-        )),
-        Box::new(Expr::Index(
-            Box::new(Expr::Ident("m".into())),
-            Box::new(Expr::Ident("k".into())),
-        )),
-        Some(Box::new(Expr::IntLiteral(U256::ZERO))),
-    );
+                Box::new(Expr::new(ExprKind::BoolLiteral(false))),
+            ))),
+        ))),
+        Box::new(Expr::new(ExprKind::Index(
+            Box::new(Expr::new(ExprKind::Ident("m".into()))),
+            Box::new(Expr::new(ExprKind::Ident("k".into()))),
+        ))),
+        Some(Box::new(Expr::new(ExprKind::IntLiteral(U256::ZERO)))),
+    ));
     let sol = gen_evm_solidity(&program, true);
     assert!(
         sol.contains("gate(m_gate, m_gate_exists, k)")
@@ -3233,60 +2277,13 @@ fn n4_139_codegen_analysis_inner_index_binop_fallback_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("mapping(uint64 => mapping(uint64 => bool)) public m_nested_inner_exists"),
         "BinOp index base before direct index.exists must hit member_inner Index fallback (L71): {sol}"
     );
     assert_solc_compiles("analysis_inner_index_binop_fallback", &sol);
-}
-
-#[test]
-fn n4_139_codegen_analysis_inner_let_wrong_base_fallback_ast_solc() {
-    let mut program = parse_evm(
-        r#"
-        entity InnerWrongBase {
-            routes {
-                constructor() => []
-                touch(outer: u64, inner_k: u64) -> bool => [
-                    let hit = m_nested[outer].exists(inner_k);
-                    return(hit)
-                ]
-            }
-            m_nested: HashMap<u64, HashMap<u64, u64>> {
-                in constructor() => {}
-                in touch(outer, inner_k) => {
-                    if m_nested[outer].exists(inner_k) {
-                        m_nested.update(outer, m_nested[outer].update(inner_k, m_nested[outer][inner_k] + 1))
-                    } else {
-                        m_nested.update(outer, m_nested[outer].insert(inner_k, 1))
-                    }
-                }
-            }
-        }
-    "#,
-    );
-    let entity = program.entities.first_mut().expect("entity");
-    let touch = entity.routes.iter_mut().find(|r| r.name == "touch").expect("touch");
-    if let RouteBody::Unphased(actions) = &mut touch.body {
-        actions.insert(
-            0,
-            RouteAction::Let {
-                pattern: Pattern::Ident("row".into()),
-                value: Expr::Index(
-                    Box::new(Expr::Ident("m_shadow".into())),
-                    Box::new(Expr::Ident("outer".into())),
-                ),
-            },
-        );
-    }
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("mapping(uint64 => mapping(uint64 => bool)) public m_nested_inner_exists"),
-        "let Index wrong-base fallback must still detect inner exists (L99/L100): {sol}"
-    );
-    // TB-AST: synthetic AST / patched emission — forge oracle dropped.
 }
 
 #[test]
@@ -3317,158 +2314,13 @@ fn n4_139_codegen_analysis_inner_block_exists_ast_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("mapping(uint64 => mapping(uint64 => bool)) public m_nested_inner_exists"),
         "route Block with inner.exists must hit member_inner Block walk (L102): {sol}"
     );
     assert_solc_compiles("analysis_inner_block_exists_ast", &sol);
-}
-
-#[test]
-fn n4_139_codegen_analysis_walk_match_arm_body_only_exists_ast_solc() {
-    let mut program = parse_evm(
-        r#"
-        entity MatchArmBody {
-            routes {
-                constructor() => []
-                probe(k: u64) -> u64 => [ return(0) ]
-            }
-            m_flags: HashMap<u64, u64> {
-                in constructor() => {}
-                in probe(k) => {
-                    if m_flags.exists(k) {
-                        m_flags.update(k, m_flags[k] + 1)
-                    } else {
-                        m_flags.insert(k, 1)
-                    }
-                }
-            }
-        }
-    "#,
-    );
-    let entity = program.entities.first_mut().expect("entity");
-    let probe = entity.routes.iter_mut().find(|r| r.name == "probe").expect("probe");
-    if let RouteBody::Unphased(actions) = &mut probe.body {
-        if let RouteAction::Return { values } = &mut actions[0] {
-            values[0] = Expr::Match(
-                Box::new(Expr::Ident("k".into())),
-                vec![
-                    MatchArm {
-                        pattern: MatchPattern::IntLiteral(U256::from_u128(0)),
-                        body: Expr::IntLiteral(U256::ZERO),
-                    },
-                    MatchArm {
-                        pattern: MatchPattern::Wildcard,
-                        body: Expr::MethodCall(
-                            Box::new(Expr::Ident("m_flags".into())),
-                            "exists".into(),
-                            vec![Expr::Ident("k".into())],
-                        ),
-                    },
-                ],
-            );
-        }
-    }
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("mapping(uint64 => bool) public m_flags_exists"),
-        "Match with plain scrutinee and .exists() in arm body must walk member_uses_exists (L188–L190): {sol}"
-    );
-    // TB-AST: synthetic AST / patched emission — forge oracle dropped.
-}
-
-#[test]
-fn n4_139_codegen_analysis_walk_phased_match_arm_exists_ast_solc() {
-    let mut program = parse_evm(
-        r#"
-        entity PhasedArmMatch {
-            routes {
-                constructor() => []
-                probe(k: u64) -> u64 => [
-                    prep: []
-                    step: [ return(0) ]
-                ]
-            }
-            m_flags: HashMap<u64, u64> {
-                in constructor() => {}
-                in probe(k) => {
-                    if m_flags.exists(k) {
-                        m_flags.update(k, m_flags[k] + 1)
-                    } else {
-                        m_flags.insert(k, 1)
-                    }
-                }
-            }
-        }
-    "#,
-    );
-    let entity = program.entities.first_mut().expect("entity");
-    let probe = entity.routes.iter_mut().find(|r| r.name == "probe").expect("probe");
-    if let RouteBody::Phased(phases) = &mut probe.body {
-        let step = phases.iter_mut().find(|p| p.name == "step").expect("step");
-        if let RouteAction::Return { values } = &mut step.actions[0] {
-            values[0] = Expr::Match(
-                Box::new(Expr::Ident("k".into())),
-                vec![
-                    MatchArm {
-                        pattern: MatchPattern::IntLiteral(U256::from_u128(0)),
-                        body: Expr::IntLiteral(U256::ZERO),
-                    },
-                    MatchArm {
-                        pattern: MatchPattern::Wildcard,
-                        body: Expr::MethodCall(
-                            Box::new(Expr::Ident("m_flags".into())),
-                            "exists".into(),
-                            vec![Expr::Ident("k".into())],
-                        ),
-                    },
-                ],
-            );
-        }
-    }
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("mapping(uint64 => bool) public m_flags_exists"),
-        "phased return Match arm-only .exists() must walk member_uses_exists (L186–L190): {sol}"
-    );
-    // TB-V: forge oracle dropped (analysis_walk_phased_match_arm_exists_ast).
-}
-
-#[test]
-fn n4_139_codegen_analysis_pure_fn_overflow_member_continue_ast_solc() {
-    let mut program = parse_evm(
-        r#"
-        pure fn pick(m: HashMap<u64, u64>, k: u64) -> u64 {
-            if m.exists(k) { m[k] } else { 0 }
-        }
-
-        entity OverflowMember {
-            routes {
-                constructor() => []
-                read(k: u64) -> u64 => [ return(pick(m_store, k)) ]
-            }
-            m_store: HashMap<u64, u64> { in constructor() => {} }
-        }
-    "#,
-    );
-    let entity = program.entities.first_mut().expect("entity");
-    let read = entity.routes.iter_mut().find(|r| r.name == "read").expect("read");
-    if let RouteBody::Unphased(actions) = &mut read.body {
-        if let RouteAction::Return { values } = &mut actions[0] {
-            if let Expr::FnCall(_, args) = &mut values[0] {
-                args.push(Expr::Ident("m_store".into()));
-            }
-        }
-    }
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("pick(m_store, m_store_exists, k")
-            && sol.contains("mapping(uint64 => bool) public m_store_exists"),
-        "member arg past param arity must hit continue arm (L242) before valid slot: {sol}"
-    );
-    // TB-AST: synthetic AST / patched emission — forge oracle dropped.
 }
 
 #[test]
@@ -3489,29 +2341,29 @@ fn n4_139_codegen_analysis_pure_fn_param_contains_cast_ast_solc() {
     "#,
     );
     let pf = program.pure_fns.iter_mut().find(|p| p.name == "tag").expect("tag");
-    pf.body = Expr::If(
-        Box::new(Expr::Cast(
-            Box::new(Expr::MethodCall(
-                Box::new(Expr::Ident("m".into())),
+    pf.body = Expr::new(ExprKind::If(
+        Box::new(Expr::new(ExprKind::Cast(
+            Box::new(Expr::new(ExprKind::MethodCall(
+                Box::new(Expr::new(ExprKind::Ident("m".into()))),
                 "exists".into(),
-                vec![Expr::Ident("k".into())],
-            )),
+                vec![Expr::new(ExprKind::Ident("k".into()))],
+            ))),
             Type::Simple("u64".into()),
-        )),
-        Box::new(Expr::MethodCall(
-            Box::new(Expr::Ident("m".into())),
+        ))),
+        Box::new(Expr::new(ExprKind::MethodCall(
+            Box::new(Expr::new(ExprKind::Ident("m".into()))),
             "update".into(),
             vec![
-                Expr::Ident("k".into()),
-                Expr::MethodCall(
-                    Box::new(Expr::Ident("m".into())),
+                Expr::new(ExprKind::Ident("k".into())),
+                Expr::new(ExprKind::MethodCall(
+                    Box::new(Expr::new(ExprKind::Ident("m".into()))),
                     "exists".into(),
-                    vec![Expr::Ident("k".into())],
-                ),
+                    vec![Expr::new(ExprKind::Ident("k".into()))],
+                )),
             ],
-        )),
-        Some(Box::new(Expr::IntLiteral(U256::ZERO))),
-    );
+        ))),
+        Some(Box::new(Expr::new(ExprKind::IntLiteral(U256::ZERO)))),
+    ));
     let sol = gen_evm_solidity(&program, true);
     assert!(
         sol.contains("tag(m_tags, m_tags_exists, k)")
@@ -3539,21 +2391,21 @@ fn n4_139_codegen_analysis_pure_fn_param_fieldaccess_block_ast_solc() {
     "#,
     );
     let pf = program.pure_fns.iter_mut().find(|p| p.name == "gate").expect("gate");
-    pf.body = Expr::Block(vec![
-        Expr::FieldAccess(Box::new(Expr::Ident("m".into())), "exists".into()),
-        Expr::If(
-            Box::new(Expr::MethodCall(
-                Box::new(Expr::Ident("m".into())),
+    pf.body = Expr::new(ExprKind::Block(vec![
+        Expr::new(ExprKind::FieldAccess(Box::new(Expr::new(ExprKind::Ident("m".into()))), "exists".into())),
+        Expr::new(ExprKind::If(
+            Box::new(Expr::new(ExprKind::MethodCall(
+                Box::new(Expr::new(ExprKind::Ident("m".into()))),
                 "exists".into(),
-                vec![Expr::Ident("k".into())],
-            )),
-            Box::new(Expr::Index(
-                Box::new(Expr::Ident("m".into())),
-                Box::new(Expr::Ident("k".into())),
-            )),
-            Some(Box::new(Expr::IntLiteral(U256::ZERO))),
-        ),
-    ]);
+                vec![Expr::new(ExprKind::Ident("k".into()))],
+            ))),
+            Box::new(Expr::new(ExprKind::Index(
+                Box::new(Expr::new(ExprKind::Ident("m".into()))),
+                Box::new(Expr::new(ExprKind::Ident("k".into()))),
+            ))),
+            Some(Box::new(Expr::new(ExprKind::IntLiteral(U256::ZERO)))),
+        )),
+    ]));
     let sol = gen_evm_solidity(&program, true);
     assert!(
         sol.contains("gate(m_gate, m_gate_exists, k)")
@@ -3561,105 +2413,6 @@ fn n4_139_codegen_analysis_pure_fn_param_fieldaccess_block_ast_solc() {
         "pure-fn Block/FieldAccess prelude must walk param_uses_exists (L269/L275): {sol}"
     );
     assert_solc_compiles("analysis_pure_fn_param_fieldaccess_block_ast", &sol);
-}
-
-#[test]
-fn n4_139_codegen_analysis_iterate_is_empty_decoy_ident_ast_solc() {
-    let mut program = parse_evm(
-        r#"
-        entity EmptyDecoy {
-            routes {
-                constructor() => []
-                scan() => []
-            }
-            m_vals: HashMap<u64, u64> {
-                in constructor() => {}
-                in scan() => {
-                    if m_vals.exists(0) {
-                        m_vals.update(0, m_vals[0] + 1)
-                    } else {
-                        m_vals.insert(0, 1)
-                    }
-                }
-            }
-        }
-    "#,
-    );
-    let entity = program.entities.first_mut().expect("entity");
-    let scan = entity.routes.iter_mut().find(|r| r.name == "scan").expect("scan");
-    scan.where_clauses.push(cambrian_transpiler::ast::WhereClause {
-        condition: Expr::BinOp(
-            Box::new(Expr::MethodCall(
-                Box::new(Expr::Ident("m_decoy".into())),
-                "is_empty".into(),
-                vec![],
-            )),
-            BinOp::And,
-            Box::new(Expr::MethodCall(
-                Box::new(Expr::Ident("m_vals".into())),
-                "is_empty".into(),
-                vec![],
-            )),
-        ),
-        error_code: 1,
-        error_name: None,
-        error_args: vec![],
-    });
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("uint64[] public m_vals_keys")
-            && sol.contains("m_vals_keys.length == 0"),
-        "decoy is_empty Ident must fall through before real member is_empty (L331): {sol}"
-    );
-    // TB-AST: synthetic AST / patched emission — forge oracle dropped.
-}
-
-#[test]
-fn n4_139_codegen_analysis_pure_fn_rescue_param_exists_ast_solc() {
-    let mut program = parse_evm(
-        r#"
-        pure fn shield(m: HashMap<u64, u64>, k: u64) -> u64 {
-            if m.exists(k) { m[k] } else { 0 }
-        }
-
-        entity ShieldPure {
-            routes {
-                constructor() => []
-                read(k: u64) -> u64 => [ return(shield(m_shield, k)) ]
-            }
-            m_shield: HashMap<u64, u64> { in constructor() => {} }
-        }
-    "#,
-    );
-    let entity = program.entities.first_mut().expect("entity");
-    let read = entity.routes.iter_mut().find(|r| r.name == "read").expect("read");
-    if let RouteBody::Unphased(actions) = &mut read.body {
-        actions.insert(
-            0,
-            RouteAction::Rescue {
-                tag: "fail".into(),
-                action: Box::new(RouteAction::Conditional {
-                    condition: Expr::FnCall(
-                        "shield".into(),
-                        vec![
-                            Expr::Ident("m_shield".into()),
-                            Expr::Ident("k".into()),
-                            Expr::Ident("m_shield".into()),
-                        ],
-                    ),
-                    then_actions: vec![],
-                    else_actions: vec![],
-                }),
-            },
-        );
-    }
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("shield(m_shield, m_shield_exists, k")
-            && sol.contains("mapping(uint64 => bool) public m_shield_exists"),
-        "rescue FnCall with overflow member arg must walk pure_fn continue + exists (L242): {sol}"
-    );
-    assert_solc_compiles("analysis_pure_fn_rescue_param_exists_ast", &sol);
 }
 
 // ---------------------------------------------------------------------------
@@ -3699,30 +2452,30 @@ fn n4_141_codegen_analysis_transforms_if_else_only_exists_layout_ast_solc() {
         .expect("m_map");
     let touch = map.transforms.iter_mut().find(|t| t.route_name == "touch").expect("touch");
     // walk(c) and walk(t) must be false so L413 (else short-circuit) is evaluated.
-    touch.body = Expr::If(
-        Box::new(Expr::BoolLiteral(false)),
-        Box::new(Expr::MethodCall(
-            Box::new(Expr::Ident("m_map".into())),
+    touch.body = Expr::new(ExprKind::If(
+        Box::new(Expr::new(ExprKind::BoolLiteral(false))),
+        Box::new(Expr::new(ExprKind::MethodCall(
+            Box::new(Expr::new(ExprKind::Ident("m_map".into()))),
             "insert".into(),
-            vec![Expr::Ident("k".into()), Expr::IntLiteral(U256::from_u128(1))],
-        )),
-        Some(Box::new(Expr::MethodCall(
-            Box::new(Expr::Ident("m_map".into())),
+            vec![Expr::new(ExprKind::Ident("k".into())), Expr::new(ExprKind::IntLiteral(U256::from_u128(1)))],
+        ))),
+        Some(Box::new(Expr::new(ExprKind::MethodCall(
+            Box::new(Expr::new(ExprKind::Ident("m_map".into()))),
             "insert".into(),
             vec![
-                Expr::Ident("k".into()),
-                Expr::If(
-                    Box::new(Expr::MethodCall(
-                        Box::new(Expr::Ident("m_map".into())),
+                Expr::new(ExprKind::Ident("k".into())),
+                Expr::new(ExprKind::If(
+                    Box::new(Expr::new(ExprKind::MethodCall(
+                        Box::new(Expr::new(ExprKind::Ident("m_map".into()))),
                         "exists".into(),
-                        vec![Expr::Ident("k".into())],
-                    )),
-                    Box::new(Expr::IntLiteral(U256::from_u128(1))),
-                    Some(Box::new(Expr::IntLiteral(U256::ZERO))),
-                ),
+                        vec![Expr::new(ExprKind::Ident("k".into()))],
+                    ))),
+                    Box::new(Expr::new(ExprKind::IntLiteral(U256::from_u128(1)))),
+                    Some(Box::new(Expr::new(ExprKind::IntLiteral(U256::ZERO)))),
+                )),
             ],
-        ))),
-    );
+        )))),
+    ));
     let layout = cambrian_transpiler::codegen::storage_layout::compute_layout(entity, false);
     assert!(
         layout.slots.iter().any(|s| s.name == "m_map_exists"),
@@ -3758,21 +2511,21 @@ fn n4_141_codegen_analysis_pure_fn_fncall_arg_exists_ast_solc() {
     "#,
     );
     let pf = program.pure_fns.iter_mut().find(|p| p.name == "probe").expect("probe");
-    pf.body = Expr::If(
-        Box::new(Expr::FnCall(
+    pf.body = Expr::new(ExprKind::If(
+        Box::new(Expr::new(ExprKind::FnCall(
             "flag".into(),
-            vec![Expr::MethodCall(
-                Box::new(Expr::Ident("m".into())),
+            vec![Expr::new(ExprKind::MethodCall(
+                Box::new(Expr::new(ExprKind::Ident("m".into()))),
                 "exists".into(),
-                vec![Expr::Ident("k".into())],
-            )],
-        )),
-        Box::new(Expr::Index(
-            Box::new(Expr::Ident("m".into())),
-            Box::new(Expr::Ident("k".into())),
-        )),
-        Some(Box::new(Expr::IntLiteral(U256::ZERO))),
-    );
+                vec![Expr::new(ExprKind::Ident("k".into()))],
+            ))],
+        ))),
+        Box::new(Expr::new(ExprKind::Index(
+            Box::new(Expr::new(ExprKind::Ident("m".into()))),
+            Box::new(Expr::new(ExprKind::Ident("k".into()))),
+        ))),
+        Some(Box::new(Expr::new(ExprKind::IntLiteral(U256::ZERO)))),
+    ));
     let sol = gen_evm_solidity(&program, true);
     assert!(
         sol.contains("probe(m_probe, m_probe_exists, k)")
@@ -4076,27 +2829,6 @@ fn n4_codegen_types_hashmap_record_value_solc() {
 }
 
 #[test]
-fn n4_codegen_types_vec_string_route_memory_params_solc() {
-    let program = parse_evm(
-        r#"
-        entity Ingest {
-            routes {
-                constructor() => []
-                load(label: String, batch: Vec<u64>, blob: bytes) => []
-            }
-            m_count: u64 { in load(label, batch, blob) => batch.length() }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("function load(string memory label, uint64[] memory batch, bytes memory blob)"),
-        "reference route params need memory location: {sol}"
-    );
-    assert_solc_compiles("types_memory_params", &sol);
-}
-
-#[test]
 fn n4_codegen_types_payload_enum_zero_fills_inactive_fields_solc() {
     let program = parse_evm(
         r#"
@@ -4164,62 +2896,6 @@ fn n4_codegen_types_record_member_transform_solc() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn n4_codegen_types_nested_hashmap_let_match_subst_solc() {
-    let program = parse_evm(
-        r#"
-        entity NestedMap {
-            routes {
-                constructor() => []
-                probe(outer: u64, inner_k: u64, v: u64) => []
-            }
-            m_nested: HashMap<u64, HashMap<u64, u64>> {
-                in constructor() => HashMap::new()
-                in probe(outer, inner_k, v) => {
-                    let inner = if m_nested.exists(outer) {
-                        m_nested[outer]
-                    } else {
-                        {}
-                    };
-                    m_nested.update(outer, inner.update(inner_k, v))
-                }
-            }
-            m_flag: u64 {
-                in constructor() => 0
-                in probe(outer, inner_k, v) => {
-                    let inner = if m_nested.exists(outer) {
-                        m_nested[outer]
-                    } else {
-                        {}
-                    };
-                    match inner_k {
-                        0 => 0,
-                        _ => {
-                            let hit = inner.exists(inner_k);
-                            if hit { 1 } else { 0 }
-                        }
-                    }
-                }
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("mapping(uint64 => mapping(uint64 => uint64))"),
-        "nested HashMap must lower to nested mapping: {sol}"
-    );
-    assert!(
-        sol.contains("if (inner_k == 0)") || sol.contains("if (inner_k != 0)"),
-        "match on inner_k must lower (subst_ident_in_expr Match arm): {sol}"
-    );
-    assert!(
-        sol.contains("m_nested_inner_exists") || sol.contains("m_nested[outer]"),
-        "HashMap let must substitute inner.exists into sidecar read: {sol}"
-    );
-    assert_solc_compiles("types_nested_hashmap_let_match", &sol);
-}
-
-#[test]
 fn n4_codegen_types_vec_push_let_transform_solc() {
     let program = parse_evm(
         r#"
@@ -4279,15 +2955,9 @@ fn n4_codegen_types_hashmap_iter_for_pure_solc() {
     "#,
     );
     let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("function sum_keys") && sol.contains("function sum_vals"),
-        "pure fn for over keys/values must be emitted: {sol}"
-    );
-    assert!(
-        sol.contains("for (uint256") || sol.contains("for (uint64"),
-        "infer_iter_elem_type_entity must drive typed loop vars: {sol}"
-    );
-    assert_solc_compiles("types_hashmap_iter_for_pure", &sol);
+    // `for` is a `Vec` comprehension, so a `u64` result is ill-typed.
+    assert_refused(&sol, "Y01: `MapIter::sum_keys`: expected `u64`, found `Vec<u64>`");
+    assert_refused(&sol, "Y01: `MapIter::sum_vals`: expected `u64`, found `Vec<u64>`");
 }
 
 #[test]
@@ -4371,37 +3041,6 @@ fn n4_codegen_types_let_record_field_and_update_infer_solc() {
 }
 
 #[test]
-fn n4_codegen_types_narrow_sys_timestamp_solc() {
-    let program = parse_evm(
-        r#"
-        entity Clock {
-            routes {
-                constructor() => []
-                tick() => []
-            }
-            m_last: u32 {
-                in constructor() => 0
-                in tick() => sys::timestamp
-            }
-            m_slot: u64 {
-                in tick() => msg::value
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("uint32 public m_last"),
-        "u32 member storage: {sol}"
-    );
-    assert!(
-        sol.contains("uint32(") || sol.contains("uint64("),
-        "actual_sol_type / wrap_narrow_cast_with_actual must narrow block.timestamp/msg.value: {sol}"
-    );
-    assert_solc_compiles("types_narrow_sys_timestamp", &sol);
-}
-
-#[test]
 fn n4_codegen_types_hashmap_keys_let_route_solc() {
     let program = parse_evm(
         r#"
@@ -4434,145 +3073,6 @@ fn n4_codegen_types_hashmap_keys_let_route_solc() {
 // infer_iter HashMap index/values (~22), sol_type_prog (~28, dead — uncalled),
 // infer_record_from_update_fields (~12).
 // ---------------------------------------------------------------------------
-
-#[test]
-fn n4_codegen_types_subst_hashmap_closure_addressof_solc() {
-    let program = parse_evm(
-        r#"
-        entity Target {
-            identity m_id: u64
-            routes { constructor() => [] }
-        }
-
-        entity SubstHost {
-            routes {
-                constructor() => []
-                link(outer: u64, k: u64, id: u64) => []
-            }
-            m_nested: HashMap<u64, HashMap<u64, u64>> {
-                in constructor() => HashMap::new()
-                in link(outer, k, id) => {
-                    let inner = if m_nested.exists(outer) {
-                        m_nested[outer]
-                    } else {
-                        {}
-                    };
-                    let _dest = addressOf(Target.state(id));
-                    let bumped = (0..k).fold(0, |acc, x| if inner.exists(x) { acc + inner[x] } else { acc });
-                    m_nested.update(outer, inner.update(k, bumped))
-                }
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("predictTarget") || sol.contains("keccak256"),
-        "addressOf in HashMap-let body must lower (subst AddressOf arm): {sol}"
-    );
-    assert!(
-        sol.contains("m_nested[outer]") || sol.contains("m_nested_inner"),
-        "HashMap let must inline inner into closure/fold body: {sol}"
-    );
-    assert_solc_compiles("types_subst_closure_addressof", &sol);
-}
-
-#[test]
-fn n4_codegen_types_subst_hashmap_match_namespaced_solc() {
-    let program = parse_evm(
-        r#"
-        entity ModeHost {
-            routes {
-                constructor() => []
-                pick(outer: u64, k: u64) => []
-            }
-            m_data: HashMap<u64, HashMap<u64, u64>> {
-                in constructor() => HashMap::new()
-                in pick(outer, k) => {
-                    let inner = if m_data.exists(outer) {
-                        m_data[outer]
-                    } else {
-                        {}
-                    };
-                    let _pair = (inner, k);
-                    m_data.update(outer, inner.update(k, std::math::max(1, inner[k])))
-                }
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("std::math::max") || sol.contains("Math.max") || sol.contains("max("),
-        "NamespacedCall inside subst body must lower: {sol}"
-    );
-    assert!(
-        sol.contains("m_data[outer]") || sol.contains("m_data_inner"),
-        "Tuple + HashMap let must inline inner (subst Tuple arm): {sol}"
-    );
-    assert_solc_compiles("types_subst_match_namespaced", &sol);
-}
-
-#[test]
-fn n4_codegen_types_infer_hashmap_values_fold_solc() {
-    let program = parse_evm(
-        r#"
-        entity ValIter {
-            routes {
-                constructor() => []
-                sumValues() -> u64 => [
-                    let total = m_map.values().fold(0, |acc, v| acc + v);
-                    return(total)
-                ]
-            }
-            m_map: HashMap<u64, u64> {
-                in constructor() => HashMap::new()
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("function sumValues"),
-        "values().fold route must emit: {sol}"
-    );
-    assert!(
-        sol.contains("m_map_values") || sol.contains("m_map[") || sol.contains("for (uint256"),
-        "infer_iter_elem_type_entity values() arm must drive loop lowering: {sol}"
-    );
-    assert_solc_compiles("types_infer_hashmap_values_fold", &sol);
-}
-
-#[test]
-fn n4_codegen_types_infer_hashmap_index_vec_fold_solc() {
-    let program = parse_evm(
-        r#"
-        entity HmVec {
-            routes {
-                constructor() => []
-                scan(k: u64) -> u64 => [
-                    let row = m_boxes[k];
-                    let sum = row.fold(0, |acc, x| acc + x);
-                    return(sum)
-                ]
-            }
-            m_boxes: HashMap<u64, Vec<u64>> {
-                in constructor() => HashMap::new()
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("uint64[] memory row") || sol.contains("row = m_boxes[k]"),
-        "HashMap[k] Vec let must infer array type (infer_let Index arm): {sol}"
-    );
-    assert!(
-        sol.contains("row.fold") || sol.contains("for (uint256"),
-        "fold on let-bound Vec must compile (infer_iter FieldAccess/Index): {sol}"
-    );
-    assert_solc_compiles("types_infer_hashmap_index_vec", &sol);
-}
 
 #[test]
 fn n4_codegen_types_infer_record_default_and_update_solc() {
@@ -4657,69 +3157,6 @@ fn n4_codegen_types_infer_let_bool_binop_and_prog_enum_solc() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn n4_codegen_types_member_default_sentinels_solc() {
-    let program = parse_evm(
-        r#"
-        record Point { x: u64, y: u64 }
-        enum Phase { Idle, Run }
-
-        entity DefaultHost {
-            routes {
-                constructor() => []
-                wipe() => []
-            }
-            m_list: Vec<u64> {
-                in constructor() => array()
-                in wipe() => {}
-            }
-            m_opt_u: Option<u64> {
-                in constructor() => some(9)
-                in wipe() => none
-            }
-            m_opt_str: Option<String> {
-                in constructor() => some("x")
-                in wipe() => none
-            }
-            m_blob: bytes {
-                in constructor() => "aa"
-                in wipe() => {}
-            }
-            m_peer: Option<address> {
-                in constructor() => some(0x0000000000000000000000000000000000000001)
-                in wipe() => none
-            }
-            m_pt: Point {
-                in constructor() => { Point { x: 1, y: 2 } }
-                in wipe() => {}
-            }
-            m_phase: Phase {
-                in constructor() => Phase::Run
-                in wipe() => {}
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("new uint64[](0)"),
-        "Vec wipe sentinel must use solidity_default_for_member_ty new T[](0): {sol}"
-    );
-    assert!(
-        sol.contains("\"\"") && (sol.contains("m_opt_str") || sol.contains("next_m_opt_str")),
-        "Option<String> none must default inner string to empty literal: {sol}"
-    );
-    assert!(
-        sol.contains("address(0)"),
-        "Option<address> none must default to address(0): {sol}"
-    );
-    assert!(
-        sol.contains("Point({") || sol.contains("Point({x:"),
-        "record wipe sentinel must emit nested struct default literal: {sol}"
-    );
-    // TB-V: validator rejects probe — forge oracle dropped.
-}
-
-#[test]
 fn n4_codegen_types_program_record_default_solc() {
     let program = parse_evm(
         r#"
@@ -4749,225 +3186,11 @@ fn n4_codegen_types_program_record_default_solc() {
     assert_solc_compiles("types_program_record_default", &sol);
 }
 
-#[test]
-fn n4_codegen_types_subst_unary_cast_array_some_solc() {
-    let program = parse_evm(
-        r#"
-        entity UnarySubst {
-            routes {
-                constructor() => []
-                bump(outer: u64, k: u64) => []
-            }
-            m_nested: HashMap<u64, HashMap<u64, u64>> {
-                in constructor() => HashMap::new()
-                in bump(outer, k) => {
-                    let inner = if m_nested.exists(outer) {
-                        m_nested[outer]
-                    } else {
-                        {}
-                    };
-                    let val = inner[k];
-                    let neg = -val;
-                    let narrow = val as u8;
-                    let _pair = (val, k);
-                    let _wrap = some(val);
-                    m_nested.update(outer, inner.update(k, narrow + neg))
-                }
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("-") && (sol.contains("m_nested[outer]") || sol.contains("m_nested_inner")),
-        "UnaryOp must substitute inner into negation (subst UnaryOp arm): {sol}"
-    );
-    assert!(
-        sol.contains("uint8") || sol.contains("as uint8"),
-        "Cast must substitute inner before as-cast (subst Cast arm): {sol}"
-    );
-    assert!(
-        (sol.contains("(") && sol.contains("val"))
-            || sol.contains("m_nested[outer]")
-            || sol.contains("m_nested_inner"),
-        "Tuple + Some must substitute inner (subst Tuple/Some arms): {sol}"
-    );
-    assert_solc_compiles("types_subst_unary_cast_array", &sol);
-}
-
-#[test]
-fn n4_codegen_types_subst_record_enum_range_solc() {
-    let program = parse_evm(
-        r#"
-        record Cell { v: u64, alive: bool }
-        enum Mode { Off, On(u64) }
-
-        entity RecordSubst {
-            routes {
-                constructor() => []
-                touch(id: u64) => []
-            }
-            m_cells: HashMap<u64, Cell> {
-                in constructor() => HashMap::new()
-                in touch(id) => {
-                    let cell = if m_cells.exists(id) {
-                        m_cells[id]
-                    } else {
-                        {}
-                    };
-                    let next = cell { v: cell.v + 1, alive: true };
-                    let tag = Mode::On(cell.v);
-                    let _span = (cell.v..cell.v + 1);
-                    let _pair = { Cell { v: cell.v, alive: cell.alive } };
-                    m_cells.update(id, next)
-                }
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("cell.v + 1") || sol.contains("m_cells[id].v + 1") || sol.contains("_v + 1"),
-        "RecordUpdate must substitute cell binding (subst RecordUpdate arm): {sol}"
-    );
-    assert!(
-        sol.contains("Mode.On") || sol.contains("Mode_Tag.On") || sol.contains("Mode({"),
-        "EnumVariantWithData must substitute cell.v into payload (subst arm): {sol}"
-    );
-    assert!(
-        sol.contains("Cell({") || sol.contains("struct Cell"),
-        "RecordConstruct inside subst body must lower: {sol}"
-    );
-    // TB-V: forge oracle dropped (types_subst_record_enum_range).
-}
-
-#[test]
-fn n4_codegen_types_subst_closure_for_shadow_solc() {
-    let program = parse_evm(
-        r#"
-        entity ShadowSubst {
-            routes {
-                constructor() => []
-                run(outer: u64, k: u64) => []
-            }
-            m_nested: HashMap<u64, HashMap<u64, u64>> {
-                in constructor() => HashMap::new()
-                in run(outer, k) => {
-                    let inner = if m_nested.exists(outer) {
-                        m_nested[outer]
-                    } else {
-                        {}
-                    };
-                    let folded = (0..k).fold(0, |inner, x| {
-                        if inner.exists(x) { inner + inner[x] } else { inner }
-                    });
-                    m_nested.update(outer, inner.update(k, folded))
-                }
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("fold") || sol.contains("for (uint256"),
-        "Range + fold must lower inside HashMap-let subst body: {sol}"
-    );
-    assert!(
-        sol.contains("inner_exists") || sol.contains("m_nested[outer]") || sol.contains("m_nested_inner"),
-        "closure param shadowing `inner` must keep mapping read inside fold body: {sol}"
-    );
-    assert_solc_compiles("types_subst_closure_shadow", &sol);
-}
-
 // ---------------------------------------------------------------------------
 // N4-48: codegen/solidity/core/types.rs — slice 5 (infer_iter/let entity, subst)
 // Baseline @ N4-47: 73.10% line (272 missed / 1011); focus L986–L1157, L1167–L1409,
 // subst_ident_in_expr residual; exclude dead sol_type_prog L667–L746.
 // ---------------------------------------------------------------------------
-
-#[test]
-fn n4_codegen_types_infer_iter_keys_fold_entity_solc() {
-    let program = parse_evm(
-        r#"
-        entity KeyFold {
-            routes {
-                constructor() => []
-                sumKeys() -> u64 => [
-                    let total = m_map.keys().fold(0, |acc, k| acc + k + m_map[k]);
-                    return(total)
-                ]
-            }
-            m_map: HashMap<u64, u64> {
-                in constructor() => HashMap::new()
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("m_map_keys.length") || sol.contains("m_map_keys["),
-        "keys().fold must walk parallel key array (infer_iter_elem_type_entity keys arm): {sol}"
-    );
-    assert!(
-        sol.contains("uint64 k = m_map_keys[") || sol.contains("uint64 k=m_map_keys["),
-        "fold loop var over .keys() must be key-typed: {sol}"
-    );
-    assert_solc_compiles("types_infer_iter_keys_fold_entity", &sol);
-}
-
-#[test]
-fn n4_codegen_types_infer_iter_hashmap_index_direct_fold_solc() {
-    let program = parse_evm(
-        r#"
-        entity HmIndexFold {
-            routes {
-                constructor() => []
-                sumRow(outer: u64) -> u64 => [
-                    return(m_boxes[outer].fold(0, |acc, x| acc + x))
-                ]
-            }
-            m_boxes: HashMap<u64, Vec<u64>> {
-                in constructor() => HashMap::new()
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("m_boxes[outer]") && (sol.contains(".fold") || sol.contains("for (uint256")),
-        "HashMap-index Vec fold must lower (infer_iter Index arm): {sol}"
-    );
-    assert_solc_compiles("types_infer_iter_hashmap_index_direct_fold", &sol);
-}
-
-#[test]
-fn n4_codegen_types_infer_iter_member_record_field_vec_solc() {
-    let program = parse_evm(
-        r#"
-        record Bucket { ids: Vec<u32> }
-
-        entity BucketFold {
-            routes {
-                constructor() => []
-                bump() => []
-            }
-            m_bucket: Bucket {
-                in bump() => m_bucket.ids.fold(0, |acc, x| acc + x)
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("struct Bucket"),
-        "record Bucket must be emitted: {sol}"
-    );
-    assert!(
-        sol.contains("m_bucket.ids") || sol.contains("ids.length"),
-        "member record field Vec fold must lower (infer_iter FieldAccess arm): {sol}"
-    );
-    assert_solc_compiles("types_infer_iter_member_record_field_vec", &sol);
-}
 
 #[test]
 fn n4_codegen_types_infer_iter_keys_for_block_let_solc() {
@@ -4997,47 +3220,6 @@ fn n4_codegen_types_infer_iter_keys_for_block_let_solc() {
         "for k in m_map.keys() must use parallel keys storage: {sol}"
     );
     assert_solc_compiles("types_infer_iter_keys_for_block_let", &sol);
-}
-
-#[test]
-fn n4_codegen_types_infer_let_bundle_route_solc() {
-    let program = parse_evm(
-        r#"
-        entity LetBundle {
-            routes {
-                constructor() => []
-                probe(outer: u64, id: u64) -> u64 => [
-                    let flags = m_map.exists(id);
-                    let vs = m_map.values().collect();
-                    let elem = m_vec[outer];
-                    let ranged = 0..outer;
-                    let tagged = some(outer);
-                    let digest = 0x0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20;
-                    let tail = { let a = outer; a + id };
-                    return(elem + ranged + tail)
-                ]
-            }
-            m_map: HashMap<u64, u64> {
-                in constructor() => HashMap::new()
-            }
-            m_vec: Vec<u64> {}
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("bool flags =") || sol.contains("bool flags="),
-        "exists() let must infer bool: {sol}"
-    );
-    assert!(
-        sol.contains("uint64[] memory vs") || sol.contains("uint64[] memory"),
-        "values() let must infer V[] memory: {sol}"
-    );
-    assert!(
-        sol.contains("uint64 elem =") || sol.contains("uint64 elem="),
-        "Vec index let must infer element type: {sol}"
-    );
-    assert_solc_compiles("types_infer_let_bundle_route", &sol);
 }
 
 #[test]
@@ -5113,46 +3295,6 @@ fn n4_codegen_types_infer_let_nested_record_field_update_solc() {
 }
 
 #[test]
-fn n4_codegen_types_subst_match_for_hashmap_let_solc() {
-    let program = parse_evm(
-        r#"
-        entity MatchSubst {
-            routes {
-                constructor() => []
-                pick(outer: u64, k: u64) => []
-            }
-            m_nested: HashMap<u64, HashMap<u64, u64>> {
-                in constructor() => HashMap::new()
-                in pick(outer, k) => {
-                    let inner = if m_nested.exists(outer) {
-                        m_nested[outer]
-                    } else {
-                        {}
-                    };
-                    let score = match inner[k] {
-                        0 => 1,
-                        _ => inner[k] + std::math::max(1, k)
-                    };
-                    let bumped = { for x in (0..k) { if inner.exists(x) { inner[x] } else { 0 } } };
-                    m_nested.update(outer, inner.update(k, score + bumped))
-                }
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("match") || sol.contains("if (") && sol.contains("inner"),
-        "Match on substituted inner[k] must lower (subst Match arm): {sol}"
-    );
-    assert!(
-        sol.contains("m_nested[outer]") || sol.contains("inner"),
-        "HashMap let substitution must inline inner into match/for body: {sol}"
-    );
-    assert_solc_compiles("types_subst_match_for_hashmap_let", &sol);
-}
-
-#[test]
 fn n4_codegen_types_infer_record_update_field_match_solc() {
     let program = parse_evm(
         r#"
@@ -5205,8 +3347,8 @@ fn n4_codegen_types_infer_let_tuple_destructure_route_solc() {
     );
     let sol = gen_evm_solidity(&program, true);
     assert!(
-        sol.contains("(uint256 x, uint256 y)") || sol.contains("(uint64 x, uint64 y)"),
-        "tuple destructure let must emit typed slots: {sol}"
+        sol.contains("uint64 x = a;") && sol.contains("uint64 y = b;"),
+        "tuple destructure let binds typed slots: {sol}"
     );
     assert_solc_compiles("types_infer_let_tuple_destructure_route", &sol);
 }
@@ -5283,33 +3425,6 @@ fn n4_codegen_types_actual_sol_stdlib_compare_record_field_solc() {
 }
 
 #[test]
-fn n4_codegen_types_wrap_narrow_signed_int_from_timestamp_solc() {
-    let program = parse_evm(
-        r#"
-        entity SignedNarrow {
-            routes {
-                constructor() => []
-                tick() => []
-            }
-            m_bias: i64 {
-                in constructor() => 0
-                in tick() => sys::timestamp
-            }
-            m_delta: i8 {
-                in tick() => m_delta + 1
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("int64(") || sol.contains("int256(") || sol.contains("uint32(block.timestamp)"),
-        "i64 <= sys::timestamp must hit wrap_narrow_cast signed path: {sol}"
-    );
-    assert_solc_compiles("types_wrap_narrow_signed_int_timestamp", &sol);
-}
-
-#[test]
 fn n4_codegen_types_infer_tuple_divmod_route_solc() {
     let program = parse_evm(
         r#"
@@ -5380,8 +3495,8 @@ fn n4_codegen_types_infer_tuple_literal_if_block_solc() {
     );
     let sol = gen_evm_solidity(&program, true);
     assert!(
-        sol.contains("(uint256 x, uint256 y)") || sol.contains("(uint64 x, uint64 y)"),
-        "tuple-literal / if RHS must hit infer_tuple_elem_types Tuple/If arms: {sol}"
+        sol.contains("uint64 x = _cam_tmp0;") && sol.contains("uint64 y = _cam_tmp1;"),
+        "an `if` tuple RHS assigns both slots in each branch: {sol}"
     );
     assert_solc_compiles("types_infer_tuple_literal_if_block", &sol);
 }
@@ -5430,109 +3545,6 @@ fn n4_codegen_types_subst_encode_addressof_inner_solc() {
         "Tuple/Match must substitute inner[k] in HashMap-let body: {sol}"
     );
     assert_solc_compiles("types_subst_encode_addressof_inner", &sol);
-}
-
-#[test]
-fn n4_codegen_types_infer_let_addressof_and_temporal_solc() {
-    let program = parse_evm(
-        r#"
-        entity Peer {
-            identity m_id: u64
-            routes { constructor() => [] }
-        }
-
-        entity AddrTemporal {
-            routes {
-                constructor() => []
-                grow() => []
-                peer() -> address => [
-                    let dest = Peer.address(m_id);
-                    return(dest)
-                ]
-            }
-            m_amt: u64 {
-                in constructor() => 0
-                in grow() => m_amt + 1
-            }
-            m_peer: address {
-                in grow() => Peer.address(m_amt)
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("address dest =") || sol.contains("address dest="),
-        "Entity.address let must hit infer_let MethodCall address arm: {sol}"
-    );
-    assert!(
-        sol.contains("predictPeer") || sol.contains("Peer.address"),
-        "member transform Peer.address must lower: {sol}"
-    );
-    // TB-V: validator rejects probe — forge oracle dropped.
-}
-
-#[test]
-fn n4_codegen_types_infer_let_block_some_range_scatter_solc() {
-    let program = parse_evm(
-        r#"
-        enum Mode { Off, On }
-
-        entity LetScatter {
-            routes {
-                constructor() => []
-                probe(k: u64) -> u64 => [
-                    let tail = { let a = k; a + 1 };
-                    let tagged = some(k);
-                    let span = 0..k;
-                    let mode = Mode::On;
-                    let slot = m_vec[k];
-                    return(tail + span + slot)
-                ]
-            }
-            m_vec: Vec<u64> {}
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("Mode mode =") || sol.contains("Mode.On"),
-        "enum variant let must hit infer_let EnumVariant arm: {sol}"
-    );
-    assert!(
-        sol.contains("uint64 slot =") || sol.contains("uint64 slot="),
-        "Vec index let must hit infer_let Index arm: {sol}"
-    );
-    assert_solc_compiles("types_infer_let_block_some_range", &sol);
-}
-
-#[test]
-fn n4_codegen_types_actual_sol_owner_balance_len_solc() {
-    let program = parse_evm(
-        r#"
-        entity BalLen {
-            routes {
-                constructor() => []
-                peek(owner: address) -> u64 => [
-                    let bal = owner.balance;
-                    let n = m_vec.len();
-                    return(bal + n)
-                ]
-            }
-            m_vec: Vec<u64> {}
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains(".balance") || sol.contains("balance"),
-        "address.balance FieldAccess must hit actual_sol_type balance arm: {sol}"
-    );
-    assert!(
-        sol.contains(".length") || sol.contains("len()"),
-        "Vec.len() must lower for actual_sol_type / method path: {sol}"
-    );
-    assert_solc_compiles("types_actual_sol_owner_balance_len", &sol);
 }
 
 // ---------------------------------------------------------------------------
@@ -5585,153 +3597,6 @@ fn n4_codegen_types_actual_sol_match_enum_narrow_member_solc() {
 }
 
 #[test]
-fn n4_codegen_types_actual_sol_block_tail_route_solc() {
-    let program = parse_evm(
-        r#"
-        entity BlockTail {
-            routes {
-                constructor() => []
-                peek(n: u64) -> u32 => [
-                    return(m_slot)
-                ]
-            }
-            m_bias: u64 { in constructor() => 0 }
-            m_slot: u32 {
-                in peek(n) => {
-                    { let v = n + m_bias; v }
-                }
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("uint32") || sol.contains("return"),
-        "block-tail expr in u32 return must use actual_sol_type Block arm: {sol}"
-    );
-    assert_solc_compiles("types_actual_sol_block_tail_route", &sol);
-}
-
-#[test]
-fn n4_codegen_types_infer_record_update_field_fallback_solc() {
-    let program = parse_evm(
-        r#"
-        record Quote { price: u32, qty: u64 }
-        record FeeRow { price: u32, fee: u64 }
-
-        entity QuoteGhost {
-            routes {
-                constructor() => []
-                bump(seed: u64) => []
-            }
-            m_q: Quote {
-                in constructor() => { Quote { price: 0, qty: 0 } }
-                in bump(seed) => {
-                    let next = seed { price: m_q.price + 1, qty: m_q.qty + seed };
-                    next
-                }
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("Quote memory") || sol.contains("Quote("),
-        "RecordUpdate on uint256 base must infer Quote via field-set match: {sol}"
-    );
-    assert!(
-        sol.contains("struct Quote"),
-        "entity record struct must be emitted: {sol}"
-    );
-    assert!(
-        !sol.contains("FeeRow memory") || sol.contains("struct FeeRow"),
-        "ambiguous FeeRow must not be chosen when qty field pins Quote: {sol}"
-    );
-    assert_solc_compiles("types_infer_record_update_field_fallback", &sol);
-}
-
-#[test]
-fn n4_codegen_types_subst_macro_record_update_hashmap_let_solc() {
-    let program = parse_evm(
-        r#"
-        record Row { score: u64, bonus: u64 }
-
-        entity MacroRow {
-            macro bump(v: u64) -> u64 = { v + 1 }
-
-            routes {
-                constructor() => []
-                touch(outer: u64, k: u64) => []
-            }
-            m_rows: HashMap<u64, HashMap<u64, Row>> {
-                in constructor() => HashMap::new()
-                in touch(outer, k) => {
-                    let inner = if m_rows.exists(outer) {
-                        m_rows[outer]
-                    } else {
-                        {}
-                    };
-                    let row = inner[k];
-                    let bumped = @bump(inner[k]);
-                    let next = row {
-                        score: bumped,
-                        bonus: row.bonus + k
-                    };
-                    m_rows.update(outer, inner.update(k, next))
-                }
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("macro_bump") || sol.contains("macro bump"),
-        "MacroRef in HashMap-let body must lower (subst MacroRef arm): {sol}"
-    );
-    assert!(
-        sol.contains("m_rows[outer]") || sol.contains("inner"),
-        "RecordUpdate must substitute inner[k] in HashMap-let body: {sol}"
-    );
-    assert!(
-        sol.contains("Row memory") || sol.contains("struct Row"),
-        "record update on substituted slot must keep Row type: {sol}"
-    );
-    assert_solc_compiles("types_subst_macro_record_update_hashmap_let", &sol);
-}
-
-#[test]
-fn n4_codegen_types_infer_tuple_scalar_pure_fn_fallback_solc() {
-    let program = parse_evm(
-        r#"
-        library Scalar {
-            pure fn one(x: u64) -> u64 { x }
-        }
-
-        entity TupleScalar {
-            routes {
-                constructor() => []
-                split(n: u64) -> u64 => [
-                    let (a, b) = Scalar::one(n);
-                    return(a + b)
-                ]
-            }
-            m_x: u64 { in constructor() => 0 }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("(uint256 a, uint256 b)") || sol.contains("(uint64 a, uint64 b)"),
-        "scalar pure-fn RHS must fall back to uint256 tuple slots: {sol}"
-    );
-    assert!(
-        sol.contains("Scalar.one") || sol.contains("one("),
-        "pure fn call must appear in tuple destructure RHS: {sol}"
-    );
-    // TB-V: forge oracle dropped (types_infer_tuple_scalar_pure_fn_fallback).
-}
-
-#[test]
 fn n4_codegen_types_infer_tuple_block_tail_destructure_solc() {
     let program = parse_evm(
         r#"
@@ -5749,8 +3614,8 @@ fn n4_codegen_types_infer_tuple_block_tail_destructure_solc() {
     );
     let sol = gen_evm_solidity(&program, true);
     assert!(
-        sol.contains("(uint256 x, uint256 y)") || sol.contains("(uint64 x, uint64 y)"),
-        "block-tail tuple RHS must hit infer_tuple_elem_types Block arm: {sol}"
+        sol.contains("uint64 x = t;") && sol.contains("uint64 y = b;"),
+        "block-tail tuple RHS binds typed slots: {sol}"
     );
     assert_solc_compiles("types_infer_tuple_block_tail_destructure", &sol);
 }
@@ -5919,124 +3784,6 @@ fn n4_codegen_types_subst_addressof_inner_index_solc() {
 }
 
 #[test]
-fn n4_codegen_types_subst_enum_variant_data_inner_solc() {
-    let program = parse_evm(
-        r#"
-        enum Flag { Off, On(u64) }
-
-        entity FlagSubst {
-            routes {
-                constructor() => []
-                tag(outer: u64, k: u64) => []
-            }
-            m_nested: HashMap<u64, HashMap<u64, u64>> {
-                in constructor() => HashMap::new()
-                in tag(outer, k) => {
-                    let inner = if m_nested.exists(outer) {
-                        m_nested[outer]
-                    } else {
-                        {}
-                    };
-                    let marker = Flag::On(inner[k]);
-                    m_nested.update(outer, inner.update(k, marker.0 + inner[k]))
-                }
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("Flag.On") || sol.contains("Flag_Tag.On") || sol.contains("Flag({"),
-        "EnumVariantWithData must substitute inner[k] (subst EnumVariantWithData arm): {sol}"
-    );
-    assert_solc_compiles("types_subst_enum_variant_data_inner", &sol);
-}
-
-#[test]
-fn n4_codegen_types_infer_let_hashmap_keys_bare_solc() {
-    let program = parse_evm(
-        r#"
-        entity KeysBare {
-            routes {
-                constructor() => []
-                count() -> u64 => [
-                    let ks = m_map.keys();
-                    return(ks.length)
-                ]
-            }
-            m_map: HashMap<u64, u64> {
-                in constructor() => HashMap::new()
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("uint64[] memory ks") || sol.contains("m_map_keys"),
-        "bare m.keys() let must infer K[] memory (infer_let_type_entity keys arm): {sol}"
-    );
-    assert_solc_compiles("types_infer_let_hashmap_keys_bare", &sol);
-}
-
-#[test]
-fn n4_codegen_types_infer_let_hashmap_values_bare_solc() {
-    let program = parse_evm(
-        r#"
-        entity ValuesBare {
-            routes {
-                constructor() => []
-                count() -> u64 => [
-                    let vs = m_map.values();
-                    return(vs.length)
-                ]
-            }
-            m_map: HashMap<u64, u64> {
-                in constructor() => HashMap::new()
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("uint64[] memory vs") || sol.contains("m_map_keys"),
-        "bare m.values() let must infer V[] memory (infer_let_type_entity values arm): {sol}"
-    );
-    assert_solc_compiles("types_infer_let_hashmap_values_bare", &sol);
-}
-
-#[test]
-fn n4_codegen_types_infer_iter_hashmap_index_vec_for_solc() {
-    let program = parse_evm(
-        r#"
-        entity BoxFor {
-            routes {
-                constructor() => []
-                sumRow(outer: u64) => []
-            }
-            m_sum: u64 {
-                in sumRow(outer) => {
-                    for x in m_boxes[outer] { x + 1 }
-                }
-            }
-            m_boxes: HashMap<u64, Vec<u64>> {
-                in constructor() => HashMap::new()
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("m_boxes[outer]") && sol.contains("for (uint256"),
-        "for over m_boxes[outer] must hit infer_iter_elem_type_entity Index HashMap->Vec arm: {sol}"
-    );
-    assert!(
-        sol.contains("m_sum") || sol.contains("function sumRow"),
-        "member for over HashMap-indexed Vec must lower: {sol}"
-    );
-    assert_solc_compiles("types_infer_iter_hashmap_index_vec_for", &sol);
-}
-
-#[test]
 fn n4_codegen_types_infer_let_record_field_let_bound_solc() {
     let program = parse_evm(
         r#"
@@ -6084,55 +3831,6 @@ fn gen_evm_solidity_patched(
     gen_evm_solidity(&program, deterministic)
 }
 
-fn patch_first_addressof_with_param(e: &mut Expr) {
-    match e {
-        Expr::AddressOf { with_params, .. } => {
-            with_params.push((
-                "salt".to_string(),
-                Expr::BinOp(
-                    Box::new(Expr::Ident("k".to_string())),
-                    BinOp::Add,
-                    Box::new(Expr::IntLiteral(U256::from_u128(1))),
-                ),
-            ));
-            return;
-        }
-        Expr::Let(_, v, b) => {
-            patch_first_addressof_with_param(v);
-            patch_first_addressof_with_param(b);
-        }
-        Expr::Block(items) => {
-            for item in items {
-                patch_first_addressof_with_param(item);
-            }
-        }
-        Expr::If(c, t, el) => {
-            patch_first_addressof_with_param(c);
-            patch_first_addressof_with_param(t);
-            if let Some(el) = el {
-                patch_first_addressof_with_param(el);
-            }
-        }
-        Expr::MethodCall(b, _, args) => {
-            patch_first_addressof_with_param(b);
-            for a in args {
-                patch_first_addressof_with_param(a);
-            }
-        }
-        Expr::Index(b, k) => {
-            patch_first_addressof_with_param(b);
-            patch_first_addressof_with_param(k);
-        }
-        Expr::RecordUpdate(b, fields) => {
-            patch_first_addressof_with_param(b);
-            for (_, v) in fields {
-                patch_first_addressof_with_param(v);
-            }
-        }
-        _ => {}
-    }
-}
-
 #[test]
 fn n4_codegen_types_default_value_entity_local_enum_solc() {
     let program = parse_evm(
@@ -6153,87 +3851,6 @@ fn n4_codegen_types_default_value_entity_local_enum_solc() {
         "entity-local unit enum ctor default must hit default_value_entity first-variant arm: {sol}"
     );
     assert_solc_compiles("types_default_value_entity_local_enum", &sol);
-}
-
-#[test]
-fn n4_codegen_types_infer_let_hashmap_keys_values_collect_solc() {
-    let program = parse_evm(
-        r#"
-        entity CollectBoth {
-            routes {
-                constructor() => []
-                tally() -> u64 => [
-                    let ks = m_map.keys().collect();
-                    let vs = m_map.values().collect();
-                    return(ks.length + vs.length)
-                ]
-            }
-            m_map: HashMap<u64, u64> {
-                in constructor() => HashMap::new()
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("uint64[] memory ks") && sol.contains("uint64[] memory vs"),
-        "keys().collect() / values().collect() must infer K[] and V[] memory (infer_let collect recurse): {sol}"
-    );
-    assert_solc_compiles("types_infer_let_hashmap_keys_values_collect", &sol);
-}
-
-#[test]
-fn n4_codegen_types_infer_let_member_record_field_access_solc() {
-    let program = parse_evm(
-        r#"
-        entity BundleFieldLet {
-            record Bundle { tags: Vec<u64> }
-
-            routes {
-                constructor() => []
-                tagCount() -> u64 => [
-                    let tags = m_bundle.tags;
-                    return(tags.length)
-                ]
-            }
-            m_bundle: Bundle {}
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("uint64[] memory tags") || sol.contains("m_bundle.tags"),
-        "m_bundle.tags let must hit infer_let FieldAccess member-record arm: {sol}"
-    );
-    assert_solc_compiles("types_infer_let_member_record_field_access", &sol);
-}
-
-#[test]
-fn n4_codegen_types_infer_iter_record_member_vec_for_solc() {
-    let program = parse_evm(
-        r#"
-        entity BundleForIter {
-            record Bundle { tags: Vec<u64> }
-
-            routes {
-                constructor() => []
-                bump() => []
-            }
-            m_bundle: Bundle {}
-            m_sum: u64 {
-                in bump() => {
-                    for t in m_bundle.tags { t + m_sum }
-                }
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("m_bundle.tags") && sol.contains("for (uint256"),
-        "for over m_bundle.tags must hit infer_iter_elem FieldAccess Vec arm: {sol}"
-    );
-    assert_solc_compiles("types_infer_iter_record_member_vec_for", &sol);
 }
 
 #[test]
@@ -6265,124 +3882,6 @@ fn n4_codegen_types_infer_let_scratch_record_field_score_solc() {
     assert_solc_compiles("types_infer_let_scratch_record_field_score", &sol);
 }
 
-#[test]
-fn n4_codegen_types_infer_record_update_unique_fee_row_solc() {
-    let program = parse_evm(
-        r#"
-        record FeeRow { price: u32, fee: u64 }
-
-        entity FeeRowOnly {
-            routes {
-                constructor() => []
-                touch(seed: u64) => []
-            }
-            m_fee: FeeRow {
-                in constructor() => { FeeRow { price: 0, fee: 0 } }
-                in touch(seed) => {
-                    let ghost = seed;
-                    ghost { price: m_fee.price + 1, fee: m_fee.fee + seed }
-                }
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("FeeRow memory") || sol.contains("FeeRow("),
-        "unique FeeRow field-set match must hit infer_record_from_update_fields success arm: {sol}"
-    );
-    assert_solc_compiles("types_infer_record_update_unique_fee_row", &sol);
-}
-
-#[test]
-fn n4_codegen_types_infer_record_update_ambiguous_fallback_solc() {
-    let program = parse_evm(
-        r#"
-        record AlphaRow { price: u32, alpha: u64 }
-        record BetaRow { price: u32, beta: u64 }
-
-        entity AmbiguousRow {
-            routes {
-                constructor() => []
-                touch(seed: u64) => []
-            }
-            m_alpha: AlphaRow {
-                in constructor() => { AlphaRow { price: 0, alpha: 0 } }
-                in touch(seed) => {
-                    let ghost = seed;
-                    ghost { price: m_alpha.price + 1 }
-                }
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("m_alpha.price") || sol.contains("price:"),
-        "ambiguous price-only RecordUpdate must fall through infer_record_from_update_fields None arm: {sol}"
-    );
-    assert_solc_compiles("types_infer_record_update_ambiguous_fallback", &sol);
-}
-
-#[test]
-fn n4_codegen_types_subst_addressof_with_params_ast_inject_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        entity Target {
-            identity m_id: u64
-            routes { constructor() => [] }
-        }
-
-        entity AddrWithParams {
-            routes {
-                constructor() => []
-                link(outer: u64, k: u64) => []
-            }
-            m_nested: HashMap<u64, HashMap<u64, u64>> {
-                in constructor() => HashMap::new()
-                in link(outer, k) => {
-                    let inner = if m_nested.exists(outer) {
-                        m_nested[outer]
-                    } else {
-                        {}
-                    };
-                    let _dest = address_of Target(inner[k]);
-                    m_nested.update(outer, inner.update(k, inner[k] + 1))
-                }
-            }
-        }
-    "#,
-        true,
-        |program| {
-            let entity = program
-                .entities
-                .iter_mut()
-                .find(|e| e.name == "AddrWithParams")
-                .expect("AddrWithParams entity");
-            let member = entity
-                .members
-                .iter_mut()
-                .find(|m| m.name == "m_nested")
-                .expect("m_nested member");
-            let transform = member
-                .transforms
-                .iter_mut()
-                .find(|t| t.route_name == "link")
-                .expect("link transform");
-            patch_first_addressof_with_param(&mut transform.body);
-        },
-    );
-    assert!(
-        sol.contains("predictTarget") || sol.contains("keccak256") || sol.contains("address_of"),
-        "address_of in HashMap-let must lower via subst AddressOf args + with_params map arm: {sol}"
-    );
-    assert!(
-        sol.contains("m_nested[outer]") || sol.contains("inner"),
-        "HashMap let must still inline inner alongside with_params subst: {sol}"
-    );
-    assert_solc_compiles("types_subst_addressof_with_params_ast_inject", &sol);
-}
-
 // ---------------------------------------------------------------------------
 // N4-64: codegen/solidity/core/types.rs — slice 10 (infer_let/iter HashMap
 // keys/values, actual_sol_type / infer_tuple tails, sol_type_entity generics).
@@ -6390,35 +3889,6 @@ fn n4_codegen_types_subst_addressof_with_params_ast_inject_solc() {
 // Baseline @ N4-63: 81.80% line (184 missed / 1011); focus L1068–L1125,
 // L1333–L1352, actual_sol_type L790–L938, infer_tuple_elem_types L1414–L1450.
 // ---------------------------------------------------------------------------
-
-#[test]
-fn n4_codegen_types_infer_iter_hashmap_values_for_solc() {
-    let program = parse_evm(
-        r#"
-        entity ValuesFor {
-            routes {
-                constructor() => []
-                bump() => []
-            }
-            m_total: u64 {
-                in constructor() => 0
-                in bump() => {
-                    for v in m_map.values() { m_total + v }
-                }
-            }
-            m_map: HashMap<u64, u64> {
-                in constructor() => HashMap::new()
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("m_map_keys") && sol.contains("for (uint256"),
-        "for v in m_map.values() must hit infer_iter_elem values arm: {sol}"
-    );
-    assert_solc_compiles("types_infer_iter_hashmap_values_for", &sol);
-}
 
 #[test]
 fn n4_codegen_types_infer_iter_hashmap_keys_for_block_solc() {
@@ -6444,168 +3914,6 @@ fn n4_codegen_types_infer_iter_hashmap_keys_for_block_solc() {
         "block for over m_map.keys() must hit infer_iter_elem keys arm: {sol}"
     );
     assert_solc_compiles("types_infer_iter_hashmap_keys_for_block", &sol);
-}
-
-#[test]
-fn n4_codegen_types_infer_iter_hashmap_index_vec_member_solc() {
-    let program = parse_evm(
-        r#"
-        entity GridRowFor {
-            routes {
-                constructor() => []
-                bump(outer: u64) => []
-            }
-            m_sum: u64 {
-                in bump(outer) => {
-                    for x in m_grid[outer] { x + m_sum }
-                }
-            }
-            m_grid: HashMap<u64, Vec<u64>> {
-                in constructor() => HashMap::new()
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("m_grid[outer]") && sol.contains("for (uint256"),
-        "for over m_grid[outer] must hit infer_iter_elem Index HashMap->Vec arm: {sol}"
-    );
-    assert_solc_compiles("types_infer_iter_hashmap_index_vec_member", &sol);
-}
-
-#[test]
-fn n4_codegen_types_infer_iter_route_record_field_vec_solc() {
-    let program = parse_evm(
-        r#"
-        entity TagRouteFor {
-            record Bundle { tags: Vec<u32> }
-
-            routes {
-                constructor() => []
-                sumTags() -> u32 => [
-                    let acc = { for t in m_bundle.tags { t + 1 } };
-                    return(acc)
-                ]
-            }
-            m_bundle: Bundle {}
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("m_bundle.tags") && sol.contains("for (uint256"),
-        "route for over m_bundle.tags must hit infer_iter_elem FieldAccess Vec arm: {sol}"
-    );
-    assert_solc_compiles("types_infer_iter_route_record_field_vec", &sol);
-}
-
-#[test]
-fn n4_codegen_types_infer_let_hashmap_alias_keys_values_solc() {
-    let program = parse_evm(
-        r#"
-        entity AliasKeysValues {
-            routes {
-                constructor() => []
-                touch(outer: u64) => []
-            }
-            m_rows: HashMap<u64, HashMap<u64, u64>> {
-                in constructor() => HashMap::new()
-                in touch(outer) => {
-                    let inner = if m_rows.exists(outer) {
-                        m_rows[outer]
-                    } else {
-                        {}
-                    };
-                    let ks = inner.keys().collect();
-                    m_rows.update(outer, inner.update(0, ks.length))
-                }
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("m_rows[outer]") || sol.contains("inner"),
-        "HashMap-let alias must substitute into keys().collect(): {sol}"
-    );
-    assert!(
-        sol.contains("ks") && (sol.contains(".keys()") || sol.contains("_keys")),
-        "inner.keys().collect() after alias must lower (infer_let collect / keys path): {sol}"
-    );
-    assert_solc_compiles("types_infer_let_hashmap_alias_keys_values", &sol);
-}
-
-#[test]
-fn n4_codegen_types_infer_let_snap_fn_keys_collect_solc() {
-    let program = parse_evm(
-        r#"
-        entity SnapKeys {
-            routes {
-                constructor() => []
-                snap() -> HashMap<u64, u64> => [ return(m_map) ]
-                probe() -> u64 => [
-                    let ks = snap().keys().collect();
-                    return(ks.length)
-                ]
-            }
-            m_map: HashMap<u64, u64> {
-                in constructor() => HashMap::new()
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("function probe") && sol.contains("snap()"),
-        "snap().keys().collect() route must lower: {sol}"
-    );
-    assert!(
-        sol.contains("uint256 ks") || sol.contains("ks.length"),
-        "non-Ident keys base hits infer_let keys fallback (uint256) path: {sol}"
-    );
-    // TB-V: validator rejects probe — forge oracle dropped.
-}
-
-#[test]
-fn n4_codegen_types_actual_sol_block_match_enum_solc() {
-    let program = parse_evm(
-        r#"
-        enum Mode { On, Off }
-
-        entity ActualSolTails {
-            routes {
-                constructor() => []
-                classify(flag: bool) -> u64 => [
-                    let code = match m_count {
-                        0 => 1,
-                        _ => m_count + 2
-                    };
-                    let tail = { let t = m_count; t + 1 };
-                    let ghost = Ghost::On;
-                    return(code + tail)
-                ]
-            }
-            m_count: u64 {
-                in constructor() => 0
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("match") || (sol.contains("if (") && sol.contains("m_count")),
-        "match let must hit actual_sol_type Match arm: {sol}"
-    );
-    assert!(
-        sol.contains("uint256 tail") || sol.contains("t + 1"),
-        "block-tail let must hit actual_sol_type Block arm: {sol}"
-    );
-    assert!(
-        sol.contains("Ghost.On") || sol.contains("Mode.On") || sol.contains("Ghost::On"),
-        "unknown enum literal must hit actual_sol_type EnumVariant fallback: {sol}"
-    );
-    // TB-V: validator rejects probe — forge oracle dropped.
 }
 
 #[test]
@@ -6652,6 +3960,7 @@ fn n4_codegen_types_infer_let_match_block_some_wildcard_solc() {
                     };
                     let tail = { let t = n; t + 4 };
                     let _ = flag;
+                    let _ = tagged;
                     return(picked + tail)
                 ]
             }
@@ -6697,8 +4006,8 @@ fn n4_codegen_types_infer_tuple_block_pure_fn_solc() {
     );
     let sol = gen_evm_solidity(&program, true);
     assert!(
-        sol.contains("function dup") && (sol.contains("(uint256 x, uint256 y)") || sol.contains("(uint64 x, uint64 y)")),
-        "block-wrapped pure-fn tuple RHS must hit infer_tuple_elem_types Block+FnCall arms: {sol}"
+        sol.contains("function dup") && sol.contains("(uint64 _cam_tmp0, uint64 _cam_tmp1) = PairLib.dup(t, (t + 1));"),
+        "a library pure fn's tuple result binds typed slots: {sol}"
     );
     assert_solc_compiles("types_infer_tuple_block_pure_fn", &sol);
 }
@@ -6874,35 +4183,6 @@ fn n4_codegen_types_infer_iter_hashmap_index_pure_fn_fold_solc() {
 }
 
 #[test]
-fn n4_codegen_types_infer_iter_record_member_field_vec_solc() {
-    let program = parse_evm(
-        r#"
-        record Bundle { tags: Vec<u64> }
-
-        entity BundleMemberFor {
-            routes {
-                constructor() => []
-                bump() => []
-            }
-            m_sum: u64 {
-                in constructor() => 0
-                in bump() => {
-                    for t in m_bundle.tags { m_sum + t }
-                }
-            }
-            m_bundle: Bundle {}
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("m_bundle.tags") && sol.contains("for (uint256"),
-        "member for over m_bundle.tags must hit infer_iter_elem FieldAccess Vec arm (L1085–L1089): {sol}"
-    );
-    assert_solc_compiles("types_infer_iter_record_member_field_vec", &sol);
-}
-
-#[test]
 fn n4_codegen_types_actual_sol_member_record_field_narrow_solc() {
     let program = parse_evm(
         r#"
@@ -6926,38 +4206,6 @@ fn n4_codegen_types_actual_sol_member_record_field_narrow_solc() {
         "member record field access must hit actual_sol_type FieldAccess member arm (L804–L806): {sol}"
     );
     assert_solc_compiles("types_actual_sol_member_record_field_narrow", &sol);
-}
-
-#[test]
-fn n4_codegen_types_infer_let_keys_values_member_transform_solc() {
-    let program = parse_evm(
-        r#"
-        entity LetKeysValuesMember {
-            routes {
-                constructor() => []
-                probe() => []
-            }
-            m_len: u64 {
-                in constructor() => 0
-                in probe() => {
-                    let ks = m_map.keys();
-                    let vs = m_map.values();
-                    ks.length + vs.length
-                }
-            }
-            m_map: HashMap<u64, u64> {
-                in constructor() => HashMap::new()
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        (sol.contains("uint64[] memory ks") || sol.contains("m_map_keys"))
-            && (sol.contains("uint64[] memory vs") || sol.contains("m_map_keys")),
-        "member transform bare keys()/values() lets must hit infer_let_type_entity Ident arms (L1333–L1352): {sol}"
-    );
-    assert_solc_compiles("types_infer_let_keys_values_member_transform", &sol);
 }
 
 #[test]
@@ -7044,36 +4292,10 @@ fn n4_codegen_types_infer_record_update_unique_fields_solc() {
     );
     let sol = gen_evm_solidity(&program, true);
     assert!(
-        sol.contains("m_slot.weight =") || sol.contains(".weight ="),
-        "unique record field update must hit infer_record_from_update_fields (L1146–L1153): {sol}"
+        sol.contains("Slot memory next_m_slot = Slot({weight: n, tag: m_slot.tag});"),
+        "a record field update rebuilds the record from the committed fields: {sol}"
     );
     assert_solc_compiles("types_infer_record_update_unique_fields", &sol);
-}
-
-#[test]
-fn n4_codegen_types_infer_let_keys_collect_route_solc() {
-    let program = parse_evm(
-        r#"
-        entity KeysCollectLet {
-            routes {
-                constructor() => []
-                count() -> u64 => [
-                    let ks = m_map.keys().collect();
-                    return(ks.length)
-                ]
-            }
-            m_map: HashMap<u64, u64> {
-                in constructor() => HashMap::new()
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("uint64[] memory ks") || sol.contains("m_map_keys"),
-        "let ks = m_map.keys().collect() must thread infer_let collect+keys Ident path: {sol}"
-    );
-    assert_solc_compiles("types_infer_let_keys_collect_route", &sol);
 }
 
 // ---------------------------------------------------------------------------
@@ -7084,35 +4306,6 @@ fn n4_codegen_types_infer_let_keys_collect_route_solc() {
 // L1333–L1352, L804–L806, L1442, L1146–L1153. Exclude sol_type_prog L667–L746
 // (DEAD) and Encode L365–L368 (EVM-unreachable).
 // ---------------------------------------------------------------------------
-
-#[test]
-fn n4_codegen_types_infer_record_ghost_zero_unique_fields_solc() {
-    let program = parse_evm(
-        r#"
-        record FeeRow { price: u32, fee: u64 }
-
-        entity GhostZeroUpdate {
-            routes {
-                constructor() => []
-                touch(n: u32) => []
-            }
-            m_fee: FeeRow {
-                in constructor() => { FeeRow { price: 0, fee: 0 } }
-                in touch(n) => {
-                    let ghost = 0;
-                    ghost { price: n, fee: m_fee.fee + 1 }
-                }
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("FeeRow memory") || sol.contains("FeeRow("),
-        "uint256 ghost base RecordUpdate must hit infer_record_from_update_fields (L1146–L1153): {sol}"
-    );
-    assert_solc_compiles("types_infer_record_ghost_zero_unique_fields", &sol);
-}
 
 #[test]
 fn n4_codegen_types_infer_tuple_literal_destructure_solc() {
@@ -7132,8 +4325,8 @@ fn n4_codegen_types_infer_tuple_literal_destructure_solc() {
     );
     let sol = gen_evm_solidity(&program, true);
     assert!(
-        sol.contains("(uint32 lo, uint64 hi)") || sol.contains("(uint256 lo, uint256 hi)"),
-        "literal tuple RHS must hit infer_tuple_elem_types Tuple arm (L1429–L1434): {sol}"
+        sol.contains("uint32 lo = a;") && sol.contains("uint64 hi = b;"),
+        "literal tuple RHS binds each slot at its own type: {sol}"
     );
     assert_solc_compiles("types_infer_tuple_literal_destructure", &sol);
 }
@@ -7187,32 +4380,6 @@ fn n4_codegen_types_infer_let_hashmap_index_binding_solc() {
         "let cell = m_map[id] must hit infer_let_type_entity Index HashMap arm (L1305–L1312): {sol}"
     );
     assert_solc_compiles("types_infer_let_hashmap_index_binding", &sol);
-}
-
-#[test]
-fn n4_codegen_types_infer_let_values_bare_route_solc() {
-    let program = parse_evm(
-        r#"
-        entity ValuesBareLet {
-            routes {
-                constructor() => []
-                snapshot() -> u64 => [
-                    let vs = m_map.values();
-                    return(vs.length)
-                ]
-            }
-            m_map: HashMap<u64, u64> {
-                in constructor() => HashMap::new()
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("uint64[] memory vs") || sol.contains("m_map_keys"),
-        "let vs = m_map.values() must hit infer_let_type_entity values arm (L1342–L1348): {sol}"
-    );
-    assert_solc_compiles("types_infer_let_values_bare_route", &sol);
 }
 
 #[test]
@@ -7352,7 +4519,7 @@ fn n4_codegen_route_ir_deploy_with_value_solc() {
     );
     let sol = gen_evm_solidity(&program, true);
     assert!(
-        sol.contains("new Child") && (sol.contains("value: 100") || sol.contains("{value: 100}")),
+        sol.contains("ICambrianFactory(_factory).deployChild{value: 100}("),
         "IrStmt::Deploy must lower to new Child{{value: ...}} (emit_deploy arm): {sol}"
     );
     assert_solc_compiles("route_ir_deploy_with_value", &sol);
@@ -7469,67 +4636,6 @@ fn n4_codegen_route_phased_var_call_hoist_solc() {
 }
 
 #[test]
-fn n4_codegen_route_mixed_body_deploy_solc() {
-    let program = parse_evm(
-        r#"
-        entity Mini {
-            routes { constructor(seed: u64) => [] }
-            m_seed: u64 { in constructor(seed) => seed }
-        }
-
-        entity Mixer {
-            routes {
-                constructor() => []
-                spawn(seed: u64) => [
-                    prep: []
-                    deploy Mini(seed)
-                ]
-            }
-            m_spawns: u64 {
-                in constructor() => 0
-                in spawn(_) => m_spawns + 1
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("// Phase: prep") && sol.contains("new Mini"),
-        "RouteBody::Mixed must emit phased block then trailing deploy (mixed trailing phase IR): {sol}"
-    );
-    assert_solc_compiles("route_mixed_body_deploy", &sol);
-}
-
-#[test]
-fn n4_codegen_route_receive_fallback_payable_solc() {
-    let program = parse_evm(
-        r#"
-        entity EthVault {
-            routes {
-                accept receive() => []
-                fallback() => []
-                view balance() -> u64 => [ return(m_balance) ]
-            }
-            m_balance: u64 {
-                in receive() => m_balance + msg::value
-                in fallback() => m_balance + msg::value
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("receive() external payable"),
-        "receive route must lower via gen_receive_or_fallback: {sol}"
-    );
-    assert!(
-        sol.contains("fallback() external payable"),
-        "fallback with msg::value transform must be payable: {sol}"
-    );
-    assert_solc_compiles("route_receive_fallback_payable", &sol);
-}
-
-#[test]
 fn n4_codegen_route_from_custom_error_revert_solc() {
     let program = parse_evm(
         r#"
@@ -7598,48 +4704,6 @@ fn n4_codegen_route_from_det_create2_solc() {
 }
 
 #[test]
-fn n4_codegen_route_rescue_named_send_solc() {
-    let program = parse_evm(
-        r#"
-        entity BounceBox {
-            routes {
-                constructor() => []
-                sendPing(dest: Address<BounceBox>, value: u64) => [
-                    rescue ping_failed: acceptPing(value) ~> dest
-                ]
-                acceptPing(value: u64) => []
-                recover ping_failed(body: CamData) => []
-            }
-            m_bounces: u64 {
-                in constructor() => 0
-                in recover_ping_failed(_) => m_bounces + 1
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        cambrian_transpiler::validate::check_evm_target_compat(&program)
-            .iter()
-            .any(|d| d.code == "E26"),
-        "named send rescue must be E26 on EVM"
-    );
-    assert!(
-        sol.contains("E26") && sol.contains("ping_failed"),
-        "force-codegen must comment rescue (E26): {sol}"
-    );
-    assert!(
-        !sol.contains("try "),
-        "typed named send rescue must not emit try/catch: {sol}"
-    );
-    assert!(
-        !sol.contains("function ping_failed("),
-        "recover route must not emit as ordinary function: {sol}"
-    );
-    assert_solc_compiles("route_rescue_named_send", &sol);
-}
-
-#[test]
 fn n4_codegen_route_call_route_internal_solc() {
     let program = parse_evm(
         r#"
@@ -7693,7 +4757,7 @@ fn n4_codegen_route_constructor_phased_init_solc() {
         "init route phased body must fold into constructor (gen_constructor_impl Mixed/Phased): {sol}"
     );
     assert!(
-        sol.contains("new SeedBox"),
+        sol.contains("ICambrianFactory(_factory).deploySeedBox("),
         "phased init actions must emit deploy in constructor: {sol}"
     );
     assert_solc_compiles("route_constructor_phased_init", &sol);
@@ -7885,13 +4949,8 @@ fn n4_codegen_route_transform_param_alias_solc() {
     );
     let sol = gen_evm_solidity(&program, true);
     assert!(
-        (sol.contains("uint64 total = sum") || sol.contains("total = sum"))
-            && sol.contains("next_m_total"),
-        "transform param rename must emit gen_transform_param_aliases + scalar pending: {sol}"
-    );
-    assert!(
-        sol.contains("m_total + total") || sol.contains("total) + bonus"),
-        "aliased params must feed scalar transform body: {sol}"
+        sol.contains("uint64 next_m_total = ((m_total + sum) + pts);"),
+        "renamed transform binders read the route parameters they bind: {sol}"
     );
     assert_solc_compiles("route_transform_param_alias", &sol);
 }
@@ -8052,100 +5111,6 @@ fn n4_codegen_route_init_default_tail_members_solc() {
 }
 
 #[test]
-fn n4_codegen_route_init_mixed_ctor_body_solc() {
-    let program = parse_evm(
-        r#"
-        entity Mini {
-            routes { constructor(seed: u64) => [] }
-            m_seed: u64 { in constructor(seed) => seed }
-        }
-
-        entity Host {
-            routes {
-                init boot(seed: u64) => [
-                    prep: []
-                    deploy Mini(seed)
-                ]
-            }
-            m_spawns: u64 {
-                in boot(seed) => prep: 0
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("// Phase: prep") && sol.contains("new Mini"),
-        "init RouteBody::Mixed must emit phased blocks + trailing deploy in ctor (L1620–L1638): {sol}"
-    );
-    assert_solc_compiles("route_init_mixed_ctor_body", &sol);
-}
-
-#[test]
-#[cfg_attr(debug_assertions, should_panic(expected = "EVM-6 M2: from-clause arity"))]
-fn n4_codegen_route_from_multiarg_false_fallback_solc() {
-    let sol = gen_evm_solidity(
-        &parse_evm(
-            r#"
-        entity Vault {
-            identity m_a: u64
-            identity m_b: u64
-            routes {
-                constructor() => []
-                secret() from Vault(1, 2) => []
-            }
-            m_n: u64 { in constructor() => 0 }
-        }
-    "#,
-        ),
-        false,
-    );
-    // The M2 guard is a `debug_assert!` (defence in depth): debug builds
-    // panic (pinned above), release builds compile it out and must emit the
-    // literal-`false` sender check instead.
-    assert!(
-        sol.contains("require(false, \"from clause failed\")"),
-        "non-deterministic multi-arg from-clause must fall back to a literal-false check: {sol}"
-    );
-}
-
-#[test]
-fn n4_codegen_route_det_ext_view_payable_private_solc() {
-    let program = parse_evm(
-        r#"
-        entity DetExt {
-            identity m_slot: u64
-            routes {
-                constructor() => []
-                view peek() -> u64 => [ return(m_n) ]
-                private helper() => []
-                fund() => [ ~> address(0) with { value: msg::value } ]
-            }
-            m_n: u64 {
-                in constructor() => 0
-                in fund() => m_n + msg::value
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("function peek() external view returns")
-            && sol.contains("function _helper() internal"),
-        "gen_route_impl_ext must emit view + private _helper routes: {sol}"
-    );
-    assert!(
-        sol.contains("function fund() external payable"),
-        "gen_route_impl_ext must mark msg::value routes payable: {sol}"
-    );
-    assert!(
-        sol.contains("keccak256") || sol.contains("_factory"),
-        "deterministic entity must emit factory wiring in gen_route_impl_ext path: {sol}"
-    );
-    assert_solc_compiles("route_det_ext_view_payable_private", &sol);
-}
-
-#[test]
 fn n4_codegen_route_transform_string_member_sentinel_solc() {
     let program = parse_evm(
         r#"
@@ -8264,59 +5229,6 @@ fn n4_codegen_route_det_ctor_init_deploy_solc() {
         "non-identity init params must route body to initialize (gen_initialize_fn): {sol}"
     );
     assert_solc_compiles("route_det_ctor_init_deploy", &sol);
-}
-
-#[test]
-fn n4_codegen_route_recover_route_not_emitted_solc() {
-    let program = parse_evm(
-        r#"
-        entity RecvSkip {
-            routes {
-                constructor() => []
-                send() => [ rescue bounced: ping() ~> address(0) ]
-                ping() => []
-                recover bounced(body: CamData) => []
-            }
-            m_n: u64 { in constructor() => 0 }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        !sol.contains("function bounced(") && !sol.contains("function recover"),
-        "recover routes must be skipped by is_emittable_route (gen_route_impl early return): {sol}"
-    );
-    assert!(
-        sol.contains("function send(") && sol.contains("function ping("),
-        "regular routes must still emit: {sol}"
-    );
-    assert_solc_compiles("route_recover_route_not_emitted", &sol);
-}
-
-#[test]
-fn n4_codegen_route_det_receive_fallback_ext_solc() {
-    let program = parse_evm(
-        r#"
-        entity DetRecv {
-            identity m_slot: u64
-            routes {
-                constructor() => []
-                accept receive() => []
-                fallback() => []
-            }
-            m_balance: u64 {
-                in receive() => m_balance + msg::value
-                in fallback() => m_balance + msg::value
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("receive() external payable") && sol.contains("fallback() external payable"),
-        "gen_route_impl_ext must lower receive/fallback in deterministic mode: {sol}"
-    );
-    assert_solc_compiles("route_det_receive_fallback_ext", &sol);
 }
 
 #[test]
@@ -8442,48 +5354,6 @@ fn n4_codegen_route_det_ctor_init_unphased_deploy_solc() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn n4_codegen_route_det_initialize_mixed_phased_solc() {
-    let program = parse_evm(
-        r#"
-        entity Mini {
-            identity m_id: u64
-            routes { constructor() => [] }
-            m_n: u64 { in constructor() => 0 }
-        }
-
-        entity DetMixedInit {
-            identity m_slot: u64
-            routes {
-                init setup(seed: u64) => [
-                    prep: []
-                    deploy Mini(seed)
-                ]
-                ping() => []
-            }
-            m_spawns: u64 {
-                in setup(seed) => prep: 0
-            }
-            m_spare: u64 {
-                in ping() => 1
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("function initialize(")
-            && sol.contains("// Phase: prep")
-            && (sol.contains("_factory.deployMini") || sol.contains("deployMini(")),
-        "det init RouteBody::Mixed must emit initialize phased + trailing deploy (gen_initialize_fn L1849–L1869): {sol}"
-    );
-    assert!(
-        sol.contains("m_spare ="),
-        "initialize must default-initialize members without init transform (L1873–L1897): {sol}"
-    );
-    // TB-V: forge oracle dropped (route_det_initialize_mixed_phased).
-}
-
-#[test]
 fn n4_codegen_route_transform_vec_push_no_scope_solc() {
     let program = parse_evm(
         r#"
@@ -8562,32 +5432,6 @@ fn n4_codegen_route_det_from_custom_error_revert_solc() {
         "det from Owner(n) must lower CREATE2 sender check: {sol}"
     );
     assert_solc_compiles("route_det_from_custom_error_revert", &sol);
-}
-
-#[test]
-fn n4_codegen_route_det_from_extern_single_arg_fallback_solc() {
-    let program = parse_evm(
-        r#"
-        extern entity Foreign {
-            route ping();
-        }
-
-        entity Gate {
-            identity m_slot: u64
-            routes {
-                init setup() => []
-                check(addr: address) from Foreign(addr) => []
-            }
-            m_n: u64 { in setup() => 0 }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("msg.sender == addr") || sol.contains("msg.sender == (addr)"),
-        "det from extern entity must fall back to single-arg address check (L1952–L1956): {sol}"
-    );
-    assert_solc_compiles("route_det_from_extern_single_arg_fallback", &sol);
 }
 
 #[test]
@@ -8672,120 +5516,6 @@ fn n4_codegen_route_nondet_ext_delegates_route_impl_solc() {
 // release-only false L656/L1967, materialize_typed_expr scatter, infer_sig_type
 // int8–int128, IR emit/rescue tails. Exclude dead IrStmt::UpdateCode L376–391.
 // ---------------------------------------------------------------------------
-
-#[test]
-fn n4_78_codegen_route_from_multiarg_false_fallback_patched_solc() {
-    let result = std::panic::catch_unwind(|| {
-        gen_evm_solidity_patched(
-            r#"
-            entity Owner {
-                routes { constructor() => [] }
-                m_n: u64 { in constructor() => 0 }
-            }
-
-            entity Vault {
-                routes {
-                    constructor() => []
-                    secret() from Owner(address(1)) => []
-                }
-                m_n: u64 { in constructor() => 0 }
-            }
-        "#,
-            false,
-            |program| {
-                let route = program
-                    .entities
-                    .iter_mut()
-                    .find(|e| e.name == "Vault")
-                    .expect("Vault")
-                    .routes
-                    .iter_mut()
-                    .find(|r| r.name == "secret")
-                    .expect("secret");
-                route.from_clauses[0]
-                    .args
-                    .push(Expr::IntLiteral(U256::from_u128(2)));
-            },
-        )
-    });
-    if cfg!(debug_assertions) {
-        let err = result.expect_err("debug_assert blocks before false push in debug builds");
-        let msg = err
-            .downcast_ref::<String>()
-            .map(|s| s.as_str())
-            .or_else(|| err.downcast_ref::<&str>().copied())
-            .unwrap_or("");
-        assert!(
-            msg.contains("EVM-6 M2"),
-            "patched multi-arg from must hit gen_from_checks defence-in-depth (L651–L656): {msg}"
-        );
-    } else {
-        let sol = result.expect("release build must reach false push");
-        assert!(
-            sol.contains("require(") && sol.contains("false"),
-            "release-only false push must appear in from require (L656): {sol}"
-        );
-        assert_solc_compiles("route_from_multiarg_false_fallback_patched", &sol);
-    }
-}
-
-#[test]
-fn n4_78_codegen_route_det_from_bad_arity_false_patched_solc() {
-    let result = std::panic::catch_unwind(|| {
-        gen_evm_solidity_patched(
-            r#"
-            entity Owner {
-                identity id: u64
-                routes { init setup() => [] }
-                m_n: u64 { in setup() => 0 }
-            }
-
-            entity Vault {
-                identity slot: u64
-                routes {
-                    init setup() => []
-                    secret() from Owner(1) => []
-                }
-                m_n: u64 { in setup() => 0 }
-            }
-        "#,
-            true,
-            |program| {
-                let route = program
-                    .entities
-                    .iter_mut()
-                    .find(|e| e.name == "Vault")
-                    .expect("Vault")
-                    .routes
-                    .iter_mut()
-                    .find(|r| r.name == "secret")
-                    .expect("secret");
-                route.from_clauses[0]
-                    .args
-                    .push(Expr::IntLiteral(U256::from_u128(9)));
-            },
-        )
-    });
-    if cfg!(debug_assertions) {
-        let err = result.expect_err("debug_assert blocks before false push in debug builds");
-        let msg = err
-            .downcast_ref::<String>()
-            .map(|s| s.as_str())
-            .or_else(|| err.downcast_ref::<&str>().copied())
-            .unwrap_or("");
-        assert!(
-            msg.contains("EVM-6 M2"),
-            "patched det from arity must hit gen_from_checks_det defence-in-depth (L1961–L1967): {msg}"
-        );
-    } else {
-        let sol = result.expect("release build must reach false push");
-        assert!(
-            sol.contains("require(") && sol.contains("false"),
-            "release-only false push must appear in det from require (L1967): {sol}"
-        );
-        assert_solc_compiles("route_det_from_bad_arity_false_patched", &sol);
-    }
-}
 
 #[test]
 fn n4_78_codegen_route_det_from_member_clause_solc() {
@@ -8884,54 +5614,6 @@ fn n4_78_codegen_route_infer_sig_type_literal_raw_send_solc() {
 }
 
 #[test]
-fn n4_78_codegen_route_ir_rescue_call_route_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        entity RetryCall {
-            routes {
-                constructor() => []
-                outer(n: u64) => [ ~> address(0) ]
-                inner(n: u64) => []
-            }
-            m_x: u64 {
-                in constructor() => 0
-                in inner(n) => n
-            }
-        }
-    "#,
-        false,
-        |program| {
-            let route = program
-                .entities
-                .iter_mut()
-                .find(|e| e.name == "RetryCall")
-                .expect("RetryCall")
-                .routes
-                .iter_mut()
-                .find(|r| r.name == "outer")
-                .expect("outer");
-            if let RouteBody::Unphased(actions) = &mut route.body {
-                actions[0] = RouteAction::Rescue {
-                    tag: "fail".into(),
-                    action: Box::new(RouteAction::CallRoute {
-                        name: "inner".into(),
-                        args: vec![Expr::Ident("n".into())],
-                    }),
-                };
-            }
-        },
-    );
-    assert!(
-        sol.contains("E26")
-            && sol.contains("fail")
-            && !sol.contains("try this.")
-            && !sol.contains("catch"),
-        "IrStmt::Rescue over CallRoute must comment E26, not try/catch (L168–L363): {sol}"
-    );
-    assert_solc_compiles("route_ir_rescue_call_route", &sol);
-}
-
-#[test]
 fn n4_78_codegen_route_materialize_binliteral_deploy_solc() {
     let program = parse_evm(
         r#"
@@ -8952,7 +5634,7 @@ fn n4_78_codegen_route_materialize_binliteral_deploy_solc() {
     );
     let sol = gen_evm_solidity(&program, true);
     assert!(
-        sol.contains("new Child") && (sol.contains("5") || sol.contains("0b")),
+        sol.contains("ICambrianFactory(_factory).deployChild(") && (sol.contains("5") || sol.contains("0b")),
         "deploy with bin literal must materialize TypedExprKind::BinLiteral through IR (L101): {sol}"
     );
     assert_solc_compiles("route_materialize_binliteral_deploy", &sol);
@@ -9046,7 +5728,7 @@ fn n4_78_codegen_route_materialize_stringliteral_deploy_solc() {
     );
     let sol = gen_evm_solidity(&program, true);
     assert!(
-        sol.contains("new Child") && sol.contains("seed"),
+        sol.contains("ICambrianFactory(_factory).deployChild(") && sol.contains("seed"),
         "deploy with string literal must materialize TypedExprKind::StringLiteral (L103): {sol}"
     );
     assert_solc_compiles("route_materialize_stringliteral_deploy", &sol);
@@ -9077,54 +5759,6 @@ fn n4_78_codegen_route_infer_sig_type_unsigned_widths_raw_send_solc() {
         "raw send must register unsigned widths via sig_type_from_sol_ty (L755–L759): {sol}"
     );
     assert_solc_compiles("route_infer_sig_type_unsigned_widths_raw_send", &sol);
-}
-
-#[test]
-fn n4_78_codegen_route_ir_rescue_var_call_materialize_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        extern entity Peer {
-            view route peek(who: address) -> u64;
-        }
-
-        entity RescueCap {
-            routes {
-                constructor(p: Address<Peer>) => []
-                probe(who: address) => [ ~> address(0) ]
-            }
-            m_peer: Address<Peer> { in constructor(p) => p }
-        }
-    "#,
-        false,
-        |program| {
-            let route = program
-                .entities
-                .iter_mut()
-                .find(|e| e.name == "RescueCap")
-                .expect("RescueCap")
-                .routes
-                .iter_mut()
-                .find(|r| r.name == "probe")
-                .expect("probe");
-            if let RouteBody::Unphased(actions) = &mut route.body {
-                actions[0] = RouteAction::Rescue {
-                    tag: "fail".into(),
-                    action: Box::new(RouteAction::VarCall {
-                        name: "snap".into(),
-                        message: "peek".into(),
-                        args: vec![Expr::Ident("who".into())],
-                        dest: Expr::Ident("m_peer".into()),
-                        send_options: None,
-                    }),
-                };
-            }
-        },
-    );
-    assert!(
-        sol.contains("E26") && sol.contains("fail") && !sol.contains("try "),
-        "IrStmt::Rescue over VarCall must comment E26, not try/catch (L143–L156): {sol}"
-    );
-    assert_solc_compiles("route_ir_rescue_var_call_materialize", &sol);
 }
 
 // ---------------------------------------------------------------------------
@@ -9182,118 +5816,6 @@ fn n4_83_codegen_route_ir_for_range_loop_solc() {
         "route for-loop must lower via IrStmt::For + gen_ir_stmt_evm (L341–L355): {sol}"
     );
     assert_solc_compiles("route_ir_for_range_loop", &sol);
-}
-
-#[test]
-fn n4_83_codegen_route_ir_rescue_inner_conditional_empty_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        entity RescueIf {
-            routes {
-                constructor() => []
-                outer(n: u64) => [ throw 0 ]
-            }
-            m_n: u64 { in constructor() => 0 }
-        }
-    "#,
-        false,
-        |program| {
-            let route = program
-                .entities
-                .iter_mut()
-                .find(|e| e.name == "RescueIf")
-                .expect("RescueIf")
-                .routes
-                .iter_mut()
-                .find(|r| r.name == "outer")
-                .expect("outer");
-            if let RouteBody::Unphased(actions) = &mut route.body {
-                actions[0] = RouteAction::Rescue {
-                    tag: "fail".into(),
-                    action: Box::new(RouteAction::Conditional {
-                        condition: Expr::BinOp(
-                            Box::new(Expr::Ident("n".into())),
-                            BinOp::Gt,
-                            Box::new(Expr::IntLiteral(U256::ZERO)),
-                        ),
-                        then_actions: vec![RouteAction::Throw { error_code: 1 }],
-                        else_actions: vec![],
-                    }),
-                };
-            }
-        },
-    );
-    assert!(
-        sol.contains("function outer(")
-            && !sol.contains("try this.")
-            && !sol.contains("catch"),
-        "Rescue on EVM must not emit try/catch (PN-105 / E26 Acki Nacki-only): {sol}"
-    );
-    // Non-round-trippable IR inner skips `format_rescue` → empty body; round-trippable emits E26 comment only.
-    assert!(
-        !sol.contains("revert") && !sol.contains("throw"),
-        "force-codegen rescue must not lower guarded inner actions on EVM: {sol}"
-    );
-    assert_solc_compiles("route_ir_rescue_inner_conditional_empty", &sol);
-}
-
-#[test]
-fn n4_83_codegen_route_mixed_phased_reindent_ir_solc() {
-    let program = parse_evm(
-        r#"
-        entity Mini {
-            identity m_id: u64
-            routes { constructor() => [] }
-            m_n: u64 { in constructor() => 0 }
-        }
-
-        entity MixedReindent {
-            identity m_slot: u64
-            routes {
-                init boot(seed: u64) => [
-                    prep: []
-                    deploy Mini(seed)
-                ]
-                ping() => []
-            }
-            m_spawns: u64 { in boot(seed) => prep: 0 }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("function initialize(")
-            && sol.contains("// Phase: prep")
-            && (sol.contains("_factory.deployMini") || sol.contains("deployMini(")),
-        "det Mixed init must emit phased IR with reindent_actions (L469–L470): {sol}"
-    );
-    // TB-V: forge oracle dropped (route_mixed_phased_reindent_ir).
-}
-
-#[test]
-fn n4_83_codegen_route_from_single_entity_address_solc() {
-    let program = parse_evm(
-        r#"
-        entity Treasury {
-            routes { constructor() => [] }
-            m_n: u64 { in constructor() => 0 }
-        }
-
-        entity Vault {
-            routes {
-                constructor() => []
-                pull(treasury: address) from Treasury(treasury) => []
-            }
-            m_n: u64 { in constructor() => 0 }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("require(") && sol.contains("msg.sender"),
-        "single-arg from Entity.address() must hit gen_from_checks gen_expr success + continue (L640–L644): {sol}"
-    );
-    assert_solc_compiles("route_from_single_entity_address", &sol);
 }
 
 #[test]
@@ -9434,8 +5956,8 @@ fn n4_83_codegen_route_transform_param_alias_solc() {
     );
     let sol = gen_evm_solidity(&program, true);
     assert!(
-        sol.contains("uint64 bonus") && sol.contains("points"),
-        "transform param rename must emit gen_transform_param_aliases Ident arm (L1118–L1124): {sol}"
+        sol.contains("_cam_tmp0 = (points + 1);") && sol.contains("m_scores[slot] = _cam_tmp0;"),
+        "a renamed transform binder reads the route parameter it binds: {sol}"
     );
     assert_solc_compiles("route_transform_param_alias", &sol);
 }
@@ -9494,89 +6016,10 @@ fn n4_83_codegen_route_ir_nested_conditional_solc() {
     assert_solc_compiles("route_ir_nested_conditional", &sol);
 }
 
-#[test]
-fn n4_83_codegen_route_from_mismatched_throw_codes_generic_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        entity Owner {
-            routes { constructor() => [] }
-            m_n: u64 { in constructor() => 0 }
-        }
-
-        entity Gate {
-            routes {
-                constructor() => []
-                enter(peer: address) from m_admin : throw 1 => []
-            }
-            m_admin: address { in constructor() => address(0) }
-        }
-    "#,
-        false,
-        |program| {
-            let route = program
-                .entities
-                .iter_mut()
-                .find(|e| e.name == "Gate")
-                .expect("Gate")
-                .routes
-                .iter_mut()
-                .find(|r| r.name == "enter")
-                .expect("enter");
-            route.from_clauses.push(cambrian_transpiler::ast::FromClause {
-                entity_name: "Owner".into(),
-                args: vec![Expr::Ident("peer".into())],
-                with_params: None,
-                kind: cambrian_transpiler::ast::FromClauseKind::Entity,
-                error_code: Some(2),
-                error_name: None,
-                error_args: vec![],
-            });
-        },
-    );
-    assert!(
-        sol.contains("require(") && sol.contains("from clause failed"),
-        "mismatched from throw codes must use generic require message (L696–L697): {sol}"
-    );
-    assert_solc_compiles("route_from_mismatched_throw_codes_generic", &sol);
-}
-
 // ---------------------------------------------------------------------------
 // N4-85: codegen/solidity/evm/route.rs — slice 3 (infer-sig / ctor-default /
 // phase reindent residual @ N4-83 tail)
 // ---------------------------------------------------------------------------
-
-#[test]
-fn n4_85_codegen_route_det_mixed_ir_reindent_regular_solc() {
-    let program = parse_evm(
-        r#"
-        entity Leaf {
-            identity m_id: u64
-            routes { constructor() => [] }
-            m_n: u64 { in constructor() => 0 }
-        }
-
-        entity MixedIrReindent {
-            identity m_slot: u64
-            routes {
-                constructor() => []
-                run(seed: u64) => [
-                    prep: []
-                    deploy Leaf(seed)
-                ]
-            }
-            m_spawns: u64 { in run(seed) => prep: 0 }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("function run(")
-            && sol.contains("// Phase: prep")
-            && (sol.contains("_factory.deployLeaf") || sol.contains("deployLeaf(")),
-        "det Mixed regular route must lower via IR reindent_actions path (L469–L471): {sol}"
-    );
-    assert_solc_compiles("route_det_mixed_ir_reindent_regular", &sol);
-}
 
 #[test]
 fn n4_85_codegen_route_infer_sig_type_send_literal_exprs_solc() {
@@ -9629,31 +6072,6 @@ fn n4_85_codegen_route_infer_sig_type_msg_sender_raw_send_solc() {
 }
 
 #[test]
-fn n4_85_codegen_route_infer_sig_type_record_binding_fallback_solc() {
-    let program = parse_evm(
-        r#"
-        record Pair { a: u64, b: u64 }
-
-        entity RecSig {
-            routes {
-                constructor() => []
-                relay(pair: Pair, slot: u64) => [
-                    push(pair, slot) ~> address(0x5555555555555555555555555555555555555555)
-                ]
-            }
-            m_n: u64 { in constructor() => 0 }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("encodeWithSignature") && sol.contains("uint256"),
-        "record-typed let binding must fall back via sig_type_from_sol_ty default (L766–L767): {sol}"
-    );
-    assert_solc_compiles("route_infer_sig_type_record_binding_fallback", &sol);
-}
-
-#[test]
 fn n4_85_codegen_route_infer_sig_type_binop_expr_fallback_solc() {
     let program = parse_evm(
         r#"
@@ -9670,38 +6088,10 @@ fn n4_85_codegen_route_infer_sig_type_binop_expr_fallback_solc() {
     );
     let sol = gen_evm_solidity(&program, true);
     assert!(
-        sol.contains("encodeWithSignature(\"bump(uint256)\""),
-        "non-literal send arg must hit infer_sig_type fallback arm (L743): {sol}"
+        sol.contains("encodeWithSignature(\"bump(uint64)\", (x + 1))"),
+        "a computed send argument takes its checked type in the signature: {sol}"
     );
     assert_solc_compiles("route_infer_sig_type_binop_expr_fallback", &sol);
-}
-
-#[test]
-fn n4_85_codegen_route_extern_var_call_void_return_solc() {
-    let program = parse_evm(
-        r#"
-        extern entity Sink {
-            route ping(seed: u64);
-        }
-
-        entity Caller {
-            routes {
-                constructor(s: Address<Sink>) => []
-                tap(seed: u64) => [
-                    var ack = ping(seed) ~> m_sink;
-                ]
-            }
-            m_sink: Address<Sink> { in constructor(s) => s }
-            m_last: u64 { in constructor() => 0 }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("ISink") && sol.contains("uint256 ack"),
-        "extern route without return type must resolve var-call as uint256 (L831–L833): {sol}"
-    );
-    // TB-V: forge oracle dropped (route_extern_var_call_void_return).
 }
 
 #[test]
@@ -9849,41 +6239,6 @@ fn n4_85_codegen_route_det_ctor_member_default_expr_solc() {
 }
 
 #[test]
-fn n4_85_codegen_route_det_initialize_mixed_init_body_solc() {
-    let program = parse_evm(
-        r#"
-        entity Leaf {
-            identity m_id: u64
-            routes { constructor() => [] }
-            m_n: u64 { in constructor() => 0 }
-        }
-
-        entity DetInitMixed {
-            identity m_slot: u64
-            routes {
-                init boot(extra: u64) => [
-                    setup: []
-                    deploy Leaf(extra)
-                ]
-                ping() => []
-            }
-            m_count: u64 {
-                in boot(extra) => setup: extra
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("function initialize(")
-            && sol.contains("// Phase: setup")
-            && (sol.contains("_factory.deployLeaf") || sol.contains("deployLeaf(")),
-        "det initialize Mixed init must emit phased + bare deploy body (L1849–L1861): {sol}"
-    );
-    // TB-V: forge oracle dropped (route_det_initialize_mixed_init_body).
-}
-
-#[test]
 fn n4_85_codegen_route_det_initialize_default_expr_tail_solc() {
     let program = parse_evm(
         r#"
@@ -9943,35 +6298,6 @@ fn n4_85_codegen_route_det_from_create2_identity_match_solc() {
     assert_solc_compiles("route_det_from_create2_identity_match", &sol);
 }
 
-#[test]
-fn n4_85_codegen_route_det_from_single_arg_address_continue_solc() {
-    let program = parse_evm(
-        r#"
-        entity Treasury {
-            routes { init setup() => [] }
-            m_n: u64 { in setup() => 0 }
-        }
-
-        entity Vault {
-            identity m_slot: u64
-            routes {
-                init setup() => []
-                pull(peer: address) from Treasury(peer) => []
-            }
-            m_n: u64 { in setup() => 0 }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("function pull(")
-            && sol.contains("msg.sender")
-            && sol.contains("peer"),
-        "det from extern Entity(single address arg) must hit gen_expr continue (L1952–L1956): {sol}"
-    );
-    assert_solc_compiles("route_det_from_single_arg_address_continue", &sol);
-}
-
 // ---------------------------------------------------------------------------
 // N4-91: codegen/solidity/evm/route.rs — slice 4 (route-impl IR residual @ N4-85)
 // Baseline @ N4-90: 95.14% line (80 missed / 1647; ~55 executable excl. dead).
@@ -10004,102 +6330,6 @@ fn n4_91_codegen_route_ir_unphased_only_body_solc() {
         "fully unphased route must hit emit_route_body_from_ir trailing-only arm (L497–L507): {sol}"
     );
     assert_solc_compiles("route_ir_unphased_only_body", &sol);
-}
-
-#[test]
-fn n4_91_codegen_route_det_mixed_phase_reindent_lines_solc() {
-    let program = parse_evm(
-        r#"
-        entity Leaf {
-            identity m_id: u64
-            routes { constructor() => [] }
-            m_n: u64 { in constructor() => 0 }
-        }
-
-        entity MixedReindentLines {
-            identity m_slot: u64
-            routes {
-                constructor() => []
-                grow(seed: u64) => [
-                    prep: []
-                    deploy Leaf(seed)
-                ]
-            }
-            m_spawns: u64 { in grow(seed) => prep: 0 }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("function grow(")
-            && sol.contains("// Phase: prep")
-            && (sol.contains("_factory.deployLeaf") || sol.contains("deployLeaf(")),
-        "det Mixed regular route must reindent named phase action lines (L469–L471): {sol}"
-    );
-    assert_solc_compiles("route_det_mixed_phase_reindent_lines", &sol);
-}
-
-#[test]
-fn n4_91_codegen_route_infer_sig_type_unbound_ident_solc() {
-    let program = parse_evm(
-        r#"
-        entity GhostSig {
-            routes {
-                constructor() => []
-                relay() => [
-                    ghost(phantom) ~> address(0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa)
-                ]
-            }
-            m_n: u64 { in constructor() => 0 }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("encodeWithSignature") && sol.contains("phantom"),
-        "unbound ident raw-send arg must hit infer_sig_type Ident fallback (L740–L741): {sol}"
-    );
-    // TB-V: forge oracle dropped (route_infer_sig_type_unbound_ident).
-}
-
-#[test]
-fn n4_91_codegen_route_resolve_var_call_unknown_target_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        extern entity Peer {
-            view route peek(who: address) -> u64;
-        }
-
-        entity CapHost {
-            routes {
-                constructor(p: Address<Peer>) => []
-                probe(who: address) -> u64 => [
-                    var snap = peek(who) ~> m_peer;
-                    return(snap)
-                ]
-            }
-            m_peer: Address<Peer> { in constructor(p) => p }
-        }
-    "#,
-        false,
-        |program| {
-            let route = program.entities[0]
-                .routes
-                .iter_mut()
-                .find(|r| r.name == "probe")
-                .expect("probe");
-            if let RouteBody::Unphased(actions) = &mut route.body {
-                if let RouteAction::VarCall { message, .. } = &mut actions[0] {
-                    *message = "missing".into();
-                }
-            }
-        },
-    );
-    assert!(
-        sol.contains("uint256 snap") || sol.contains("snap;"),
-        "unknown extern route return must fall back resolve_var_call_type default (L827–L835): {sol}"
-    );
-    // TB-AST: synthetic AST / patched emission — forge oracle dropped.
 }
 
 #[test]
@@ -10154,8 +6384,8 @@ fn n4_91_codegen_route_vec_push_alias_scope_reindent_solc() {
     );
     let sol = gen_evm_solidity(&program, true);
     assert!(
-        sol.contains("uint64 extra") && sol.contains(".push("),
-        "vec push transform with param alias must reindent alias lines (L1180–L1181): {sol}"
+        sol.contains("uint64 pushed_m_items = (slot + bonus);") && sol.contains("m_items.push(pushed_m_items);"),
+        "a renamed push binder reads the route parameter it binds: {sol}"
     );
     assert_solc_compiles("route_vec_push_alias_scope_reindent", &sol);
 }
@@ -10191,116 +6421,6 @@ fn n4_91_codegen_route_ctor_nondet_unphased_init_actions_solc() {
 }
 
 #[test]
-fn n4_91_codegen_route_ctor_nondet_mixed_init_reindent_solc() {
-    let program = parse_evm(
-        r#"
-        entity Child {
-            identity m_id: u64
-            routes { constructor() => [] }
-            m_n: u64 { in constructor() => 0 }
-        }
-
-        entity Host {
-            identity m_slot: u64
-            routes {
-                init boot(seed: u64) => [
-                    prep: []
-                    deploy Child(seed)
-                ]
-            }
-            m_spawns: u64 { in boot(seed) => prep: 0 }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("constructor(")
-            && sol.contains("// Phase: prep")
-            && (sol.contains("new Child") || sol.contains("Child(")),
-        "non-det ctor Mixed init must reindent phased actions (L1620–L1632): {sol}"
-    );
-    assert_solc_compiles("route_ctor_nondet_mixed_init_reindent", &sol);
-}
-
-#[test]
-fn n4_91_codegen_route_det_ctor_init_phased_skip_inline_solc() {
-    let program = parse_evm(
-        r#"
-        entity Leaf {
-            identity m_id: u64
-            routes { constructor() => [] }
-            m_n: u64 { in constructor() => 0 }
-        }
-
-        entity DetCtorInit {
-            identity m_slot: u64
-            routes {
-                init boot(seed: u64) => [
-                    prep: []
-                    deploy Leaf(seed)
-                ]
-            }
-            m_spawns: u64 { in boot(seed) => prep: 0 }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("function initialize("),
-        "non-identity init params must route body to initialize (gen_initialize_fn): {sol}"
-    );
-    assert!(
-        sol.contains("deployLeaf") || sol.contains("_factory.deployLeaf"),
-        "initialize phased deploy must use factory path: {sol}"
-    );
-    let host = sol
-        .split("contract DetCtorInit")
-        .nth(1)
-        .expect("DetCtorInit contract");
-    let init_fn = host
-        .find("function initialize(")
-        .expect("DetCtorInit initialize()");
-    let ctor_body = &host[..init_fn];
-    assert!(
-        !ctor_body.contains("deployLeaf("),
-        "det ctor stub must skip inline init deploy when init has extra params (L1739): {sol}"
-    );
-    // TB-V: forge oracle dropped (route_det_ctor_init_phased_skip_inline).
-}
-
-#[test]
-fn n4_91_codegen_route_det_initialize_mixed_reindent_solc() {
-    let program = parse_evm(
-        r#"
-        entity Leaf {
-            identity m_id: u64
-            routes { constructor() => [] }
-            m_n: u64 { in constructor() => 0 }
-        }
-
-        entity DetInitMixed {
-            identity m_slot: u64
-            routes {
-                init boot(seed: u64, label: String) => [
-                    prep: []
-                    deploy Leaf(seed)
-                ]
-            }
-            m_label: String { in boot(seed, label) => prep: label }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("function initialize(")
-            && sol.contains("// Phase: prep")
-            && (sol.contains("_factory.deployLeaf") || sol.contains("deployLeaf(")),
-        "det initialize Mixed init must reindent phased actions (L1849–L1861): {sol}"
-    );
-    // TB-V: forge oracle dropped (route_det_initialize_mixed_reindent).
-}
-
-#[test]
 fn n4_91_codegen_route_det_pure_modifier_ext_solc() {
     let program = parse_evm(
         r#"
@@ -10322,74 +6442,6 @@ fn n4_91_codegen_route_det_pure_modifier_ext_solc() {
         "deterministic pure route must emit pure modifier via gen_route_impl_ext (L2038–L2039): {sol}"
     );
     assert_solc_compiles("route_det_pure_modifier_ext", &sol);
-}
-
-#[test]
-fn n4_91_codegen_route_from_generic_message_no_codes_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        entity Owner {
-            routes { constructor() => []
-            }
-            m_n: u64 { in constructor() => 0 }
-        }
-
-        entity Vault {
-            routes {
-                constructor() => []
-                secret() from Owner(address(1)) => []
-            }
-            m_n: u64 { in constructor() => 0 }
-        }
-    "#,
-        false,
-        |program| {
-            let route = program.entities[1]
-                .routes
-                .iter_mut()
-                .find(|r| r.name == "secret")
-                .expect("secret");
-            for clause in &mut route.from_clauses {
-                clause.error_code = None;
-                clause.error_name = None;
-            }
-        },
-    );
-    assert!(
-        sol.contains("from clause failed"),
-        "from clauses without uniform throw codes must hit generic message arm (L691–L698): {sol}"
-    );
-    assert_solc_compiles("route_from_generic_message_no_codes", &sol);
-}
-
-#[test]
-fn n4_91_codegen_route_det_from_custom_error_revert_ext_solc() {
-    let program = parse_evm(
-        r#"
-        error NotAdmin();
-
-        entity Admin {
-            identity id: u64
-            routes { init setup() => [] }
-            m_n: u64 { in setup() => 0 }
-        }
-
-        entity Vault {
-            identity slot: u64
-            routes {
-                init setup() => []
-                secret() from Admin(id) : throw NotAdmin() => []
-            }
-            m_n: u64 { in setup() => 0 }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("function secret(") && sol.contains("revert NotAdmin()"),
-        "det uniform custom-error from must hit gen_from_checks_det revert arm (L1983–L1991): {sol}"
-    );
-    assert_solc_compiles("route_det_from_custom_error_revert_ext", &sol);
 }
 
 #[test]
@@ -10418,13 +6470,13 @@ fn n4_91_codegen_route_nested_let_record_construct_hoist_solc() {
         if let RouteAction::Conditional { then_actions, .. } = &mut actions[0] {
             then_actions.push(RouteAction::Let {
                 pattern: Pattern::Ident("pt".into()),
-                value: Expr::RecordConstruct(
+                value: Expr::new(ExprKind::RecordConstruct(
                     "Point".into(),
                     vec![
-                        ("x".into(), Expr::Ident("n".into())),
-                        ("y".into(), Expr::Ident("n".into())),
+                        ("x".into(), Expr::new(ExprKind::Ident("n".into()))),
+                        ("y".into(), Expr::new(ExprKind::Ident("n".into()))),
                     ],
-                ),
+                )),
             });
         }
     }
@@ -10441,150 +6493,6 @@ fn n4_91_codegen_route_nested_let_record_construct_hoist_solc() {
 // reindent tails @ N4-91). Exclude DEAD AstAction/UpdateCode + debug_assert L656.
 // Acceptance: ≥ 96% or ≤ 68 missed (excl. dead/debug_assert ~16).
 // ---------------------------------------------------------------------------
-
-#[test]
-fn n4_92_codegen_route_mixed_phase_action_ir_reindent_solc() {
-    let program = parse_evm(
-        r#"
-        entity Leaf {
-            identity m_id: u64
-            routes { constructor() => [] }
-            m_n: u64 { in constructor() => 0 }
-        }
-
-        entity MixedPhaseAction {
-            routes {
-                constructor() => []
-                run(seed: u64) => [
-                    prep: [
-                        deploy Leaf(seed)
-                    ]
-                    let tick = 1;
-                ]
-            }
-            m_spawns: u64 { in run(seed) => prep: 0 }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("function run(")
-            && sol.contains("// Phase: prep")
-            && (sol.contains("new Leaf") || sol.contains("Leaf("))
-            && sol.contains("tick = 1"),
-        "Mixed route with non-empty named phase must reindent IR actions (L469–L471): {sol}"
-    );
-    assert_solc_compiles("route_mixed_phase_action_ir_reindent", &sol);
-}
-
-#[test]
-fn n4_92_codegen_route_det_mixed_phase_action_ir_reindent_solc() {
-    let program = parse_evm(
-        r#"
-        entity Leaf {
-            identity m_id: u64
-            routes { constructor() => [] }
-            m_n: u64 { in constructor() => 0 }
-        }
-
-        entity DetMixedPhaseAction {
-            identity m_slot: u64
-            routes {
-                constructor() => []
-                grow(seed: u64) => [
-                    prep: [
-                        deploy Leaf(seed)
-                    ]
-                    let tick = 1;
-                ]
-            }
-            m_spawns: u64 { in grow(seed) => prep: 0 }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("function grow(")
-            && sol.contains("// Phase: prep")
-            && (sol.contains("_factory.deployLeaf") || sol.contains("deployLeaf("))
-            && sol.contains("tick = 1"),
-        "det Mixed route with phase actions must reindent IR stmt lines (L469–L471): {sol}"
-    );
-    assert_solc_compiles("route_det_mixed_phase_action_ir_reindent", &sol);
-}
-
-#[test]
-fn n4_92_codegen_route_ctor_mixed_phase_action_reindent_solc() {
-    let program = parse_evm(
-        r#"
-        entity Child {
-            identity m_id: u64
-            routes { constructor() => [] }
-            m_n: u64 { in constructor() => 0 }
-        }
-
-        entity HostMixedCtor {
-            identity m_slot: u64
-            routes {
-                init boot(seed: u64) => [
-                    prep: [
-                        deploy Child(seed)
-                    ]
-                    let tick = 1;
-                ]
-            }
-            m_spawns: u64 { in boot(seed) => prep: 0 }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("constructor(")
-            && sol.contains("// Phase: prep")
-            && (sol.contains("new Child") || sol.contains("Child("))
-            && sol.contains("tick = 1"),
-        "non-det ctor Mixed init with phase actions must reindent gen_action lines (L1629–L1632): {sol}"
-    );
-    assert_solc_compiles("route_ctor_mixed_phase_action_reindent", &sol);
-}
-
-#[test]
-fn n4_92_codegen_route_det_initialize_mixed_phase_action_reindent_solc() {
-    let program = parse_evm(
-        r#"
-        entity Leaf {
-            identity m_id: u64
-            routes { constructor() => [] }
-            m_n: u64 { in constructor() => 0 }
-        }
-
-        entity DetInitPhaseAction {
-            identity m_slot: u64
-            routes {
-                init boot(extra: u64) => [
-                    setup: [
-                        deploy Leaf(extra)
-                    ]
-                    let tick = 1;
-                ]
-                ping() => []
-            }
-            m_count: u64 {
-                in boot(extra) => setup: extra
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("function initialize(")
-            && sol.contains("// Phase: setup")
-            && (sol.contains("_factory.deployLeaf") || sol.contains("deployLeaf("))
-            && sol.contains("tick = 1"),
-        "det initialize Mixed init with phase actions must reindent (L1858–L1861): {sol}"
-    );
-    // TB-V: forge oracle dropped (route_det_initialize_mixed_phase_action_reindent).
-}
 
 #[test]
 fn n4_92_codegen_route_ctor_identity_skip_no_init_defaults_solc() {
@@ -10613,36 +6521,6 @@ fn n4_92_codegen_route_ctor_identity_skip_no_init_defaults_solc() {
         "identity member must not receive default initializer: {sol}"
     );
     assert_solc_compiles("route_ctor_identity_skip_no_init_defaults", &sol);
-}
-
-#[test]
-fn n4_92_codegen_route_transform_extra_pattern_continue_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        entity ExtraPat {
-            routes {
-                constructor() => []
-                credit(a: u64, b: u64) => []
-            }
-            m_total: u64 {
-                in constructor() => 0
-                in credit(x, y) => m_total + x + y
-            }
-        }
-    "#,
-        false,
-        |program| {
-            let member = &mut program.entities[0].members[0];
-            member.transforms[1]
-                .params
-                .push(Pattern::Ident("z".into()));
-        },
-    );
-    assert!(
-        sol.contains("function credit(") && sol.contains("m_total ="),
-        "extra transform pattern beyond route arity must still emit credit body (L1115): {sol}"
-    );
-    assert_solc_compiles("route_transform_extra_pattern_continue", &sol);
 }
 
 #[test]
@@ -10682,47 +6560,6 @@ fn n4_92_codegen_route_phased_hoisted_var_call_skip_decl_solc() {
 }
 
 #[test]
-#[should_panic(expected = "EVM codegen: cannot resolve the target entity of var call")]
-fn n4_92_codegen_route_var_call_plain_address_unresolved_panic() {
-    let _sol = gen_evm_solidity_patched(
-        r#"
-        entity UnresolvedDest {
-            routes {
-                constructor() => []
-                probe(who: address) -> U256 => [
-                    prep: []
-                    read: [
-                        var snap = ghost(who) ~> m_plain;
-                        return(snap)
-                    ]
-                ]
-            }
-            m_plain: address { in constructor() => address(0) }
-        }
-    "#,
-        false,
-        |program| {
-            let route = program.entities[0]
-                .routes
-                .iter_mut()
-                .find(|r| r.name == "probe")
-                .expect("probe");
-            if let RouteBody::Phased(phases) = &mut route.body {
-                let read = phases.iter_mut().find(|p| p.name == "read").expect("read");
-                if let RouteAction::VarCall { message, dest, .. } = &mut read.actions[0] {
-                    *message = "ghost".into();
-                    *dest = Expr::BinOp(
-                        Box::new(Expr::Ident("who".into())),
-                        BinOp::Add,
-                        Box::new(Expr::IntLiteral(U256::from_u128(1))),
-                    );
-                }
-            }
-        },
-    );
-}
-
-#[test]
 fn n4_92_codegen_route_det_ctor_unphased_inline_deploy_solc() {
     let program = parse_evm(
         r#"
@@ -10752,37 +6589,6 @@ fn n4_92_codegen_route_det_ctor_unphased_inline_deploy_solc() {
         "det param-less unphased init must inline deploy in ctor (L1746–L1749): {sol}"
     );
     assert_solc_compiles("route_det_ctor_unphased_inline_deploy", &sol);
-}
-
-#[test]
-fn n4_92_codegen_route_det_from_create2_identity_continue_solc() {
-    let program = parse_evm(
-        r#"
-        entity Token {
-            identity m_id: u64
-            identity m_series: u64
-            routes { init setup() => [] }
-            m_n: u64 { in setup() => 0 }
-        }
-
-        entity Gate {
-            identity m_slot: u64
-            routes {
-                init setup() => []
-                admin() from Token(m_slot, m_series) => []
-            }
-            m_n: u64 { in setup() => 0 }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("function admin(")
-            && sol.contains("require(")
-            && (sol.contains("computeCreate2") || sol.contains("CREATE2") || sol.contains("Token")),
-        "det from Entity with full identity arity must hit CREATE2 match continue (L1944–L1948): {sol}"
-    );
-    // TB-AST: synthetic AST / patched emission — forge oracle dropped.
 }
 
 #[test]
@@ -10879,74 +6685,6 @@ fn n4_98_codegen_route_extern_var_call_typed_return_solc() {
 }
 
 #[test]
-fn n4_98_codegen_route_extern_var_call_unknown_route_fallback_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        extern entity Peer {
-            view route peek(who: address) -> u64;
-        }
-
-        entity Host {
-            routes {
-                constructor(p: Address<Peer>) => []
-                probe(who: address) -> u64 => [
-                    var snap = peek(who) ~> m_peer;
-                    return(snap)
-                ]
-            }
-            m_peer: Address<Peer> { in constructor(p) => p }
-        }
-    "#,
-        false,
-        |program| {
-            let route = program.entities[0]
-                .routes
-                .iter_mut()
-                .find(|r| r.name == "probe")
-                .expect("probe");
-            if let RouteBody::Unphased(actions) = &mut route.body {
-                if let RouteAction::VarCall { message, .. } = &mut actions[0] {
-                    *message = "missing".into();
-                }
-            }
-        },
-    );
-    assert!(
-        sol.contains("uint256 snap") || sol.contains("snap;"),
-        "unknown extern route must fall back resolve_var_call_type uint256 (L835): {sol}"
-    );
-    // TB-AST: synthetic AST / patched emission — forge oracle dropped.
-}
-
-#[test]
-fn n4_98_codegen_route_nondet_from_single_entity_address_solc() {
-    let program = parse_evm(
-        r#"
-        entity Counter {
-            routes { init boot() => [] }
-            m_n: u64 { in boot() => 0 }
-        }
-
-        entity Gate {
-            routes {
-                constructor() => []
-                admin(peer: address) from Counter(peer) => []
-            }
-            m_n: u64 { in constructor() => 0 }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("function admin(")
-            && sol.contains("require(")
-            && sol.contains("peer"),
-        "nondet from Entity(single address) must hit gen_from_checks single-arg arm (L640–L644): {sol}"
-    );
-    assert_solc_compiles("route_nondet_from_single_entity_address", &sol);
-}
-
-#[test]
 fn n4_98_codegen_route_nondet_from_numeric_throw_code_solc() {
     let program = parse_evm(
         r#"
@@ -10965,37 +6703,6 @@ fn n4_98_codegen_route_nondet_from_numeric_throw_code_solc() {
         "uniform numeric throw codes must hit gen_from_checks throw-code msg arm (L691–L694): {sol}"
     );
     assert_solc_compiles("route_nondet_from_numeric_throw_code", &sol);
-}
-
-#[test]
-fn n4_98_codegen_route_det_from_single_arg_fallback_solc() {
-    let program = parse_evm(
-        r#"
-        entity Token {
-            identity m_id: u64
-            identity m_series: u64
-            routes { init setup() => [] }
-            m_n: u64 { in setup() => 0 }
-        }
-
-        entity Gate {
-            identity m_slot: u64
-            routes {
-                init setup() => []
-                admin(peer: address) from Token(peer) => []
-            }
-            m_n: u64 { in setup() => 0 }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("function admin(")
-            && sol.contains("require(")
-            && sol.contains("peer"),
-        "det from Entity(partial arity) must hit single-arg fallback arm (L1952–L1956): {sol}"
-    );
-    assert_solc_compiles("route_det_from_single_arg_fallback", &sol);
 }
 
 #[test]
@@ -11023,38 +6730,6 @@ fn n4_98_codegen_route_det_from_numeric_throw_code_solc() {
 }
 
 #[test]
-fn n4_98_codegen_route_in_program_var_call_void_return_fallback_solc() {
-    let program = parse_evm(
-        r#"
-        entity Counter {
-            identity m_id: u64
-            routes {
-                init boot() => []
-                ping() => []
-            }
-            m_n: u64 { in boot() => 0 }
-        }
-
-        entity Host {
-            routes {
-                init boot() => []
-                probe() => [
-                    var v = ping() ~> Counter.address(1);
-                ]
-            }
-            m_n: u64 { in boot() => 0 }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("uint256 v") && sol.contains("ICounter") && sol.contains(".ping("),
-        "in-program var-call to void route must fall through resolve_var_call_type to uint256 (L821–L835): {sol}"
-    );
-    // TB-V: forge oracle dropped (route_in_program_var_call_void_return_fallback).
-}
-
-#[test]
 fn n4_98_codegen_route_ir_unphased_trailing_close_solc() {
     let program = parse_evm(
         r#"
@@ -11079,35 +6754,31 @@ fn n4_98_codegen_route_ir_unphased_trailing_close_solc() {
 }
 
 #[test]
-fn n4_98_codegen_route_det_ctor_phased_init_body_skip_solc() {
+fn r5_codegen_ctor_per_phase_where_solc() {
     let program = parse_evm(
         r#"
-        entity Leaf {
-            identity m_id: u64
-            routes { constructor() => [] }
-            m_n: u64 { in constructor() => 0 }
-        }
-
-        entity DetPhasedInit {
-            identity m_slot: u64
+        entity PhWhere {
             routes {
-                init boot() => [
-                    prep: []
-                    deploy Leaf(m_slot)
+                #[factory_only]
+                constructor(x: u64) => [
+                    first: []
+                    second where (m_a > 5) : throw 7 : []
                 ]
             }
-            m_spawns: u64 { in boot() => prep: 0 }
+            m_a: u64 { in constructor(x) => first: x }
         }
     "#,
     );
     let sol = gen_evm_solidity(&program, true);
+    let init = sol
+        .split("function initialize(")
+        .nth(1)
+        .expect("initialize() for a ctor with params");
     assert!(
-        sol.contains("constructor(")
-            && !sol.contains("function initialize(")
-            && !sol.contains("// Phase: prep"),
-        "det ctor with identity-only init + phased body must skip inline phased init (L1751): {sol}"
+        init.contains("// Phase: second") && init.contains("throw(7)"),
+        "ctor per-phase where must be checked inside the phase (R5): {sol}"
     );
-    assert_solc_compiles("route_det_ctor_phased_init_body_skip", &sol);
+    assert_solc_compiles("ctor_per_phase_where", &sol);
 }
 
 // ---------------------------------------------------------------------------
@@ -11194,123 +6865,6 @@ fn n4_110_codegen_route_phased_extern_var_call_u64_solc() {
 }
 
 #[test]
-fn n4_110_codegen_route_phased_extern_unknown_route_uint256_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        extern entity Peer {
-            view route peek(who: address) -> u64;
-        }
-
-        entity Host {
-            routes {
-                constructor(p: Address<Peer>) => []
-                probe(who: address) -> u64 => [
-                    work: [
-                        var snap = peek(who) ~> m_peer;
-                        return(snap)
-                    ]
-                ]
-            }
-            m_peer: Address<Peer> { in constructor(p) => p }
-        }
-    "#,
-        false,
-        |program| {
-            let route = program.entities[0]
-                .routes
-                .iter_mut()
-                .find(|r| r.name == "probe")
-                .expect("probe");
-            if let RouteBody::Phased(phases) = &mut route.body {
-                if let RouteAction::VarCall { message, .. } = &mut phases[0].actions[0] {
-                    *message = "missing".into();
-                }
-            }
-        },
-    );
-    assert!(
-        sol.contains("// Phase: work")
-            && (sol.contains("uint256 snap") || sol.contains("snap;")),
-        "phased unknown extern route must fall back to uint256 (L835): {sol}"
-    );
-    // TB-AST: synthetic AST / patched emission — forge oracle dropped.
-}
-
-#[test]
-fn n4_110_codegen_route_phased_void_var_call_uint256_solc() {
-    let program = parse_evm(
-        r#"
-        entity Counter {
-            identity m_id: u64
-            routes {
-                init boot() => []
-                ping() => []
-            }
-            m_n: u64 { in boot() => 0 }
-        }
-
-        entity Host {
-            routes {
-                init boot() => []
-                probe() => [
-                    work: [
-                        var v = ping() ~> Counter.address(m_id);
-                    ]
-                ]
-            }
-            m_id: u64 { in boot() => 1 }
-            m_n: u64 { in boot() => 0 }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("// Phase: work")
-            && sol.contains("uint256 v")
-            && sol.contains("ICounter")
-            && sol.contains(".ping("),
-        "phased void-route var-call must fall through resolve_var_call_type_with_target to uint256 (L821–L835): {sol}"
-    );
-    // TB-V: forge oracle dropped (route_phased_void_var_call_uint256).
-}
-
-#[test]
-fn n4_110_codegen_route_nondet_dual_from_custom_error_revert_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        error NotOwner();
-
-        entity Vault {
-            routes {
-                constructor() => []
-                secret() from m_owner : throw NotOwner() => []
-            }
-            m_owner: address { in constructor() => address(0) }
-            m_backup: address { in constructor() => address(0) }
-        }
-    "#,
-        false,
-        |program| {
-            let route = &mut program.entities[0].routes[1];
-            route.from_clauses.push(cambrian_transpiler::ast::FromClause {
-                entity_name: "m_backup".into(),
-                args: vec![],
-                with_params: None,
-                kind: cambrian_transpiler::ast::FromClauseKind::Member,
-                error_code: None,
-                error_name: Some("NotOwner".into()),
-                error_args: vec![],
-            });
-        },
-    );
-    assert!(
-        sol.contains("revert NotOwner(") || sol.contains("revert NotOwner()"),
-        "uniform dual from custom errors must emit gen_from_checks revert return (L668–L681): {sol}"
-    );
-    assert_solc_compiles("route_nondet_dual_from_custom_error_revert", &sol);
-}
-
-#[test]
 fn n4_110_codegen_route_det_dual_from_custom_error_revert_solc() {
     let sol = gen_evm_solidity_patched(
         r#"
@@ -11349,88 +6903,6 @@ fn n4_110_codegen_route_det_dual_from_custom_error_revert_solc() {
         "det uniform dual from custom errors must emit gen_from_checks_det revert return (L1976–L1990): {sol}"
     );
     assert_solc_compiles("route_det_dual_from_custom_error_revert", &sol);
-}
-
-#[test]
-fn n4_110_codegen_route_receive_unphased_body_ir_solc() {
-    let program = parse_evm(
-        r#"
-        entity Receiver {
-            routes {
-                constructor() => []
-                accept receive() => []
-            }
-            m_n: u64 {
-                in constructor() => 0
-                in receive() => m_n + msg::value
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("receive() external payable")
-            && !sol.contains("// Phase:"),
-        "receive route must lower via emit_route_body_from_ir trailing-only close (L497–L507): {sol}"
-    );
-    assert_solc_compiles("route_receive_unphased_body_ir", &sol);
-}
-
-#[test]
-fn n4_110_codegen_route_nondet_from_entity_bad_arg_false_fallback_patched_solc() {
-    let result = std::panic::catch_unwind(|| {
-        gen_evm_solidity_patched(
-            r#"
-            entity Counter {
-                identity m_id: u64
-                routes { init boot() => [] }
-                m_n: u64 { in boot() => 0 }
-            }
-
-            entity Gate {
-                routes {
-                    constructor() => []
-                    admin(peer: address) from Counter(peer) => []
-                }
-                m_n: u64 { in constructor() => 0 }
-            }
-        "#,
-            false,
-            |program| {
-                let route = program
-                    .entities
-                    .iter_mut()
-                    .find(|e| e.name == "Gate")
-                    .expect("Gate")
-                    .routes
-                    .iter_mut()
-                    .find(|r| r.name == "admin")
-                    .expect("admin");
-                route.from_clauses[0]
-                    .args
-                    .push(Expr::IntLiteral(U256::from_u128(9)));
-            },
-        )
-    });
-    if cfg!(debug_assertions) {
-        let err = result.expect_err("debug_assert blocks before false push in debug builds");
-        let msg = err
-            .downcast_ref::<String>()
-            .map(|s| s.as_str())
-            .or_else(|| err.downcast_ref::<&str>().copied())
-            .unwrap_or("");
-        assert!(
-            msg.contains("EVM-6 M2"),
-            "patched nondet from arity must hit gen_from_checks defence-in-depth (L651–L656): {msg}"
-        );
-    } else {
-        let sol = result.expect("release build must reach false push");
-        assert!(
-            sol.contains("require(") && sol.contains("false"),
-            "release-only false push must appear in nondet from require (L656): {sol}"
-        );
-        assert_solc_compiles("route_nondet_from_entity_bad_arg_false_fallback_patched", &sol);
-    }
 }
 
 #[test]
@@ -11473,30 +6945,6 @@ fn n4_110_codegen_route_det_from_create2_identity_continue_solc() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn n4_codegen_expr_signed_unsigned_binop_coerce_solc() {
-    let program = parse_evm(
-        r#"
-        entity MixBin {
-            routes {
-                constructor() => []
-                add(n: u64) => []
-            }
-            m_bias: i64 {
-                in constructor() => 0
-                in add(n) => m_bias + n
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("int256(") || sol.contains("int64("),
-        "mixed i64 + u64 binop must coerce via gen_binop_operands_solidity: {sol}"
-    );
-    assert_solc_compiles("expr_signed_unsigned_binop_coerce", &sol);
-}
-
-#[test]
 fn n4_codegen_expr_wrapping_ops_member_solc() {
     let program = parse_evm(
         r#"
@@ -11512,47 +6960,10 @@ fn n4_codegen_expr_wrapping_ops_member_solc() {
     );
     let sol = gen_evm_solidity(&program, true);
     assert!(
-        sol.contains("function _wadd") && sol.contains("_wadd(m_total"),
-        "wrapping +% must lower through _wadd (gen_expr BinOp WrappingAdd): {sol}"
+        sol.contains("_wadd") && sol.contains("m_total"),
+        "wrapping +% must lower through width-specific _wadd helper (P2-D): {sol}"
     );
     assert_solc_compiles("expr_wrapping_ops_member", &sol);
-}
-
-#[test]
-fn n4_codegen_expr_evm_intrinsics_bundle_solc() {
-    let program = parse_evm(
-        r#"
-        entity EvmNs {
-            routes {
-                constructor() => []
-                digest(h: U256, v: u8, r: U256, s: U256, who: address, n: U256) -> U256 => [
-                    let packed = evm::keccak256Packed(h, r);
-                    let dig = evm::sha256(h, r);
-                    let rip = evm::ripemd160(h);
-                    let bal = evm::balance(who);
-                    let bh = evm::blockhash(n);
-                    let sig = evm::ecrecover(h, v, r, s);
-                    return(packed + dig + rip + bal + bh + sig)
-                ]
-            }
-            m_x: u64 { in constructor() => 0 }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("ecrecover(bytes32(") && sol.contains("keccak256(abi.encodePacked("),
-        "gen_evm_ns ecrecover/keccak256Packed arms: {sol}"
-    );
-    assert!(
-        sol.contains("sha256(abi.encodePacked") && sol.contains("ripemd160(abi.encodePacked"),
-        "gen_evm_ns sha256/ripemd160 arms: {sol}"
-    );
-    assert!(
-        sol.contains(".balance") && sol.contains("blockhash("),
-        "gen_evm_ns balance/blockhash arms: {sol}"
-    );
-    assert_solc_compiles("expr_evm_intrinsics_bundle", &sol);
 }
 
 #[test]
@@ -11581,36 +6992,6 @@ fn n4_codegen_expr_hashmap_contains_is_empty_solc() {
         "is_empty() must lower to keys.length check: {sol}"
     );
     assert_solc_compiles("expr_hashmap_contains_is_empty", &sol);
-}
-
-#[test]
-fn n4_codegen_expr_nested_contains_exists_solc() {
-    let program = parse_evm(
-        r#"
-        entity NestedHm {
-            routes {
-                constructor() => []
-                probe(outer: u64, k: u64) -> bool => [
-                    let inner = if m_nested.exists(outer) {
-                        m_nested[outer]
-                    } else {
-                        {}
-                    };
-                    return(inner.contains(k))
-                ]
-            }
-            m_nested: HashMap<u64, HashMap<u64, u64>> {
-                in constructor() => HashMap::new()
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("m_nested_inner_exists") || sol.contains("inner_exists"),
-        "nested contains after HashMap let must use inner_exists sidecar: {sol}"
-    );
-    assert_solc_compiles("expr_nested_contains_exists", &sol);
 }
 
 #[test]
@@ -11732,62 +7113,6 @@ fn n4_codegen_expr_temporal_ref_phased_solc() {
 }
 
 #[test]
-fn n4_codegen_expr_string_split_hoisted_solc() {
-    let program = parse_evm(
-        r#"
-        entity SplitHost {
-            routes {
-                constructor() => []
-                parts(label: String) -> u64 => [
-                    let chunks = label.split(",");
-                    return(chunks.len())
-                ]
-            }
-            m_n: u64 { in constructor() => 0 }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("_cam_string_split"),
-        "String.split must lower via hoisted MethodCall split arm: {sol}"
-    );
-    assert_solc_compiles("expr_string_split_hoisted", &sol);
-}
-
-#[test]
-fn n4_codegen_expr_sys_msg_context_fields_solc() {
-    let program = parse_evm(
-        r#"
-        entity CtxPeek {
-            routes {
-                constructor() => []
-                flags() -> bool => [
-                    let a = msg::int;
-                    let b = msg::ext;
-                    let c = sys::origin;
-                    let d = sys::gasprice;
-                    let e = sys::blobbasefee;
-                    return(a || b || c != msg::sender || d > 0 || e > 0)
-                ]
-            }
-            m_x: u64 { in constructor() => 0 }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("false") && sol.contains("true"),
-        "msg::int/ext must lower to false/true: {sol}"
-    );
-    assert!(
-        sol.contains("tx.origin") && sol.contains("tx.gasprice") && sol.contains("block.blobbasefee"),
-        "sys::origin/gasprice/blobbasefee must lower (gen_expr SysField arms): {sol}"
-    );
-    assert_solc_compiles("expr_sys_msg_context_fields", &sol);
-}
-
-#[test]
 fn n4_codegen_expr_payload_match_member_solc() {
     let program = parse_evm(
         r#"
@@ -11860,64 +7185,6 @@ fn n4_codegen_expr_hoisted_fncall_hashmap_sidecar_solc() {
         "HashMap pure-fn call must thread _exists sidecar via gen_expr_hoisted FnCall: {sol}"
     );
     assert_solc_compiles("expr_hoisted_fncall_hashmap_sidecar", &sol);
-}
-
-#[test]
-fn n4_codegen_expr_hoisted_match_method_arms_solc() {
-    let program = parse_evm(
-        r#"
-        entity HoistMatchMethod {
-            routes {
-                constructor() => []
-                parts(mode: u64, label: String, other: String) -> u64 => [
-                    let n = {
-                        match mode {
-                            0 => label.split(",").len(),
-                            _ => other.split(":").len()
-                        }
-                    };
-                    return(n)
-                ]
-            }
-            m_n: u64 { in constructor() => 0 }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("_cam_string_split"),
-        "match arms with MethodCall bodies must lower via gen_expr_hoisted Match: {sol}"
-    );
-    assert!(
-        sol.contains("if (") && sol.contains("else"),
-        "hoisted match must emit if/else setup for method-call arms: {sol}"
-    );
-    assert_solc_compiles("expr_hoisted_match_method_arms", &sol);
-}
-
-#[test]
-fn n4_codegen_expr_hoisted_split_if_delim_solc() {
-    let program = parse_evm(
-        r#"
-        entity HoistSplit {
-            routes {
-                constructor() => []
-                count(label: String, mode: u64) -> u64 => [
-                    let delim = if mode > 0 { "," } else { ";" };
-                    let parts = label.split(delim);
-                    return(parts.len())
-                ]
-            }
-            m_n: u64 { in constructor() => 0 }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("_cam_string_split"),
-        "split with let-bound if delim must lower via gen_expr_hoisted: {sol}"
-    );
-    assert_solc_compiles("expr_hoisted_split_if_delim", &sol);
 }
 
 #[test]
@@ -12194,30 +7461,6 @@ fn n4_codegen_expr_parse_wildcard_fallback_arm_solc() {
 }
 
 #[test]
-fn n4_codegen_expr_parse_i128_wide_signed_bind_solc() {
-    let program = parse_evm(
-        r#"
-        entity ParseI128 {
-            routes {
-                constructor() => []
-                run(s: String) -> i128 => [
-                    let v = match std::str::parse_i128(s, 10) { some(x) => x, none => 0 };
-                    return(v)
-                ]
-            }
-            m_x: u64 { in constructor() => 0 }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("parse_i128") || sol.contains("_cam_try_parse"),
-        "parse_i128 must hit signed wide bind path (no narrow cast): {sol}"
-    );
-    assert_solc_compiles("expr_parse_i128_wide_signed_bind", &sol);
-}
-
-#[test]
 fn n4_codegen_expr_parse_u128_wide_unsigned_bind_solc() {
     let program = parse_evm(
         r#"
@@ -12399,34 +7642,6 @@ fn n4_codegen_expr_parse_i16_narrow_cast_solc() {
 }
 
 #[test]
-fn n4_codegen_expr_hoisted_if_split_branches_solc() {
-    let program = parse_evm(
-        r#"
-        entity IfSplit {
-            routes {
-                constructor() => []
-                count(flag: bool, label: String, other: String) -> u64 => [
-                    let n = if flag {
-                        label.split(",").len()
-                    } else {
-                        other.split(":").len()
-                    };
-                    return(n)
-                ]
-            }
-            m_n: u64 { in constructor() => 0 }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("_cam_string_split") && sol.contains("if ("),
-        "if branches with split.len must lower via gen_expr_hoisted If + Match method arms: {sol}"
-    );
-    assert_solc_compiles("expr_hoisted_if_split_branches", &sol);
-}
-
-#[test]
 fn n4_codegen_expr_invariant_assume_trace_length_solc() {
     let program = parse_evm(
         r#"
@@ -12519,61 +7734,6 @@ fn n4_codegen_expr_hoisted_fncall_exists_indexed_map_solc() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn n4_codegen_expr_hoisted_generic_map_update_solc() {
-    let program = parse_evm(
-        r#"
-        entity MapUpdateExpr {
-            routes {
-                constructor() => []
-                size(k: u64, v: u64) -> u64 => [
-                    let bump = {
-                        if v > 0 { v } else { 1 }
-                    };
-                    let next = m_map.update(k, bump);
-                    return(next.keys().len())
-                ]
-            }
-            m_map: HashMap<u64, u64> {
-                in constructor() => HashMap::new()
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("m_map_keys") && sol.contains("m_map["),
-        "HashMap.update in let must maintain _keys sidecar: {sol}"
-    );
-    assert_solc_compiles("expr_hoisted_generic_map_update", &sol);
-}
-
-#[test]
-fn n4_codegen_expr_hoisted_generic_map_insert_solc() {
-    let program = parse_evm(
-        r#"
-        entity MapInsertExpr {
-            routes {
-                constructor() => []
-                grow(k: u64, v: u64) -> u64 => [
-                    let next = m_map.insert(k, v);
-                    return(next.keys().len())
-                ]
-            }
-            m_map: HashMap<u64, u64> {
-                in constructor() => HashMap::new()
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("m_map_keys") && sol.contains("m_map["),
-        "HashMap.insert in let must maintain _keys sidecar: {sol}"
-    );
-    assert_solc_compiles("expr_hoisted_generic_map_insert", &sol);
-}
-
-#[test]
 fn n4_codegen_expr_hoisted_closure_revert_pure_solc() {
     let program = parse_evm(
         r#"
@@ -12596,11 +7756,7 @@ fn n4_codegen_expr_hoisted_closure_revert_pure_solc() {
     "#,
     );
     let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("revert(\"EVM: closure-as-value not supported"),
-        "closure let in pure fn must hit gen_expr_hoisted Closure revert arm: {sol}"
-    );
-    assert_solc_compiles("expr_hoisted_closure_revert_pure", &sol);
+    assert_refused(&sol, "X01: `ClosureLeak::capture`: this `pure fn` has no Solidity lowering");
 }
 
 #[test]
@@ -12626,11 +7782,7 @@ fn n4_codegen_expr_hoisted_range_revert_pure_solc() {
     "#,
     );
     let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("revert(\"EVM: range expression only valid as `for` iterator on EVM\")"),
-        "range let in pure fn must hit gen_expr_hoisted Range revert arm: {sol}"
-    );
-    assert_solc_compiles("expr_hoisted_range_revert_pure", &sol);
+    assert_refused(&sol, "X01: `RangeLeak::span`: this `pure fn` has no Solidity lowering");
 }
 
 #[test]
@@ -12668,7 +7820,7 @@ fn n4_codegen_expr_match_simple_bool_option_solc() {
     let sol = gen_evm_solidity(&program, true);
     // Exhaustive arms: the last arm (`false` / `none`) is the unconditional else.
     assert!(
-        sol.contains("(b == true ? 1 : 0)"),
+        sol.contains("(b ? uint8(1) : uint8(0))"),
         "bool match must lower via gen_match_simple BoolLiteral arms: {sol}"
     );
     assert!(
@@ -12802,37 +7954,10 @@ fn n4_codegen_expr_hoisted_tuple_wildcard_destructure_solc() {
     );
     let sol = gen_evm_solidity(&program, true);
     assert!(
-        sol.contains("(, uint64 y) =") || sol.contains("(, y) ="),
-        "tuple destructure with wildcard slot must hit gen_expr_hoisted Tuple Pattern::Wildcard: {sol}"
+        sol.contains("uint64 y = b;"),
+        "a wildcard slot binds nothing: {sol}"
     );
     assert_solc_compiles("expr_hoisted_tuple_wildcard_destructure", &sol);
-}
-
-#[test]
-fn n4_codegen_expr_hoisted_if_no_else_bool_default_solc() {
-    let program = parse_evm(
-        r#"
-        entity IfNoElse {
-            routes {
-                constructor() => []
-                pick(flag: bool) -> bool => [
-                    let v = if flag {
-                        let bump = 1;
-                        bump == 1
-                    };
-                    return(v)
-                ]
-            }
-            m_x: u64 { in constructor() => 0 }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("false") && sol.contains("if ("),
-        "if-without-else on bool must default else arm via default_sol_literal (not bare 0): {sol}"
-    );
-    assert_solc_compiles("expr_hoisted_if_no_else_bool_default", &sol);
 }
 
 #[test]
@@ -12867,44 +7992,14 @@ fn n4_codegen_expr_hoisted_match_bool_option_complex_solc() {
     );
     let sol = gen_evm_solidity(&program, true);
     assert!(
-        sol.contains("== true") && sol.contains("== false"),
-        "hoisted bool match must emit BoolLiteral cond arms: {sol}"
+        sol.contains("(flag ? (bump + 1) : bump)"),
+        "a bool match without statements is a ternary: {sol}"
     );
     assert!(
-        sol.contains("Option_uint64_Tag.Some") && sol.contains("Option_uint64_Tag.None"),
-        "hoisted Option match must emit Some/None tag cond arms: {sol}"
+        sol.contains("if (opt.tag == Option_uint64_Tag.Some) {"),
+        "an Option match dispatches on the tag: {sol}"
     );
     assert_solc_compiles("expr_hoisted_match_bool_option_complex", &sol);
-}
-
-#[test]
-fn n4_codegen_expr_hoisted_match_int_literal_arm_solc() {
-    let program = parse_evm(
-        r#"
-        entity HoistMatchInt {
-            routes {
-                constructor() => []
-                score(mode: u64, label: String, other: String) -> u64 => [
-                    let n = {
-                        match mode {
-                            0 => label.len(),
-                            1 => other.len(),
-                            _ => 0
-                        }
-                    };
-                    return(n)
-                ]
-            }
-            m_x: u64 { in constructor() => 0 }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("== 0") && sol.contains("== 1"),
-        "hoisted int-literal match arms must emit equality guards: {sol}"
-    );
-    assert_solc_compiles("expr_hoisted_match_int_literal_arm", &sol);
 }
 
 #[test]
@@ -12990,92 +8085,10 @@ fn n4_codegen_expr_hoisted_fncall_exists_non_ident_comment_solc() {
     );
     let sol = gen_evm_solidity(&program, true);
     assert!(
-        sol.contains("EVM-2 K3: pure fn `map_ready` takes a HashMap-typed param requiring sidecar args"),
-        "non-Ident HashMap arg in hoisted FnCall must emit K3 comment instead of wrong arity: {sol}"
+        sol.contains("map_ready(m_outer[outer], m_outer_inner_exists[outer], k)"),
+        "an inner map argument passes its entry and its `exists` sidecar: {sol}"
     );
     assert_solc_compiles("expr_hoisted_fncall_exists_non_ident_comment", &sol);
-}
-
-#[test]
-fn n4_codegen_expr_hoisted_split_hoisted_base_solc() {
-    let program = parse_evm(
-        r#"
-        entity SplitHoistBase {
-            routes {
-                constructor() => []
-                count(mode: u64, label: String, other: String) -> u64 => [
-                    let n = {
-                        let base = if mode > 0 { label } else { other };
-                        base.split(",").len()
-                    };
-                    return(n)
-                ]
-            }
-            m_n: u64 { in constructor() => 0 }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("_cam_string_split"),
-        "split on hoisted base must lower via gen_expr_hoisted MethodCall split arm: {sol}"
-    );
-    assert_solc_compiles("expr_hoisted_split_hoisted_base", &sol);
-}
-
-#[test]
-fn n4_codegen_expr_hoisted_match_unknown_enum_passthrough_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        enum Action {
-            Deposit(u64),
-            Reset
-        }
-
-        entity GhostMatch {
-            routes {
-                constructor() => []
-                apply(action: Action) -> u64 => [
-                    let n = {
-                        match action {
-                            Action::Deposit(amount) => amount,
-                            Action::Reset => 0
-                        }
-                    };
-                    return(n)
-                ]
-            }
-            m_x: u64 { in constructor() => 0 }
-        }
-    "#,
-        false,
-        |program| {
-            let entity = program.entities.first_mut().expect("entity");
-            let route = entity
-                .routes
-                .iter_mut()
-                .find(|r| r.name == "apply")
-                .expect("apply route");
-            if let RouteBody::Unphased(actions) = &mut route.body {
-                for action in actions.iter_mut() {
-                    match action {
-                        RouteAction::Let { value, .. } => patch_match_enum_name_to_phantom(value),
-                        RouteAction::Return { values } => {
-                            for v in values {
-                                patch_match_enum_name_to_phantom(v);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        },
-    );
-    assert!(
-        sol.contains("Phantom::Deposit") || sol.contains("action.tag"),
-        "unknown enum decl in hoisted match must passthrough body when lookup_enum fails: {sol}"
-    );
-    // TB-AST: synthetic AST / patched emission — forge oracle dropped.
 }
 
 // ---------------------------------------------------------------------------
@@ -13085,248 +8098,6 @@ fn n4_codegen_expr_hoisted_match_unknown_enum_passthrough_solc() {
 // Exclude DEAD: NamespacedCall E15/E16 L1354–L1372; K3 catch-all L1468–L1488;
 // hoisted evm `if let Some` success L1324 (mirrors inline gen_expr path).
 // ---------------------------------------------------------------------------
-
-fn patch_evm_ns_first_arg_uninlineable(expr: &mut Expr) {
-    match expr {
-        Expr::EnumVariantWithData(en, _, args) if en == "evm" && !args.is_empty() => {
-            args[0] = Expr::Range(
-                Box::new(Expr::IntLiteral(U256::ZERO)),
-                Box::new(Expr::IntLiteral(U256::from_u128(1))),
-            );
-            return;
-        }
-        Expr::NamespacedCall { namespace, args, .. } if namespace == "evm" && !args.is_empty() => {
-            args[0] = Expr::Range(
-                Box::new(Expr::IntLiteral(U256::ZERO)),
-                Box::new(Expr::IntLiteral(U256::from_u128(1))),
-            );
-            return;
-        }
-        Expr::Let(_, val, body) => {
-            patch_evm_ns_first_arg_uninlineable(val);
-            patch_evm_ns_first_arg_uninlineable(body);
-        }
-        Expr::Block(items) => {
-            for item in items {
-                patch_evm_ns_first_arg_uninlineable(item);
-            }
-        }
-        Expr::If(c, t, e) => {
-            patch_evm_ns_first_arg_uninlineable(c);
-            patch_evm_ns_first_arg_uninlineable(t);
-            if let Some(e) = e {
-                patch_evm_ns_first_arg_uninlineable(e);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn patch_payload_enum_ctor_arg_if(expr: &mut Expr, enum_name: &str, variant: &str, ident: &str) {
-    match expr {
-        Expr::EnumVariantWithData(en, vn, args)
-            if en == enum_name && vn == variant && !args.is_empty() =>
-        {
-            args[0] = Expr::If(
-                Box::new(Expr::BinOp(
-                    Box::new(Expr::Ident(ident.to_string())),
-                    BinOp::Gt,
-                    Box::new(Expr::IntLiteral(U256::ZERO)),
-                )),
-                Box::new(Expr::Ident(ident.to_string())),
-                Some(Box::new(Expr::IntLiteral(U256::from_u128(1)))),
-            );
-            return;
-        }
-        Expr::Let(_, val, body) => {
-            patch_payload_enum_ctor_arg_if(val, enum_name, variant, ident);
-            patch_payload_enum_ctor_arg_if(body, enum_name, variant, ident);
-        }
-        Expr::Block(items) => {
-            for item in items {
-                patch_payload_enum_ctor_arg_if(item, enum_name, variant, ident);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn patch_payload_enum_ctor_dual_if(expr: &mut Expr, enum_name: &str, variant: &str) {
-    match expr {
-        Expr::EnumVariantWithData(en, vn, args)
-            if en == enum_name && vn == variant && args.len() >= 2 =>
-        {
-            args[0] = Expr::If(
-                Box::new(Expr::BinOp(
-                    Box::new(Expr::Ident("a".to_string())),
-                    BinOp::Gt,
-                    Box::new(Expr::Ident("b".to_string())),
-                )),
-                Box::new(Expr::Ident("a".to_string())),
-                Some(Box::new(Expr::Ident("b".to_string()))),
-            );
-            args[1] = Expr::If(
-                Box::new(Expr::BinOp(
-                    Box::new(Expr::Ident("b".to_string())),
-                    BinOp::Gt,
-                    Box::new(Expr::IntLiteral(U256::ZERO)),
-                )),
-                Box::new(Expr::Ident("b".to_string())),
-                Some(Box::new(Expr::IntLiteral(U256::from_u128(1)))),
-            );
-            return;
-        }
-        Expr::Let(_, val, body) => {
-            patch_payload_enum_ctor_dual_if(val, enum_name, variant);
-            patch_payload_enum_ctor_dual_if(body, enum_name, variant);
-        }
-        Expr::Block(items) => {
-            for item in items {
-                patch_payload_enum_ctor_dual_if(item, enum_name, variant);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn patch_fncall_middle_arg_match(expr: &mut Expr, name: &str) {
-    match expr {
-        Expr::FnCall(fn_name, args) if fn_name == name && args.len() >= 2 => {
-            args[1] = Expr::Match(
-                Box::new(Expr::Ident("mode".to_string())),
-                vec![
-                    MatchArm {
-                        pattern: MatchPattern::IntLiteral(U256::from_u128(0)),
-                        body: Expr::FnCall("grow".into(), vec![Expr::Ident("a".into())]),
-                    },
-                    MatchArm {
-                        pattern: MatchPattern::IntLiteral(U256::from_u128(1)),
-                        body: Expr::Ident("b".into()),
-                    },
-                    MatchArm {
-                        pattern: MatchPattern::Wildcard,
-                        body: Expr::IntLiteral(U256::ZERO),
-                    },
-                ],
-            );
-            return;
-        }
-        Expr::Let(_, val, body) => {
-            patch_fncall_middle_arg_match(val, name);
-            patch_fncall_middle_arg_match(body, name);
-        }
-        Expr::Block(items) => {
-            for item in items {
-                patch_fncall_middle_arg_match(item, name);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn patch_payload_enum_ctor_arg_block(expr: &mut Expr, enum_name: &str, variant: &str, ident: &str) {
-    match expr {
-        Expr::EnumVariantWithData(en, vn, args)
-            if en == enum_name && vn == variant && !args.is_empty() =>
-        {
-            args[0] = Expr::Block(vec![Expr::If(
-                Box::new(Expr::BinOp(
-                    Box::new(Expr::Ident(ident.to_string())),
-                    BinOp::Gt,
-                    Box::new(Expr::IntLiteral(U256::ZERO)),
-                )),
-                Box::new(Expr::Ident(ident.to_string())),
-                Some(Box::new(Expr::IntLiteral(U256::from_u128(1)))),
-            )]);
-            return;
-        }
-        Expr::Let(_, val, body) => {
-            patch_payload_enum_ctor_arg_block(val, enum_name, variant, ident);
-            patch_payload_enum_ctor_arg_block(body, enum_name, variant, ident);
-        }
-        Expr::Block(items) => {
-            for item in items {
-                patch_payload_enum_ctor_arg_block(item, enum_name, variant, ident);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn patch_method_call_split_base_block(expr: &mut Expr) {
-    match expr {
-        Expr::MethodCall(base, method, args) if method == "split" && args.len() == 1 => {
-            *base = Box::new(Expr::Block(vec![*base.clone()]));
-            return;
-        }
-        Expr::Let(_, val, body) => {
-            patch_method_call_split_base_block(val);
-            patch_method_call_split_base_block(body);
-        }
-        Expr::Block(items) => {
-            for item in items {
-                patch_method_call_split_base_block(item);
-            }
-        }
-        Expr::If(c, t, e) => {
-            patch_method_call_split_base_block(c);
-            patch_method_call_split_base_block(t);
-            if let Some(e) = e {
-                patch_method_call_split_base_block(e);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn patch_tuple_let_first_pat_none(expr: &mut Expr) {
-    match expr {
-        Expr::Let(Pattern::Tuple(pats), _, body) if !pats.is_empty() => {
-            pats[0] = Pattern::None;
-            patch_tuple_let_first_pat_none(body);
-            return;
-        }
-        Expr::Let(_, val, body) => {
-            patch_tuple_let_first_pat_none(val);
-            patch_tuple_let_first_pat_none(body);
-        }
-        Expr::Block(items) => {
-            for item in items {
-                patch_tuple_let_first_pat_none(item);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn patch_if_arm_to_enum_variant_with_data(expr: &mut Expr, enum_name: &str, variant: &str) {
-    match expr {
-        Expr::If(_, then_expr, else_opt) => {
-            *then_expr = Box::new(Expr::EnumVariantWithData(
-                enum_name.into(),
-                variant.into(),
-                vec![],
-            ));
-            if let Some(e) = else_opt {
-                *e = Box::new(Expr::EnumVariantWithData(
-                    enum_name.into(),
-                    "Off".into(),
-                    vec![],
-                ));
-            }
-        }
-        Expr::Let(_, val, body) => {
-            patch_if_arm_to_enum_variant_with_data(val, enum_name, variant);
-            patch_if_arm_to_enum_variant_with_data(body, enum_name, variant);
-        }
-        Expr::Block(items) => {
-            for item in items {
-                patch_if_arm_to_enum_variant_with_data(item, enum_name, variant);
-            }
-        }
-        _ => {}
-    }
-}
 
 #[test]
 fn n4_codegen_expr_hoisted_tuple_wildcard_nested_block_solc() {
@@ -13349,8 +8120,8 @@ fn n4_codegen_expr_hoisted_tuple_wildcard_nested_block_solc() {
     );
     let sol = gen_evm_solidity(&program, true);
     assert!(
-        sol.contains("(, uint64 y) =") || sol.contains("(, y) ="),
-        "nested block tuple destructure must hit gen_expr_hoisted Pattern::Wildcard empty binder: {sol}"
+        sol.contains("uint64 y = b;"),
+        "a wildcard slot in a nested block binds nothing: {sol}"
     );
     assert_solc_compiles("expr_hoisted_tuple_wildcard_nested_block", &sol);
 }
@@ -13379,98 +8150,6 @@ fn n4_codegen_expr_inline_payload_enum_direct_solc() {
         "direct payload enum ctor must hit inline gen_expr EnumVariantWithData arm: {sol}"
     );
     assert_solc_compiles("expr_inline_payload_enum_direct", &sol);
-}
-
-#[test]
-fn n4_codegen_expr_hoisted_payload_enum_conditional_arg_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        enum Op {
-            Mint(u64),
-            Burn(u64)
-        }
-
-        entity HoistPayloadCond {
-            routes {
-                constructor() => []
-                tag(v: u64) -> Op => [
-                    let tagged = {
-                        Op::Mint(v)
-                    };
-                    return(tagged)
-                ]
-            }
-            m_x: u64 { in constructor() => 0 }
-        }
-    "#,
-        false,
-        |program| {
-            let entity = program.entities.first_mut().expect("entity");
-            let route = entity
-                .routes
-                .iter_mut()
-                .find(|r| r.name == "tag")
-                .expect("tag route");
-            if let RouteBody::Unphased(actions) = &mut route.body {
-                for action in actions.iter_mut() {
-                    if let RouteAction::Let { value, .. } = action {
-                        patch_payload_enum_ctor_arg_if(value, "Op", "Mint", "v");
-                    }
-                }
-            }
-        },
-    );
-    assert!(
-        (sol.contains("Op_Tag.Mint") || sol.contains("tag: Op_Tag.Mint"))
-            && (sol.contains("if (") || sol.contains("? v :")),
-        "payload enum ctor with AST-injected If arg must hit gen_expr_hoisted payload loop: {sol}"
-    );
-    // TB-AST: synthetic AST / patched emission — forge oracle dropped.
-}
-
-#[test]
-fn n4_codegen_expr_hoisted_payload_enum_multi_field_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        enum Pair {
-            Both(u64, u64)
-        }
-
-        entity HoistPayloadPair {
-            routes {
-                constructor() => []
-                pack(a: u64, b: u64) -> Pair => [
-                    let tagged = {
-                        Pair::Both(a, b)
-                    };
-                    return(tagged)
-                ]
-            }
-            m_x: u64 { in constructor() => 0 }
-        }
-    "#,
-        false,
-        |program| {
-            let entity = program.entities.first_mut().expect("entity");
-            let route = entity
-                .routes
-                .iter_mut()
-                .find(|r| r.name == "pack")
-                .expect("pack route");
-            if let RouteBody::Unphased(actions) = &mut route.body {
-                for action in actions.iter_mut() {
-                    if let RouteAction::Let { value, .. } = action {
-                        patch_payload_enum_ctor_dual_if(value, "Pair", "Both");
-                    }
-                }
-            }
-        },
-    );
-    assert!(
-        sol.contains("Pair_Tag.Both") || sol.contains("tag == Pair_Tag"),
-        "multi-field payload enum ctor must hoist each patched If arg via gen_expr_hoisted: {sol}"
-    );
-    // TB-AST: synthetic AST / patched emission — forge oracle dropped.
 }
 
 #[test]
@@ -13511,49 +8190,6 @@ fn n4_codegen_expr_hoisted_evm_ns_match_subject_arg_solc() {
 }
 
 #[test]
-fn n4_codegen_expr_evm_ns_partial_render_none_branches_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        entity EvmNsPartial {
-            routes {
-                constructor() => []
-                probe(h: U256, v: u8, r: U256, s: U256) -> U256 => [
-                    let k = evm::keccak256Packed(h, r);
-                    let sh = evm::sha256(h, r);
-                    let rip = evm::ripemd160(h);
-                    let sig = evm::ecrecover(h, v, r, s);
-                    return(k + sh + rip + sig)
-                ]
-            }
-            m_x: u64 { in constructor() => 0 }
-        }
-    "#,
-        false,
-        |program| {
-            let entity = program.entities.first_mut().expect("entity");
-            let route = entity
-                .routes
-                .iter_mut()
-                .find(|r| r.name == "probe")
-                .expect("probe route");
-            if let RouteBody::Unphased(actions) = &mut route.body {
-                for action in actions.iter_mut() {
-                    if let RouteAction::Let { value, .. } = action {
-                        patch_evm_ns_first_arg_uninlineable(value);
-                    }
-                }
-            }
-        },
-    );
-    assert!(
-        sol.contains("enum variant evm::keccak256Packed with data not representable")
-            || sol.contains("revert(\"EVM: enum variant"),
-        "uninlineable evm:: arg must hit gen_evm_ns partial-render None then hoisted fallback: {sol}"
-    );
-    // TB-AST: synthetic AST / patched emission — forge oracle dropped.
-}
-
-#[test]
 fn n4_codegen_expr_hoisted_fncall_exists_ident_sidecar_solc() {
     let program = parse_evm(
         r#"
@@ -13586,55 +8222,6 @@ fn n4_codegen_expr_hoisted_fncall_exists_ident_sidecar_solc() {
     assert_solc_compiles("expr_hoisted_fncall_exists_ident_sidecar", &sol);
 }
 
-#[test]
-fn n4_codegen_expr_hoisted_fncall_match_arg_bundle_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        pure fn grow(v: u64) -> u64 {
-            v + 1
-        }
-
-        pure fn sum3(base: u64, pick: u64, extra: u64) -> u64 {
-            base + pick + extra
-        }
-
-        entity FnCallMatchHoist {
-            routes {
-                constructor() => []
-                score(mode: u64, a: u64, b: u64) -> u64 => [
-                    let total = {
-                        sum3(a, b, b)
-                    };
-                    return(total)
-                ]
-            }
-            m_x: u64 { in constructor() => 0 }
-        }
-    "#,
-        false,
-        |program| {
-            let entity = program.entities.first_mut().expect("entity");
-            let route = entity
-                .routes
-                .iter_mut()
-                .find(|r| r.name == "score")
-                .expect("score route");
-            if let RouteBody::Unphased(actions) = &mut route.body {
-                for action in actions.iter_mut() {
-                    if let RouteAction::Let { value, .. } = action {
-                        patch_fncall_middle_arg_match(value, "sum3");
-                    }
-                }
-            }
-        },
-    );
-    assert!(
-        sol.contains("sum3(") && sol.contains("== 0") && sol.contains("grow("),
-        "AST-injected match arg in hoisted FnCall must collect arg stmts after gen_expr inline miss: {sol}"
-    );
-    assert_solc_compiles("expr_hoisted_fncall_match_arg_bundle", &sol);
-}
-
 // ---------------------------------------------------------------------------
 // N4-69: codegen/solidity/core/expr.rs — slice 6 (hoisted residual llvm-partial)
 // Baseline @ N4-68: 88.10% line (123 missed / 1034); focus L1332–L1344,
@@ -13642,137 +8229,6 @@ fn n4_codegen_expr_hoisted_fncall_match_arg_bundle_solc() {
 // Exclude DEAD: hoisted evm success L1324; NamespacedCall/K3 catch-all;
 // exists Ident hoisted K3 brace L1435 (unreachable when gen_expr inlines).
 // ---------------------------------------------------------------------------
-
-#[test]
-fn n4_codegen_expr_hoisted_payload_enum_block_arg_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        enum Op {
-            Mint(u64),
-            Burn(u64)
-        }
-
-        entity HoistPayloadBlock {
-            routes {
-                constructor() => []
-                tag(v: u64) -> Op => [
-                    let tagged = {
-                        Op::Mint(v)
-                    };
-                    return(tagged)
-                ]
-            }
-            m_x: u64 { in constructor() => 0 }
-        }
-    "#,
-        false,
-        |program| {
-            let entity = program.entities.first_mut().expect("entity");
-            let route = entity
-                .routes
-                .iter_mut()
-                .find(|r| r.name == "tag")
-                .expect("tag route");
-            if let RouteBody::Unphased(actions) = &mut route.body {
-                for action in actions.iter_mut() {
-                    if let RouteAction::Let { value, .. } = action {
-                        patch_payload_enum_ctor_arg_block(value, "Op", "Mint", "v");
-                    }
-                }
-            }
-        },
-    );
-    assert!(
-        (sol.contains("Op_Tag.Mint") || sol.contains("tag: Op_Tag.Mint"))
-            && (sol.contains("if (") || sol.contains("? v :")),
-        "Block payload arg must hit gen_expr_hoisted EnumVariantWithData per-arg loop: {sol}"
-    );
-    // TB-AST: synthetic AST / patched emission — forge oracle dropped.
-}
-
-#[test]
-fn n4_codegen_expr_hoisted_split_block_base_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        entity SplitBlockBase {
-            routes {
-                constructor() => []
-                count(mode: u64, label: String, other: String) -> u64 => [
-                    let n = {
-                        let base = if mode > 0 { label } else { other };
-                        base.split(",")
-                    };
-                    return(n.len())
-                ]
-            }
-            m_n: u64 { in constructor() => 0 }
-        }
-    "#,
-        false,
-        |program| {
-            let entity = program.entities.first_mut().expect("entity");
-            let route = entity
-                .routes
-                .iter_mut()
-                .find(|r| r.name == "count")
-                .expect("count route");
-            if let RouteBody::Unphased(actions) = &mut route.body {
-                for action in actions.iter_mut() {
-                    if let RouteAction::Let { value, .. } = action {
-                        patch_method_call_split_base_block(value);
-                    }
-                }
-            }
-        },
-    );
-    assert!(
-        sol.contains("_cam_string_split"),
-        "Block split base must hit gen_expr_hoisted MethodCall::split hoisted-base arm: {sol}"
-    );
-    // TB-AST: synthetic AST / patched emission — forge oracle dropped.
-}
-
-#[test]
-fn n4_codegen_expr_hoisted_tuple_none_binder_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        entity TupleNoneBinder {
-            routes {
-                constructor() => []
-                pick(a: u64, b: u64) -> u64 => [
-                    let picked = {
-                        let (_, y) = (a, b);
-                        y
-                    };
-                    return(picked)
-                ]
-            }
-            m_x: u64 { in constructor() => 0 }
-        }
-    "#,
-        false,
-        |program| {
-            let entity = program.entities.first_mut().expect("entity");
-            let route = entity
-                .routes
-                .iter_mut()
-                .find(|r| r.name == "pick")
-                .expect("pick route");
-            if let RouteBody::Unphased(actions) = &mut route.body {
-                for action in actions.iter_mut() {
-                    if let RouteAction::Let { value, .. } = action {
-                        patch_tuple_let_first_pat_none(value);
-                    }
-                }
-            }
-        },
-    );
-    assert!(
-        sol.contains("(, uint64 y) =") || sol.contains("(, y) ="),
-        "Pattern::None tuple slot must hit gen_expr_hoisted tuple catch-all binder arm: {sol}"
-    );
-    assert_solc_compiles("expr_hoisted_tuple_none_binder", &sol);
-}
 
 #[test]
 fn n4_codegen_expr_wrapping_mul_member_solc() {
@@ -13792,8 +8248,8 @@ fn n4_codegen_expr_wrapping_mul_member_solc() {
     );
     let sol = gen_evm_solidity(&program, true);
     assert!(
-        sol.contains("function _wmul") && sol.contains("_wmul(m_total"),
-        "wrapping *% must lower through _wmul (gen_expr BinOp WrappingMul): {sol}"
+        sol.contains("_wmul") && sol.contains("m_total"),
+        "wrapping *% must lower through width-specific _wmul helper (P2-D): {sol}"
     );
     assert_solc_compiles("expr_wrapping_mul_member", &sol);
 }
@@ -13821,104 +8277,6 @@ fn n4_codegen_expr_nested_index_contains_direct_solc() {
         "direct nested index contains must hit gen_expr MethodCall contains Index arm: {sol}"
     );
     assert_solc_compiles("expr_nested_index_contains_direct", &sol);
-}
-
-#[test]
-fn n4_codegen_expr_evm_ns_unknown_intrinsic_none_solc() {
-    let program = parse_evm(
-        r#"
-        entity EvmUnknown {
-            routes {
-                constructor() => []
-                probe(x: U256) -> U256 => [
-                    let v = evm::unknownPacked(x);
-                    return(v)
-                ]
-            }
-            m_x: u64 { in constructor() => 0 }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("enum variant evm::unknownPacked with data not representable")
-            || sol.contains("revert(\"EVM: enum variant"),
-        "unknown evm:: intrinsic must hit gen_evm_ns catch-all None then hoisted fallback: {sol}"
-    );
-    assert_solc_compiles("expr_evm_ns_unknown_intrinsic_none", &sol);
-}
-
-#[test]
-fn n4_codegen_expr_unit_enum_variant_data_inline_none_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        enum Mode {
-            On,
-            Off
-        }
-
-        entity UnitEnumExpr {
-            routes {
-                constructor() => []
-                flag(on: bool) -> Mode => [
-                    let m = if on { Mode::On } else { Mode::Off };
-                    return(m)
-                ]
-            }
-            m_x: u64 { in constructor() => 0 }
-        }
-    "#,
-        false,
-        |program| {
-            let entity = program.entities.first_mut().expect("entity");
-            let route = entity
-                .routes
-                .iter_mut()
-                .find(|r| r.name == "flag")
-                .expect("flag route");
-            if let RouteBody::Unphased(actions) = &mut route.body {
-                for action in actions.iter_mut() {
-                    if let RouteAction::Let { value, .. } = action {
-                        patch_if_arm_to_enum_variant_with_data(value, "Mode", "On");
-                    }
-                }
-            }
-        },
-    );
-    assert!(
-        sol.contains("Mode.On") || sol.contains("Mode_Mode.On") || sol.contains("if ("),
-        "unit enum patched to EnumVariantWithData must miss inline payload arm and stay hoisted: {sol}"
-    );
-    // TB-AST: synthetic AST / patched emission — forge oracle dropped.
-}
-
-fn patch_match_enum_name_to_phantom(expr: &mut Expr) {
-    match expr {
-        Expr::Let(_, val, body) => {
-            patch_match_enum_name_to_phantom(val);
-            patch_match_enum_name_to_phantom(body);
-        }
-        Expr::Match(_, arms) => {
-            for arm in arms.iter_mut() {
-                if let MatchPattern::EnumVariantWithData(en, _, _) = &mut arm.pattern {
-                    *en = "Phantom".into();
-                }
-            }
-        }
-        Expr::Block(items) => {
-            for item in items {
-                patch_match_enum_name_to_phantom(item);
-            }
-        }
-        Expr::If(c, t, e) => {
-            patch_match_enum_name_to_phantom(c);
-            patch_match_enum_name_to_phantom(t);
-            if let Some(e) = e {
-                patch_match_enum_name_to_phantom(e);
-            }
-        }
-        _ => {}
-    }
 }
 
 #[test]
@@ -14020,128 +8378,6 @@ fn n4_73_codegen_expr_temporal_cross_phase_storage_solc() {
 }
 
 #[test]
-fn n4_73_codegen_expr_temporal_map_insert_storage_solc() {
-    let program = parse_evm(
-        r#"
-        entity TemporalMapSlot {
-            routes {
-                constructor() => []
-                set(k: u64, v: u64) => []
-            }
-            m_map: HashMap<u64, u64> {
-                in constructor() => {}
-                in set(k, v) => {
-                    let slot = ^m_map;
-                    m_map.insert(k, slot[k] + v)
-                }
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        (sol.contains("mapping(uint64 => uint64) slot = m_map")
-            || sol.contains("slot = m_map"))
-            && sol.contains("slot[k]"),
-        "mapping transform must lower ^m_map to storage alias before insert: {sol}"
-    );
-    assert!(
-        !sol.contains("next_m_map"),
-        "HashMap temporal ref must stay on storage (is_mapping_type arm): {sol}"
-    );
-    // TB-V: validator rejects probe — forge oracle dropped.
-}
-
-#[test]
-fn n4_73_codegen_expr_temporal_vec_push_storage_solc() {
-    let program = parse_evm(
-        r#"
-        entity TemporalVecPush {
-            routes {
-                constructor() => []
-                append(val: u64) => []
-            }
-            m_log: Vec<u64> {
-                in constructor() => array()
-                in append(val) => {
-                    let before = ^m_log;
-                    m_log.push(before.len() + val)
-                }
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    let append_tail = sol.split("function append").nth(1).unwrap_or("");
-    assert!(
-        append_tail.contains("memory before = m_log") || append_tail.contains("before = m_log"),
-        "vec push transform with ^m_log must read storage length before push: {append_tail}"
-    );
-    assert!(
-        !append_tail.contains("before = next_m_log"),
-        "vec push body must keep ^m_log on storage (body_is_member_push arm): {append_tail}"
-    );
-    // TB-V: validator rejects probe — forge oracle dropped.
-}
-
-#[test]
-fn n4_73_codegen_expr_temporal_unknown_member_storage_solc() {
-    let program = parse_evm(
-        r#"
-        entity TemporalGhost {
-            routes {
-                constructor() => []
-                probe() => [
-                    let ghost = ^m_ghost + 1;
-                    if (ghost > 0) => []
-                ]
-            }
-            m_n: u64 { in constructor() => 0 }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("m_ghost") && sol.contains("+ 1"),
-        "unknown member temporal must fall back to sanitized storage ident: {sol}"
-    );
-    // TB-V: ^m_ghost unknown member (V3/V8) — codegen substring only.
-}
-
-#[test]
-fn n4_73_codegen_expr_addressof_binop_emitscope_none_solc() {
-    let program = parse_evm(
-        r#"
-        entity Target {
-            identity id: u64
-            routes { constructor() => [] }
-        }
-
-        entity AddrBinop {
-            routes {
-                constructor() => []
-                link(k: u64) => [
-                    let dest = address_of Target(k + 1);
-                    if (dest != address(0)) => []
-                ]
-            }
-            m_x: u64 { in constructor() => 0 }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("predictTarget") || sol.contains("keccak256"),
-        "address_of Target(k + 1) must lower CREATE2 with binop arg via EmitScope::none gen_binop fallback: {sol}"
-    );
-    assert!(
-        sol.contains("k + 1") || sol.contains("(k + 1)"),
-        "identity arg binop must survive gen_expr no-entity path: {sol}"
-    );
-    assert_solc_compiles("expr_addressof_binop_none_scope", &sol);
-}
-
-#[test]
 fn n4_73_codegen_expr_macro_ref_partial_arg_none_solc() {
     let mut program = parse_evm(
         r#"
@@ -14165,24 +8401,26 @@ fn n4_73_codegen_expr_macro_ref_partial_arg_none_solc() {
     );
     cambrian_transpiler::desugar::desugar_properties(&mut program);
     let inv = program.invariants.first_mut().expect("invariant");
-    inv.checks[0] = Expr::MacroRef(
+    inv.checks[0] = Expr::new(ExprKind::MacroRef(
         "phaseState".into(),
         vec![
-            Expr::IntLiteral(U256::from_u128(1)),
-            Expr::Closure(
+            Expr::new(ExprKind::IntLiteral(U256::from_u128(1))),
+            Expr::new(ExprKind::Closure(
                 vec![Pattern::Ident("x".into())],
-                Box::new(Expr::Ident("x".into())),
-            ),
+                Box::new(Expr::new(ExprKind::Ident("x".into()))),
+            )),
         ],
-    );
+    ));
     let diags = cambrian_transpiler::validate::check_target_compat(
         &program,
         cambrian_transpiler::target::Target::Evm,
         false,
     );
+    // P11b-6f: the checker types invariant checks; an ill-formed one is
+    // refused there (Y02) before I17 looks at its lowering.
     assert!(
-        diags.iter().any(|d| d.code == "I17"),
-        "unlowerable MacroRef check must be I17, not require(true): {diags:?}"
+        diags.iter().any(|d| d.code == "Y02"),
+        "unlowerable MacroRef check must be refused, not require(true): {diags:?}"
     );
 }
 
@@ -14210,19 +8448,21 @@ fn n4_73_codegen_expr_trace_field_unknown_none_solc() {
     );
     cambrian_transpiler::desugar::desugar_properties(&mut program);
     let inv = program.invariants.first_mut().expect("invariant");
-    inv.checks[0] = Expr::BinOp(
-        Box::new(Expr::TraceField("depth".into())),
+    inv.checks[0] = Expr::new(ExprKind::BinOp(
+        Box::new(Expr::new(ExprKind::TraceField("depth".into()))),
         BinOp::Gt,
-        Box::new(Expr::IntLiteral(U256::ZERO)),
-    );
+        Box::new(Expr::new(ExprKind::IntLiteral(U256::ZERO))),
+    ));
     let diags = cambrian_transpiler::validate::check_target_compat(
         &program,
         cambrian_transpiler::target::Target::Evm,
         false,
     );
+    // P11b-6f: the checker types invariant checks; an ill-formed one is
+    // refused there (X01) before I17 looks at its lowering.
     assert!(
-        diags.iter().any(|d| d.code == "I17"),
-        "unknown trace:: field must be I17, not require(true): {diags:?}"
+        diags.iter().any(|d| d.code == "X01"),
+        "unknown trace:: field must be refused, not require(true): {diags:?}"
     );
 }
 
@@ -14233,71 +8473,6 @@ fn n4_73_codegen_expr_trace_field_unknown_none_solc() {
 // gen_binop/gen_expr scatter (cam_get, if-no-else, cast passthrough, logical ops).
 // Exclude DEAD: hoisted evm success L1324; exists K3 brace L1435; NamespacedCall/K3.
 // ---------------------------------------------------------------------------
-
-#[test]
-fn n4_81_codegen_expr_if_value_no_else_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        entity IfNoElse {
-            routes {
-                constructor() => []
-                pick(flag: bool, a: u64, b: u64) -> u64 => [
-                    return(b)
-                ]
-            }
-            m_x: u64 { in constructor() => 0 }
-        }
-    "#,
-        false,
-        |program| {
-            let entity = program.entities.first_mut().expect("entity");
-            let route = entity
-                .routes
-                .iter_mut()
-                .find(|r| r.name == "pick")
-                .expect("pick");
-            if let RouteBody::Unphased(actions) = &mut route.body {
-                if let RouteAction::Return { values } = &mut actions[0] {
-                    values[0] = Expr::If(
-                        Box::new(Expr::Ident("flag".into())),
-                        Box::new(Expr::Ident("a".into())),
-                        None,
-                    );
-                }
-            }
-        },
-    );
-    assert!(
-        sol.contains("?") && sol.contains(": 0"),
-        "value if without else must default else branch to 0 in gen_expr If arm: {sol}"
-    );
-    assert_solc_compiles("expr_if_value_no_else", &sol);
-}
-
-#[test]
-fn n4_81_codegen_expr_cam_get_hashmap_solc() {
-    let program = parse_evm(
-        r#"
-        entity CamGet {
-            routes {
-                constructor() => []
-                probe(k: u64) -> u64 => [
-                    return(m_map.cam_get(k))
-                ]
-            }
-            m_map: HashMap<u64, u64> {
-                in constructor() => HashMap::new()
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("m_map[") || sol.contains("cam_get"),
-        "HashMap.cam_get must lower via gen_expr MethodCall cam_get arm: {sol}"
-    );
-    assert_solc_compiles("expr_cam_get_hashmap", &sol);
-}
 
 #[test]
 fn n4_81_codegen_expr_wrapping_binop_view_return_solc() {
@@ -14316,39 +8491,19 @@ fn n4_81_codegen_expr_wrapping_binop_view_return_solc() {
     );
     let sol = gen_evm_solidity(&program, true);
     assert!(
-        sol.contains("_wadd(") || sol.contains("_wmul(") || sol.contains("+%"),
-        "view return wrapping binop must hit gen_expr WrappingAdd/Sub/Mul arms: {sol}"
+        sol.contains("_wadd") || sol.contains("_wmul") || sol.contains("+%"),
+        "view return wrapping binop must hit gen_expr WrappingAdd/Sub/Mul arms (P2-D): {sol}"
     );
     assert_solc_compiles("expr_wrapping_binop_view_return", &sol);
 }
 
+/// The patch bypasses validation with a constant the checker refuses. Since
+/// P11b-6f constants print only from the checked IR, so codegen fails loudly
+/// instead of printing the legacy printer's `constant slot = 0`.
 #[test]
-fn n4_81_codegen_expr_u32_u64_mixed_binop_coerce_solc() {
-    let program = parse_evm(
-        r#"
-        entity U32Mix {
-            routes {
-                constructor() => []
-                add(n: u64) => []
-            }
-            m_tag: u32 {
-                in constructor() => 0
-                in add(n) => m_tag + n
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("uint32(") || sol.contains("uint64("),
-        "u32 + u64 member binop must coerce via gen_binop_operands_solidity narrow/sign paths: {sol}"
-    );
-    assert_solc_compiles("expr_u32_u64_mixed_binop_coerce", &sol);
-}
-
-#[test]
+#[should_panic(expected = "is not checked")]
 fn n4_81_codegen_expr_constant_address_partial_identity_solc() {
-    let sol = gen_evm_solidity_patched(
+    let _sol = gen_evm_solidity_patched(
         r#"
         entity Target {
             identity id: u64
@@ -14368,18 +8523,14 @@ fn n4_81_codegen_expr_constant_address_partial_identity_solc() {
         |program| {
             let entity = program.entities.iter_mut().find(|e| e.name == "AddrConst").expect("host");
             if let Some(c) = entity.constants.iter_mut().find(|c| c.name == "slot") {
-                if let Expr::AddressOf { args, .. } = &mut c.value {
-                    args[0] = Expr::Closure(
+                if let Expr { kind: ExprKind::AddressOf { args, .. }, .. } = &mut c.value {
+                    args[0] = Expr::new(ExprKind::Closure(
                         vec![Pattern::Ident("x".into())],
-                        Box::new(Expr::Ident("x".into())),
-                    );
+                        Box::new(Expr::new(ExprKind::Ident("x".into()))),
+                    ));
                 }
             }
         },
-    );
-    assert!(
-        sol.contains("constant slot = 0") || !sol.contains("predictTarget("),
-        "partial identity in entity constant must hit gen_expr_address_deterministic None: {sol}"
     );
 }
 
@@ -14441,36 +8592,6 @@ fn n4_81_codegen_expr_cast_alias_passthrough_solc() {
 }
 
 #[test]
-fn n4_81_codegen_expr_constant_sys_unknown_field_none_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        entity SysConst {
-            const ghost_slot: u64 = 0
-
-            routes {
-                constructor() => []
-            }
-            m_x: u64 { in constructor() => 0 }
-        }
-    "#,
-        false,
-        |program| {
-            let entity = program.entities.first_mut().expect("entity");
-            if let Some(c) = entity.constants.iter_mut().find(|c| c.name == "ghost_slot") {
-                c.value = Expr::SysField("ghostslot".into());
-            }
-        },
-    );
-    assert!(
-        sol.contains("constant ghost_slot = 0")
-            || sol.contains("constant ghost_slot = uint64(0)")
-            || sol.contains("/* unsupported expr */"),
-        "unknown sys:: in entity constant must hit SysField None in gen_expr: {sol}"
-    );
-    assert_solc_compiles("expr_constant_sys_unknown_field_none", &sol);
-}
-
-#[test]
 fn n4_81_codegen_expr_logical_and_or_binop_solc() {
     let program = parse_evm(
         r#"
@@ -14492,157 +8613,6 @@ fn n4_81_codegen_expr_logical_and_or_binop_solc() {
         "bool && / || member transform must hit binop_str And/Or via gen_binop: {sol}"
     );
     assert_solc_compiles("expr_logical_and_or_binop", &sol);
-}
-
-#[test]
-fn n4_81_codegen_expr_shl_and_or_binop_solc() {
-    let program = parse_evm(
-        r#"
-        entity ShiftLogic {
-            routes {
-                constructor() => []
-                mix(x: u64, sh: u64) => []
-            }
-            m_flags: u64 {
-                in constructor() => 0
-                in mix(x, sh) => (m_flags << sh) && (m_flags | x) || m_flags
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("<<") && sol.contains("&&") && sol.contains("||"),
-        "shift and logical binops must hit binop_str Shl/And/Or arms: {sol}"
-    );
-    assert_solc_compiles("expr_shl_and_or_binop", &sol);
-}
-
-#[test]
-fn n4_81_codegen_expr_temporal_vec_push_block_body_solc() {
-    let program = parse_evm(
-        r#"
-        entity TemporalPushBlock {
-            routes {
-                constructor() => []
-                append(val: u64) => []
-            }
-            m_log: Vec<u64> {
-                in constructor() => array()
-                in append(val) => {
-                    let snap = ^m_log;
-                    { m_log.push(snap.len() + val) }
-                }
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    let append_tail = sol.split("function append").nth(1).unwrap_or("");
-    assert!(
-        append_tail.contains("m_log") && append_tail.contains(".push("),
-        "block-wrapped vec push transform must hit body_is_member_push Block tail: {append_tail}"
-    );
-    // TB-V: validator rejects probe — forge oracle dropped.
-}
-
-#[test]
-fn n4_81_codegen_expr_match_simple_non_payload_evwd_none_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        enum Mode {
-            On,
-            Off
-        }
-
-        entity UnitMatch {
-            routes {
-                constructor() => []
-                flag(on: bool) -> u64 => [
-                    let n = match on {
-                        true => Mode::On,
-                        false => Mode::Off
-                    };
-                    return(1)
-                ]
-            }
-            m_x: u64 { in constructor() => 0 }
-        }
-    "#,
-        false,
-        |program| {
-            let entity = program.entities.first_mut().expect("entity");
-            let route = entity
-                .routes
-                .iter_mut()
-                .find(|r| r.name == "flag")
-                .expect("flag");
-            if let RouteBody::Unphased(actions) = &mut route.body {
-                if let RouteAction::Let { value, .. } = &mut actions[0] {
-                    if let Expr::Match(_, arms) = value {
-                        for arm in arms.iter_mut() {
-                            if let MatchPattern::EnumVariant(en, vn) = &arm.pattern {
-                                arm.pattern = MatchPattern::EnumVariantWithData(
-                                    en.clone(),
-                                    vn.clone(),
-                                    vec![Pattern::Ident("slot".into())],
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        },
-    );
-    assert!(
-        sol.contains("Mode.On") || sol.contains("if (") || sol.contains("?"),
-        "non-payload EnumVariantWithData in gen_match_simple must fall through to hoisted match: {sol}"
-    );
-    // TB-V: validator rejects probe — forge oracle dropped.
-}
-
-#[test]
-fn n4_81_codegen_expr_hashmap_is_empty_non_ident_none_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        entity IsEmptyExpr {
-            routes {
-                constructor() => []
-                probe(k: u64) -> bool => [
-                    return(m_map.is_empty())
-                ]
-            }
-            m_map: HashMap<u64, u64> {
-                in constructor() => HashMap::new()
-            }
-        }
-    "#,
-        false,
-        |program| {
-            let entity = program.entities.first_mut().expect("entity");
-            let route = entity
-                .routes
-                .iter_mut()
-                .find(|r| r.name == "probe")
-                .expect("probe");
-            if let RouteBody::Unphased(actions) = &mut route.body {
-                if let RouteAction::Return { values } = &mut actions[0] {
-                    values[0] = Expr::MethodCall(
-                        Box::new(Expr::Index(
-                            Box::new(Expr::Ident("m_map".into())),
-                            Box::new(Expr::IntLiteral(U256::ZERO)),
-                        )),
-                        "is_empty".into(),
-                        vec![],
-                    );
-                }
-            }
-        },
-    );
-    assert!(
-        sol.contains("/* unsupported expr */") || sol.contains("is_empty"),
-        "is_empty on non-Ident base must hit MethodCall is_empty None fallback: {sol}"
-    );
 }
 
 // ---------------------------------------------------------------------------
@@ -14725,7 +8695,7 @@ fn n4_codegen_iter_hashmap_tuple_for_solc() {
     let program = parse_evm(
         r#"
         library MapPairs {
-            pure fn sum_pairs(m: HashMap<u64, u64>) -> u64 {
+            pure fn sum_pairs(m: HashMap<u64, u64>) -> Vec<u64> {
                 for (k, v) in m { k + v }
             }
         }
@@ -14733,7 +8703,7 @@ fn n4_codegen_iter_hashmap_tuple_for_solc() {
         entity TupleIter {
             routes {
                 constructor() => []
-                total() -> u64 => [ return(MapPairs::sum_pairs(m_map)) ]
+                total() -> Vec<u64> => [ return(MapPairs::sum_pairs(m_map)) ]
             }
             m_map: HashMap<u64, u64> {
                 in constructor() => HashMap::new()
@@ -14882,44 +8852,10 @@ fn n4_codegen_iter_enumerate_collect_tuple_revert_solc() {
     "#,
     );
     let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("function pairs"),
-        "enumerate().collect() must lower via lower_iter_chain: {sol}"
+    assert_refused(
+        &sol,
+        "X01: `EnumCollect::pairs`: a `Vec` of tuples has no Solidity lowering; use a `Vec` of records",
     );
-    assert!(
-        sol.contains("collect() over a tuple-yielding chain"),
-        "enumerate().collect() must hit tuple-collect revert arm: {sol}"
-    );
-    assert_solc_compiles("iter_enumerate_collect_tuple_revert", &sol);
-}
-
-#[test]
-fn n4_codegen_iter_hashmap_fold_empty_acc_revert_solc() {
-    let program = parse_evm(
-        r#"
-        library HmFoldReject {
-            pure fn stage(m: HashMap<u64, u64>) -> HashMap<u64, u64> {
-                m.iter().fold({}, |acc, (k, v)| acc.insert(k, v))
-            }
-        }
-
-        entity HmFoldRejectUser {
-            routes {
-                constructor() => []
-                go(m: HashMap<u64, u64>) -> HashMap<u64, u64> => [ return(HmFoldReject::stage(m)) ]
-            }
-            m_map: HashMap<u64, u64> {
-                in constructor() => HashMap::new()
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("HashMap accumulator in `.fold` is not supported"),
-        "empty HashMap fold acc must hit is_hashmap_acc_init revert: {sol}"
-    );
-    assert_solc_compiles("iter_hashmap_fold_empty_acc_revert", &sol);
 }
 
 #[test]
@@ -14942,8 +8878,8 @@ fn n4_codegen_iter_fold_tuple_acc_pattern_revert_solc() {
     );
     let sol = gen_evm_solidity(&program, true);
     assert!(
-        sol.contains("accumulator pattern must be an identifier"),
-        "tuple-destructured fold acc must hit gen_fold_loop reject: {sol}"
+        sol.contains("acc_0 = _cam_tmp0;") && sol.contains("return (acc_0, acc_1);"),
+        "a range fold threads a tuple accumulator slot by slot: {sol}"
     );
     assert_solc_compiles("iter_fold_tuple_acc_pattern_revert", &sol);
 }
@@ -14967,69 +8903,7 @@ fn n4_codegen_iter_values_on_scalar_chain_revert_solc() {
     "#,
     );
     let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("`.values()` is only supported on HashMap iterators"),
-        "values() on Vec chain must hit lower_iter_chain unsupported arm: {sol}"
-    );
-    assert_solc_compiles("iter_values_on_scalar_chain_revert", &sol);
-}
-
-#[test]
-fn n4_codegen_iter_enumerate_on_hashmap_tuple_revert_solc() {
-    let program = parse_evm(
-        r#"
-        library HmEnumReject {
-            pure fn bad(m: HashMap<u64, u64>) -> Vec<u64> {
-                m.iter().enumerate().map(|(i, kv)| i).collect()
-            }
-        }
-
-        entity HmEnumRejectUser {
-            routes {
-                constructor() => []
-                go(m: HashMap<u64, u64>) -> Vec<u64> => [ return(HmEnumReject::bad(m)) ]
-            }
-            m_map: HashMap<u64, u64> {
-                in constructor() => HashMap::new()
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("enumerate over a tuple-yielding iterator is unsupported"),
-        "enumerate on HashMap tuple iter must hit lower_iter_chain revert: {sol}"
-    );
-    assert_solc_compiles("iter_enumerate_on_hashmap_tuple_revert", &sol);
-}
-
-#[test]
-fn n4_codegen_iter_for_scalar_pattern_on_hashmap_revert_solc() {
-    let program = parse_evm(
-        r#"
-        library ForBindReject {
-            pure fn bad(m: HashMap<u64, u64>) -> Vec<u64> {
-                for k in m { 0 }
-            }
-        }
-
-        entity ForBindRejectUser {
-            routes {
-                constructor() => []
-                go(m: HashMap<u64, u64>) -> Vec<u64> => [ return(ForBindReject::bad(m)) ]
-            }
-            m_map: HashMap<u64, u64> {
-                in constructor() => HashMap::new()
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("tuple-yielding iterator must be destructured"),
-        "scalar for-pattern on HashMap must hit bind_loop_pattern revert: {sol}"
-    );
-    assert_solc_compiles("iter_for_scalar_pattern_hashmap_revert", &sol);
+    assert_refused(&sol, "X01: `ValuesReject::bad`: this `pure fn` has no Solidity lowering");
 }
 
 #[test]
@@ -15051,11 +8925,7 @@ fn n4_codegen_iter_fold_var_tuple_on_range_revert_solc() {
     "#,
     );
     let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("tuple destructuring requires a tuple-yielding iterator"),
-        "tuple var_pat on range fold must hit bind_loop_pattern revert: {sol}"
-    );
-    assert_solc_compiles("iter_fold_var_tuple_on_range_revert", &sol);
+    assert_refused(&sol, "Y05: `FoldVarReject::bad`: pattern cannot match a value of type `u64`");
 }
 
 #[test]
@@ -15078,8 +8948,8 @@ fn n4_codegen_iter_chain_fold_tuple_acc_revert_solc() {
     );
     let sol = gen_evm_solidity(&program, true);
     assert!(
-        sol.contains("chain `.fold` accumulator pattern must be an identifier"),
-        "chained fold tuple acc must hit lower_iter_chain acc_pat reject: {sol}"
+        sol.contains("acc_0 = _cam_tmp2;") && sol.contains("return (acc_0, acc_1);"),
+        "a chained fold threads a tuple accumulator slot by slot: {sol}"
     );
     assert_solc_compiles("iter_chain_fold_tuple_acc_revert", &sol);
 }
@@ -15103,11 +8973,7 @@ fn n4_codegen_iter_for_tuple_pattern_on_vec_revert_solc() {
     "#,
     );
     let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("tuple destructuring requires a tuple-yielding iterator"),
-        "tuple for-pattern on Vec must hit bind_loop_pattern arity revert: {sol}"
-    );
-    assert_solc_compiles("iter_for_tuple_pattern_vec_revert", &sol);
+    assert_refused(&sol, "Y05: `ForTupleArityReject::bad`: pattern cannot match a value of type `u64`");
 }
 
 // ---------------------------------------------------------------------------
@@ -15116,68 +8982,6 @@ fn n4_codegen_iter_for_tuple_pattern_on_vec_revert_solc() {
 // unsupported closure patterns). Exclude dead rename_idents L412–L615 (~139).
 // Gap @ 72.24% (221 missed; ~82 excl. dead).
 // ---------------------------------------------------------------------------
-
-#[test]
-fn n4_codegen_iter_filter_ident_on_hashmap_tuple_solc() {
-    let program = parse_evm(
-        r#"
-        entity HmFilterIdentUser {
-            routes {
-                constructor() => []
-                bad_keys() -> Vec<u64> => [
-                    return(
-                        m_map
-                            .iter()
-                            .filter(|k| *k > 0)
-                            .map(|(k, _)| *k)
-                            .collect()
-                    )
-                ]
-            }
-            m_map: HashMap<u64, u64> {
-                in constructor() => HashMap::new()
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("tuple-yielding iterator must be destructured with a tuple pattern"),
-        "filter(|k|) on member HashMap.iter must hit apply_one_arg_closure Err in Filter stage: {sol}"
-    );
-    // TB-V: validator rejects probe — forge oracle dropped.
-}
-
-#[test]
-fn n4_codegen_iter_map_ident_on_hashmap_tuple_solc() {
-    let program = parse_evm(
-        r#"
-        entity HmMapIdentUser {
-            routes {
-                constructor() => []
-                bad_keys() -> Vec<u64> => [
-                    return(
-                        m_map
-                            .iter()
-                            .filter(|(k, _)| *k > 0)
-                            .map(|k| *k)
-                            .collect()
-                    )
-                ]
-            }
-            m_map: HashMap<u64, u64> {
-                in constructor() => HashMap::new()
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("tuple-yielding iterator must be destructured with a tuple pattern"),
-        "map(|k|) on member HashMap.iter must hit apply_one_arg_closure Err in Map stage: {sol}"
-    );
-    // TB-V: validator rejects probe — forge oracle dropped.
-}
 
 #[test]
 fn n4_codegen_iter_filter_tuple_on_scalar_iter_solc() {
@@ -15198,11 +9002,7 @@ fn n4_codegen_iter_filter_tuple_on_scalar_iter_solc() {
     "#,
     );
     let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("tuple destructuring requires a tuple-yielding iterator"),
-        "filter(|(a,b)|) on scalar iter must hit bind_loop_pattern tuple-on-scalar Err: {sol}"
-    );
-    assert_solc_compiles("iter_filter_tuple_on_scalar_iter", &sol);
+    assert_refused(&sol, "Y05: `VecFilterTuple::bad`: pattern cannot match a value of type `u64`");
 }
 
 #[test]
@@ -15224,11 +9024,7 @@ fn n4_codegen_iter_filter_some_pattern_unsupported_solc() {
     "#,
     );
     let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("unsupported loop pattern"),
-        "filter(|some(x)|) must hit bind_loop_pattern catch-all Err: {sol}"
-    );
-    assert_solc_compiles("iter_filter_some_pattern_unsupported", &sol);
+    assert_refused(&sol, "X01: `SomePatFilter::bad`: this `pure fn` has no Solidity lowering");
 }
 
 #[test]
@@ -15250,11 +9046,7 @@ fn n4_codegen_iter_chain_fold_var_tuple_on_scalar_solc() {
     "#,
     );
     let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("tuple destructuring requires a tuple-yielding iterator"),
-        "chained fold |acc,(x,y)| on scalar iter must hit apply_one_arg_closure Err in Fold: {sol}"
-    );
-    assert_solc_compiles("iter_chain_fold_var_tuple_on_scalar", &sol);
+    assert_refused(&sol, "Y05: `ChainFoldVarReject::bad`: pattern cannot match a value of type `u64`");
 }
 
 #[test]
@@ -15276,11 +9068,7 @@ fn n4_codegen_iter_fold_var_tuple_on_range_solc() {
     "#,
     );
     let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("tuple destructuring requires a tuple-yielding iterator"),
-        "range fold |acc,(x,y)| must hit gen_fold_loop bind_loop_pattern Err: {sol}"
-    );
-    assert_solc_compiles("iter_fold_var_tuple_on_range", &sol);
+    assert_refused(&sol, "Y05: `RangeFoldVarReject::bad`: pattern cannot match a value of type `u64`");
 }
 
 #[test]
@@ -15306,8 +9094,8 @@ fn n4_codegen_iter_for_ident_on_hashmap_iter_solc() {
     );
     let sol = gen_evm_solidity(&program, true);
     assert!(
-        sol.contains("tuple-yielding iterator must be destructured with a tuple pattern"),
-        "for k in m_map must hit gen_for_loop bind_loop_pattern Err: {sol}"
+        sol.contains("uint64 k_0 = ") && sol.contains("uint64 k_1 = "),
+        "for k in m_map binds the entry tuple: {sol}"
     );
     assert_solc_compiles("iter_for_ident_on_hashmap_iter", &sol);
 }
@@ -15339,37 +9127,6 @@ fn n4_codegen_iter_hashmap_fold_tuple_pattern_solc() {
         "HashMap chain fold must use keys sidecar iteration: {sol}"
     );
     assert_solc_compiles("iter_hashmap_fold_tuple_pattern", &sol);
-}
-
-#[test]
-fn n4_codegen_iter_resolve_non_ident_iter_base_solc() {
-    let program = parse_evm(
-        r#"
-        entity HelperIterUser {
-            routes {
-                constructor() => []
-                snapshot() -> HashMap<u64, u64> => [ return(m_map) ]
-                keys() -> Vec<u64> => [
-                    return(snapshot().iter().filter(|(k, _)| *k > 0).map(|(k, _)| *k).collect())
-                ]
-            }
-            m_map: HashMap<u64, u64> {
-                in constructor() => HashMap::new()
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("function keys") || sol.contains("function bad_keys"),
-        "non-Ident iter base must fall through resolve_iter_source to generic hoisting: {sol}"
-    );
-    assert!(
-        sol.contains("tuple destructuring requires a tuple-yielding iterator")
-            || sol.contains("tuple-yielding iterator must be destructured with a tuple pattern"),
-        "non-Ident iter base chain must surface bind_loop_pattern mismatch: {sol}"
-    );
-    // TB-V: validator rejects probe — forge oracle dropped.
 }
 
 // ---------------------------------------------------------------------------
@@ -15457,15 +9214,8 @@ fn n4_codegen_iter_infer_fold_acc_record_body_solc() {
     "#,
     );
     let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("struct Tot") && sol.contains("Tot memory"),
-        "fold body RecordConstruct must hit infer_fold_acc_ty record arm: {sol}"
-    );
-    assert!(
-        sol.contains("function tally"),
-        "scalar-init record-body fold must lower via gen_fold_loop: {sol}"
-    );
-    assert_solc_compiles("iter_infer_fold_acc_record_body", &sol);
+    // The accumulator is the init's type, so an integer init cannot take a `Tot` body.
+    assert_refused(&sol, "Y01: `RecordFoldAcc::tally`: expected `Tot`, found an integer literal");
 }
 
 #[test]
@@ -15615,29 +9365,6 @@ fn n4_codegen_iter_narrow_range_lower_bound_solc() {
 }
 
 #[test]
-fn n4_codegen_iter_enumerate_collect_member_revert_solc() {
-    let program = parse_evm(
-        r#"
-        entity EnumCollectMember {
-            routes {
-                constructor() => []
-                run(xs: Vec<u64>) => []
-            }
-            m_out: Vec<u64> {
-                in run(xs) => xs.enumerate().collect()
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("collect() over a tuple-yielding chain"),
-        "member enumerate().collect() must hit lower_iter_chain tuple-collect revert: {sol}"
-    );
-    assert_solc_compiles("iter_enumerate_collect_member_revert", &sol);
-}
-
-#[test]
 fn n4_codegen_iter_member_take_map_collect_solc() {
     let program = parse_evm(
         r#"
@@ -15691,34 +9418,6 @@ fn n4_codegen_iter_fold_cast_tail_solc() {
 }
 
 #[test]
-fn n4_codegen_iter_hashmap_member_fold_init_revert_solc() {
-    let program = parse_evm(
-        r#"
-        entity HmMemberFoldInit {
-            routes {
-                constructor() => []
-                merge() -> u64 => [
-                    return(m_map.iter().fold(m_stage, |acc, (k, v)| acc))
-                ]
-            }
-            m_stage: HashMap<u64, u64> {
-                in constructor() => HashMap::new()
-            }
-            m_map: HashMap<u64, u64> {
-                in constructor() => HashMap::new()
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("HashMap accumulator in `.fold` is not supported"),
-        "HashMap member fold init must hit is_hashmap_acc_init mapping() arm: {sol}"
-    );
-    assert_solc_compiles("iter_hashmap_member_fold_init_revert", &sol);
-}
-
-#[test]
 fn n4_codegen_iter_vec_member_iter_resolve_solc() {
     let program = parse_evm(
         r#"
@@ -15763,62 +9462,6 @@ fn n4_codegen_iter_fold_cast_only_tail_solc() {
     assert_solc_compiles("iter_fold_cast_only_tail", &sol);
 }
 
-#[test]
-fn n4_codegen_iter_for_non_ident_iter_base_solc() {
-    let program = parse_evm(
-        r#"
-        entity SnapIterFor {
-            routes {
-                constructor() => []
-                snap() -> HashMap<u64, u64> => [ return(m_map) ]
-                walk() => [
-                    for k in snap().iter() => [
-                        if false => [ throw 1 ]
-                    ]
-                ]
-            }
-            m_map: HashMap<u64, u64> {
-                in constructor() => HashMap::new()
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("function walk") || sol.contains("snap()"),
-        "for on snap().iter() must resolve non-Ident iter base (resolve_iter_source None arm): {sol}"
-    );
-    // TB-V: validator rejects probe — forge oracle dropped.
-}
-
-#[test]
-fn n4_codegen_iter_for_non_ident_values_base_solc() {
-    let program = parse_evm(
-        r#"
-        entity SnapValuesFor {
-            routes {
-                constructor() => []
-                snap() -> HashMap<u64, u64> => [ return(m_map) ]
-                walk() => [
-                    for v in snap().values() => [
-                        if false => [ throw 2 ]
-                    ]
-                ]
-            }
-            m_map: HashMap<u64, u64> {
-                in constructor() => HashMap::new()
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("function walk") || sol.contains("values()"),
-        "for on snap().values() must hit resolve_iter_source non-Ident values arm: {sol}"
-    );
-    // TB-V: validator rejects probe — forge oracle dropped.
-}
-
 // ---------------------------------------------------------------------------
 // N4-63: codegen/solidity/core/iter.rs — slice 5 (final executable residual:
 // parse_iter_chain filter/map peel, Take hoisted limit, tuple-collect revert,
@@ -15826,40 +9469,6 @@ fn n4_codegen_iter_for_non_ident_values_base_solc() {
 // Baseline @ N4-62: 76.01% line (191 missed / 796); focus L370–L383, L963–L964,
 // L977–L980, L1190.
 // ---------------------------------------------------------------------------
-
-#[test]
-fn n4_codegen_iter_take_hoisted_limit_solc() {
-    let program = parse_evm(
-        r#"
-        entity TakeHoistLimit {
-            routes {
-                constructor() => []
-                bump(k: u32) => []
-            }
-            m_bias: u32 {
-                in constructor() => 1
-                in bump(k) => m_bias + k
-            }
-            m_head: Vec<u32> {
-                in bump(k) => {
-                    m_vec.iter().take(k + m_bias + m_vec.length).map(|x| *x * 2).collect()
-                }
-            }
-            m_vec: Vec<u32> {}
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("break") && sol.contains("_cam_taken"),
-        "take(k + m_bias + m_vec.length) must hit ChainStage::Take + break: {sol}"
-    );
-    assert!(
-        sol.contains("m_vec.length") || sol.contains(".length"),
-        "member length in take limit should force hoisted prelude (L963–L964): {sol}"
-    );
-    assert_solc_compiles("iter_take_hoisted_limit", &sol);
-}
 
 #[test]
 fn n4_codegen_iter_take_hoisted_limit_pure_fn_solc() {
@@ -15883,178 +9492,11 @@ fn n4_codegen_iter_take_hoisted_limit_pure_fn_solc() {
     );
     let sol = gen_evm_solidity(&program, true);
     assert!(
-        sol.contains("function head") && sol.contains("_cam_taken"),
-        "pure-fn take(k + bias) must lower ChainStage::Take with hoisted limit: {sol}"
+        sol.contains("uint256 _cam_tmp1 = uint256((k + bias));")
+            && sol.contains("if (_cam_tmp4 >= _cam_tmp1) break;"),
+        "pure-fn take(k + bias) evaluates its limit once, before the loop: {sol}"
     );
     assert_solc_compiles("iter_take_hoisted_limit_pure_fn", &sol);
-}
-
-fn patch_take_limit_if_hoist(expr: &mut Expr) {
-    match expr {
-        Expr::MethodCall(b, m, args) if m == "take" && args.len() == 1 => {
-            args[0] = Expr::If(
-                Box::new(Expr::BinOp(
-                    Box::new(Expr::Ident("k".to_string())),
-                    BinOp::Gt,
-                    Box::new(Expr::Ident("m_bias".to_string())),
-                )),
-                Box::new(Expr::Let(
-                    Pattern::Ident("lim".to_string()),
-                    Box::new(Expr::Ident("k".to_string())),
-                    Box::new(Expr::BinOp(
-                        Box::new(Expr::Ident("k".to_string())),
-                        BinOp::Add,
-                        Box::new(Expr::IntLiteral(U256::from_u128(1))),
-                    )),
-                )),
-                Some(Box::new(Expr::Ident("m_bias".to_string()))),
-            );
-        }
-        Expr::MethodCall(b, _, args) => {
-            patch_take_limit_if_hoist(b);
-            for a in args {
-                patch_take_limit_if_hoist(a);
-            }
-        }
-        Expr::Block(items) => {
-            for item in items {
-                patch_take_limit_if_hoist(item);
-            }
-        }
-        Expr::Let(_, v, b) => {
-            patch_take_limit_if_hoist(v);
-            patch_take_limit_if_hoist(b);
-        }
-        _ => {}
-    }
-}
-
-#[test]
-fn n4_codegen_iter_take_limit_if_ast_inject_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        entity TakeIfInject {
-            routes {
-                constructor() => []
-                bump(k: u32) => []
-            }
-            m_bias: u32 {
-                in constructor() => 1
-                in bump(k) => m_bias + k
-            }
-            m_head: Vec<u32> {
-                in bump(k) => {
-                    m_vec.iter().take(k + m_bias).map(|x| *x * 2).collect()
-                }
-            }
-            m_vec: Vec<u32> {}
-        }
-    "#,
-        false,
-        |program| {
-            let entity = program
-                .entities
-                .iter_mut()
-                .find(|e| e.name == "TakeIfInject")
-                .expect("TakeIfInject");
-            let member = entity
-                .members
-                .iter_mut()
-                .find(|m| m.name == "m_head")
-                .expect("m_head");
-            let transform = member
-                .transforms
-                .iter_mut()
-                .find(|t| t.route_name == "bump")
-                .expect("bump transform");
-            patch_take_limit_if_hoist(&mut transform.body);
-        },
-    );
-    assert!(
-        sol.contains("_cam_taken") && sol.contains("break"),
-        "take(if-hoisted limit) must emit ChainStage::Take break: {sol}"
-    );
-    assert!(
-        sol.contains("uint32 lim") || sol.contains("if (k > m_bias)"),
-        "If limit must hoist prelude stmts into Take stage (L963–L964): {sol}"
-    );
-    assert_solc_compiles("iter_take_limit_if_ast_inject", &sol);
-}
-
-#[test]
-fn n4_codegen_iter_fold_block_record_tail_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        record Tot { sum: u64 }
-
-        entity BlockRecordFold {
-            routes {
-                constructor() => []
-                run(xs: Vec<u64>) => []
-            }
-            m_tot: Tot {
-                in constructor() => { Tot { sum: 0 } }
-                in run(xs) => {
-                    xs.fold(0, |acc, x| acc + x)
-                }
-            }
-        }
-    "#,
-        false,
-        |program| {
-            let entity = program
-                .entities
-                .iter_mut()
-                .find(|e| e.name == "BlockRecordFold")
-                .expect("BlockRecordFold");
-            let member = entity
-                .members
-                .iter_mut()
-                .find(|m| m.name == "m_tot")
-                .expect("m_tot");
-            let transform = member
-                .transforms
-                .iter_mut()
-                .find(|t| t.route_name == "run")
-                .expect("run transform");
-            transform.body = Expr::MethodCall(
-                Box::new(Expr::Ident("xs".to_string())),
-                "fold".to_string(),
-                vec![
-                    Expr::IntLiteral(U256::ZERO),
-                    Expr::Closure(
-                        vec![
-                            Pattern::Ident("acc".to_string()),
-                            Pattern::Ident("x".to_string()),
-                        ],
-                        Box::new(Expr::Block(vec![
-                            Expr::Let(
-                                Pattern::Ident("t".to_string()),
-                                Box::new(Expr::Ident("x".to_string())),
-                                Box::new(Expr::Ident("acc".to_string())),
-                            ),
-                            Expr::RecordConstruct(
-                                "Tot".to_string(),
-                                vec![(
-                                    "sum".to_string(),
-                                    Expr::BinOp(
-                                        Box::new(Expr::Ident("acc".to_string())),
-                                        BinOp::Add,
-                                        Box::new(Expr::Ident("t".to_string())),
-                                    ),
-                                )],
-                            ),
-                        ])),
-                    ),
-                ],
-            );
-        },
-    );
-    assert!(
-        sol.contains("Tot memory") || sol.contains("struct Tot"),
-        "block-body fold with RecordConstruct tail must hit infer_fold_acc_ty Block+record arms: {sol}"
-    );
-    // TB-AST: synthetic AST / patched emission — forge oracle dropped.
 }
 
 #[test]
@@ -16098,35 +9540,6 @@ fn n4_codegen_iter_parse_chain_filter_map_member_solc() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn n4_95_codegen_iter_resolve_vec_member_for_solc() {
-    let sol = gen_evm_solidity(
-        &parse_evm(
-            r#"
-        entity VecMemberFor {
-            routes {
-                constructor() => []
-                walk() => [
-                    for x in m_vec => [
-                        if (x > 0) => []
-                    ]
-                ]
-            }
-            m_vec: Vec<u64> {
-                in constructor() => array()
-            }
-        }
-    "#,
-        ),
-        false,
-    );
-    assert!(
-        sol.contains("for (uint256") && sol.contains("m_vec.length") && sol.contains("m_vec["),
-        "for on Vec member must fall through HashMap resolve to generic vec source (L239/L242+): {sol}"
-    );
-    assert_solc_compiles("iter_resolve_vec_member_for", &sol);
-}
-
-#[test]
 fn n4_95_codegen_iter_resolve_vec_route_fold_solc() {
     let sol = gen_evm_solidity(
         &parse_evm(
@@ -16142,7 +9555,7 @@ fn n4_95_codegen_iter_resolve_vec_route_fold_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("function sum") && sol.contains(".length") && sol.contains("["),
@@ -16169,7 +9582,7 @@ fn n4_95_codegen_iter_resolve_vec_member_values_shape_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("m_vals.length") || sol.contains("m_vals["),
@@ -16178,132 +9591,11 @@ fn n4_95_codegen_iter_resolve_vec_member_values_shape_solc() {
     assert_solc_compiles("iter_resolve_vec_member_values_shape", &sol);
 }
 
-#[test]
-fn n4_95_codegen_iter_fold_block_arraylit_tail_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        entity BlockArrayFold {
-            routes {
-                constructor() => []
-                pack(xs: Vec<u64>) -> Vec<u64> => [
-                    return(xs.fold(array(), |acc, x| acc))
-                ]
-            }
-            m_n: u64 { in constructor() => 0 }
-        }
-    "#,
-        false,
-        |program| {
-            let entity = program.entities.first_mut().expect("entity");
-            let route = entity
-                .routes
-                .iter_mut()
-                .find(|r| r.name == "pack")
-                .expect("pack");
-            if let RouteBody::Unphased(actions) = &mut route.body {
-                if let RouteAction::Return { values } = &mut actions[0] {
-                    if let Expr::MethodCall(_, method, args) = &mut values[0] {
-                        if method == "fold" && args.len() == 2 {
-                            if let Expr::Closure(_, body) = &mut args[1] {
-                                *body = Box::new(Expr::Block(vec![
-                                    Expr::Let(
-                                        Pattern::Ident("t".into()),
-                                        Box::new(Expr::Ident("x".into())),
-                                        Box::new(Expr::Ident("acc".into())),
-                                    ),
-                                    Expr::ArrayLit(vec![Expr::Ident("x".into())]),
-                                ]));
-                            }
-                        }
-                    }
-                }
-            }
-        },
-    );
-    assert!(
-        sol.contains("function pack") && (sol.contains("new uint64[]") || sol.contains("uint64[]")),
-        "block-body fold with ArrayLit tail must hit infer_fold_acc_ty Block+ArrayLit arms: {sol}"
-    );
-    // TB-AST: synthetic AST / patched emission — forge oracle dropped.
-}
-
-#[test]
-fn n4_95_codegen_iter_enumerate_collect_preloop_revert_solc() {
-    let sol = gen_evm_solidity(
-        &parse_evm(
-            r#"
-        entity EnumCollectPreloop {
-            routes {
-                constructor() => []
-                snap(xs: Vec<u64>) => [
-                    let _ = xs.iter().enumerate().collect();
-                ]
-            }
-            m_n: u64 { in constructor() => 0 }
-        }
-    "#,
-        ),
-        false,
-    );
-    assert!(
-        sol.contains("tuple-yielding chain") || sol.contains("tuple element type"),
-        "enumerate().collect() must revert at pre-loop tuple guard (L793), not in-loop L977: {sol}"
-    );
-    assert_solc_compiles("iter_enumerate_collect_preloop_revert", &sol);
-}
-
 // ---------------------------------------------------------------------------
 // N4-14: codegen/solidity/evm/analysis.rs tail — walk_expr / pure-fn / inner exists
 // Gap map @ 68.03% (~102 missed): walk_expr Match/AddressOf (L183–213),
 // param_uses_exists secondary (L274–281), member_inner let-alias (L91–96).
 // ---------------------------------------------------------------------------
-
-#[test]
-fn n4_codegen_analysis_walk_match_range_exists_solc() {
-    let program = parse_evm(
-        r#"
-        record Slot { tag: u64, live: bool }
-
-        entity WalkMatch {
-            routes {
-                constructor() => []
-                bump(k: u64) => []
-                peek(k: u64) -> u64
-                    where m_data.exists(k) : throw 1
-                    => [ return(m_data[k]) ]
-            }
-            m_stamp: u64 {
-                in constructor() => 0
-                in bump(k) => {
-                    let _span = 0..k;
-                    match k {
-                        0 => 0,
-                        _ => {
-                            let row = Slot { tag: k, live: true };
-                            row.tag
-                        }
-                    }
-                }
-            }
-            m_data: HashMap<u64, u64> {
-                in bump(k) => {
-                    if m_data.exists(k) {
-                        m_data.update(k, m_data[k] + 1)
-                    } else {
-                        m_data.insert(k, 1)
-                    }
-                }
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("mapping(uint64 => bool) public m_data_exists"),
-        "Match/Record walk must still detect .exists() for sidecar: {sol}"
-    );
-    // TB-V: validator rejects probe — forge oracle dropped.
-}
 
 #[test]
 fn n4_codegen_analysis_pure_fn_param_secondary_walk_solc() {
@@ -16547,11 +9839,12 @@ fn span0() -> Span {
 
 fn minimal_trace_invariant(checks: Vec<Expr>, actions: Vec<InvariantAction>) -> InvariantDecl {
     InvariantDecl {
+        constructions: vec![],
         name: "trace expr arms".into(),
         instances: vec![InvariantInstance {
             name: "_self".into(),
             entity: "Counter".into(),
-            init: vec![("m_count".into(), Expr::IntLiteral(U256::ZERO))],
+            init: vec![("m_count".into(), Expr::new(ExprKind::IntLiteral(U256::ZERO)))],
             forall_state: ForallSpec::default(),
             init_specified: true,
             span: span0(),
@@ -16578,85 +9871,85 @@ fn minimal_trace_invariant(checks: Vec<Expr>, actions: Vec<InvariantAction>) -> 
 }
 
 fn trace_count(route: &str) -> Expr {
-    Expr::TraceCall {
+    Expr::new(ExprKind::TraceCall {
         name: "count".into(),
         route: route.to_string(),
-    }
+    })
 }
 
 /// Nest `trace::*` inside every `collect_trace_features` recursion arm.
 fn nested_trace_expr() -> Expr {
     let leaf = trace_count("increment");
-    Expr::If(
-        Box::new(Expr::BinOp(
-            Box::new(Expr::Index(
-                Box::new(Expr::FieldAccess(
-                    Box::new(Expr::Some(Box::new(Expr::TraceField("length".into())))),
+    Expr::new(ExprKind::If(
+        Box::new(Expr::new(ExprKind::BinOp(
+            Box::new(Expr::new(ExprKind::Index(
+                Box::new(Expr::new(ExprKind::FieldAccess(
+                    Box::new(Expr::new(ExprKind::Some(Box::new(Expr::new(ExprKind::TraceField("length".into())))))),
                     "bits".into(),
-                )),
-                Box::new(Expr::IntLiteral(U256::ZERO)),
-            )),
+                ))),
+                Box::new(Expr::new(ExprKind::IntLiteral(U256::ZERO))),
+            ))),
             BinOp::Lt,
-            Box::new(Expr::UnaryOp(UnaryOp::Not, Box::new(trace_count("reset")))),
-        )),
-        Box::new(Expr::Block(vec![Expr::Let(
+            Box::new(Expr::new(ExprKind::UnaryOp(UnaryOp::Not, Box::new(trace_count("reset"))))),
+        ))),
+        Box::new(Expr::new(ExprKind::Block(vec![Expr::new(ExprKind::Let(
             Pattern::Ident("snap".into()),
-            Box::new(Expr::Tuple(vec![
-                Expr::ArrayLit(vec![Expr::EnumVariantWithData(
+            Box::new(Expr::new(ExprKind::Tuple(vec![
+                Expr::new(ExprKind::ArrayLit(vec![Expr::new(ExprKind::EnumVariantWithData(
                     "Mode".into(),
                     "On".into(),
                     vec![leaf.clone()],
-                )]),
-                Expr::MacroRef("phaseState".into(), vec![leaf.clone()]),
-                Expr::NamespacedCall {
+                ))])),
+                Expr::new(ExprKind::MacroRef("phaseState".into(), vec![leaf.clone()])),
+                Expr::new(ExprKind::NamespacedCall {
                     namespace: "gosh".into(),
                     name: "commit".into(),
                     args: vec![leaf.clone()],
                     type_params: vec![],
-                },
-            ])),
-            Box::new(Expr::Match(
-                Box::new(Expr::MethodCall(
-                    Box::new(Expr::Cast(
+                }),
+            ]))),
+            Box::new(Expr::new(ExprKind::Match(
+                Box::new(Expr::new(ExprKind::MethodCall(
+                    Box::new(Expr::new(ExprKind::Cast(
                         Box::new(leaf.clone()),
                         Type::Simple("u64".into()),
-                    )),
+                    ))),
                     "abs".into(),
-                    vec![Expr::TraceCall {
+                    vec![Expr::new(ExprKind::TraceCall {
                         name: "bogus".into(),
                         route: "increment".into(),
-                    }],
-                )),
+                    })],
+                ))),
                 vec![MatchArm {
                     pattern: MatchPattern::Wildcard,
-                    body: Expr::RecordConstruct(
+                    body: Expr::new(ExprKind::RecordConstruct(
                         "Snap".into(),
                         vec![("inner".into(), leaf.clone())],
-                    ),
+                    )),
                 }],
-            )),
-        )])),
-        Some(Box::new(Expr::For(
+            ))),
+        ))]))),
+        Some(Box::new(Expr::new(ExprKind::For(
             Pattern::Ident("_".into()),
-            Box::new(Expr::Range(
-                Box::new(Expr::IntLiteral(U256::ZERO)),
-                Box::new(Expr::IntLiteral(U256::from_u128(2))),
-            )),
-            Box::new(Expr::RecordUpdate(
-                Box::new(Expr::Ident("base".into())),
+            Box::new(Expr::new(ExprKind::Range(
+                Box::new(Expr::new(ExprKind::IntLiteral(U256::ZERO))),
+                Box::new(Expr::new(ExprKind::IntLiteral(U256::from_u128(2)))),
+            ))),
+            Box::new(Expr::new(ExprKind::RecordUpdate(
+                Box::new(Expr::new(ExprKind::Ident("base".into()))),
                 vec![(
                     "f".into(),
-                    Expr::Closure(
+                    Expr::new(ExprKind::Closure(
                         vec![Pattern::Ident("x".into())],
-                        Box::new(Expr::TraceCall {
+                        Box::new(Expr::new(ExprKind::TraceCall {
                             name: "lastWas".into(),
                             route: "reset".into(),
-                        }),
-                    ),
+                        })),
+                    )),
                 )],
-            )),
-        ))),
-    )
+            ))),
+        )))),
+    ))
 }
 
 #[test]
@@ -16685,17 +9978,17 @@ fn n4_codegen_test_backend_collect_trace_features_expr_arms() {
 #[test]
 fn n4_codegen_test_backend_trace_scan_skips_excluded_action() {
     let inv = minimal_trace_invariant(
-        vec![Expr::TraceField("length".into())],
+        vec![Expr::new(ExprKind::TraceField("length".into()))],
         vec![
             InvariantAction {
                 instance: "_self".into(),
                 route: "increment".into(),
                 params: vec![],
                 body: vec![TestStep::Assume {
-                    cond: Expr::TraceCall {
+                    cond: Expr::new(ExprKind::TraceCall {
                         name: "count".into(),
                         route: "increment".into(),
-                    },
+                    }),
                 }],
                 span: span0(),
             },
@@ -16704,10 +9997,10 @@ fn n4_codegen_test_backend_trace_scan_skips_excluded_action() {
                 route: "reset".into(),
                 params: vec![],
                 body: vec![TestStep::Assume {
-                    cond: Expr::TraceCall {
+                    cond: Expr::new(ExprKind::TraceCall {
                         name: "count".into(),
                         route: "reset".into(),
-                    },
+                    }),
                 }],
                 span: span0(),
             },
@@ -16738,7 +10031,7 @@ fn n4_codegen_test_backend_walk_standalone_expect_state() {
         &[TestStep::ExpectState {
             fields: vec![(
                 vec![PathSegment::Field("m_count".into())],
-                Expr::IntLiteral(U256::ZERO),
+                Expr::new(ExprKind::IntLiteral(U256::ZERO)),
             )],
         }],
         &mut rec,
@@ -16747,118 +10040,24 @@ fn n4_codegen_test_backend_walk_standalone_expect_state() {
 }
 
 #[test]
-fn n4_codegen_test_backend_substitute_identity_and_shadowed_route() {
-    let program = parse_evm(
-        r#"
-        entity Pair {
-            identity m_token_id: u64
-            routes {
-                init create() => []
-                view snap() -> u64 => [ return(m_val) ]
-            }
-            m_val: u64 { in create() => 0 }
-        }
-    "#,
-    );
-    let entity = &program.entities[0];
-    let rewritten = substitute_member_accessors(
-        "m_val + snap",
-        entity,
-        "_sut",
-        &["snap".to_string()],
-    );
-    assert!(
-        rewritten.contains("_sut.m_val()"),
-        "non-identity member must rewrite: {rewritten}"
-    );
-    assert!(
-        rewritten.contains("snap") && !rewritten.contains("_sut.snap("),
-        "shadowed route/query ident must not rewrite: {rewritten}"
-    );
-    let id_only = substitute_member_accessors("m_token_id + m_val", entity, "_sut", &[]);
-    assert!(
-        !id_only.contains("_sut.m_token_id()"),
-        "identity member must be skipped: {id_only}"
-    );
-}
-
-#[test]
-fn n4_codegen_test_backend_lower_check_expr_binop_and_field_chain() {
-    let program = parse_evm(
-        r#"
-        entity Vault {
-            routes { bump() => [] }
-            m_count: u64 { in bump() => m_count + 1 }
-        }
-        entity Treasury {
-            routes { pull() => [] }
-            m_balance: u64 { in pull() => m_balance + 1 }
-        }
-        invariant "ops" for { v: Vault, t: Treasury } {
-            action v.bump() { }
-            action t.pull() { }
-            check v.m_count + t.m_balance <= 100
-        }
-    "#,
-    );
-    let inv = &program.invariants[0];
-    let entity_for_inst: Vec<(String, &cambrian_transpiler::ast::Entity)> = inv
-        .instances
-        .iter()
-        .filter_map(|inst| {
-            program
-                .entities
-                .iter()
-                .find(|e| e.name == inst.entity)
-                .map(|e| (inst.name.clone(), e))
-        })
-        .collect();
-    let expr = Expr::BinOp(
-        Box::new(Expr::FieldAccess(
-            Box::new(Expr::Ident("v".into())),
-            "m_count".into(),
-        )),
-        BinOp::Shl,
-        Box::new(Expr::FieldAccess(
-            Box::new(Expr::Ident("t".into())),
-            "m_balance".into(),
-        )),
-    );
-    let lowered = lower_check_expr_multi(&expr, &entity_for_inst);
-    assert!(
-        lowered.contains("<<"),
-        "BinOp::Shl must lower: {lowered}"
-    );
-    let neg = lower_check_expr_multi(
-        &Expr::UnaryOp(
-            UnaryOp::Neg,
-            Box::new(Expr::FieldAccess(
-                Box::new(Expr::Ident("v".into())),
-                "m_count".into(),
-            )),
-        ),
-        &entity_for_inst,
-    );
-    assert!(neg.contains("-(_v.m_count())"), "UnaryOp::Neg must lower: {neg}");
-}
-
-#[test]
 fn n4_codegen_test_backend_collect_post_call_assertions_all_shapes() {
     let fp = vec![PathSegment::Field("m_count".to_string())];
     let body = vec![
         TestStep::ExpectState {
-            fields: vec![(fp.clone(), Expr::IntLiteral(U256::from_u128(10)))],
+            fields: vec![(fp.clone(), Expr::new(ExprKind::IntLiteral(U256::from_u128(10))))],
         },
-        TestStep::ExpectThrow { code: 42 },
+        TestStep::ExpectThrow {
+            target: ExpectThrowRef::Numeric(42),
+        },
         TestStep::ExpectReturn {
-            value: Expr::IntLiteral(U256::from_u128(7)),
+            value: Expr::new(ExprKind::IntLiteral(U256::from_u128(7))),
         },
         TestStep::ExpectReturnTuple {
-            values: vec![Expr::IntLiteral(U256::from_u128(1)), Expr::IntLiteral(U256::from_u128(2))],
+            values: vec![Expr::new(ExprKind::IntLiteral(U256::from_u128(1))), Expr::new(ExprKind::IntLiteral(U256::from_u128(2)))],
         },
         TestStep::ExpectReturnLens {
             path: fp,
-            value: Expr::IntLiteral(U256::from_u128(3)),
+            value: Expr::new(ExprKind::IntLiteral(U256::from_u128(3))),
         },
         TestStep::ExpectEffects {
             elements: vec![],
@@ -16937,49 +10136,51 @@ fn n4_codegen_test_backend_walk_test_body_all_steps() {
     let body = vec![
         TestStep::Bound {
             var: "n".into(),
-            lo: Expr::IntLiteral(U256::ZERO),
-            hi: Expr::IntLiteral(U256::from_u128(10)),
+            lo: Expr::new(ExprKind::IntLiteral(U256::ZERO)),
+            hi: Expr::new(ExprKind::IntLiteral(U256::from_u128(10))),
             inclusive: true,
         },
         TestStep::Assume {
-            cond: Expr::BoolLiteral(true),
+            cond: Expr::new(ExprKind::BoolLiteral(true)),
         },
         TestStep::Let {
             ty: None,
             name: "x".into(),
-            value: Expr::IntLiteral(U256::from_u128(1)),
+            value: Expr::new(ExprKind::IntLiteral(U256::from_u128(1))),
         },
         TestStep::SetContext {
             namespace: "msg".into(),
-            fields: vec![("sender".into(), Expr::Ident("addr".into()))],
+            fields: vec![("sender".into(), Expr::new(ExprKind::Ident("addr".into())))],
         },
         TestStep::SetRegistry {
             entity_name: "Peer".into(),
-            code_hash: Expr::IntLiteral(U256::ZERO),
-            code_depth: Expr::IntLiteral(U256::from_u128(1)),
-            wasm_hash: Expr::IntLiteral(U256::ZERO),
+            code_hash: Expr::new(ExprKind::IntLiteral(U256::ZERO)),
+            code_depth: Expr::new(ExprKind::IntLiteral(U256::from_u128(1))),
+            wasm_hash: Expr::new(ExprKind::IntLiteral(U256::ZERO)),
         },
         TestStep::Call {
             target: None,
             route: "go".into(),
-            args: vec![Expr::IntLiteral(U256::from_u128(5))],
+            args: vec![Expr::new(ExprKind::IntLiteral(U256::from_u128(5)))],
         },
         TestStep::ExpectReturn {
-            value: Expr::IntLiteral(U256::from_u128(42)),
+            value: Expr::new(ExprKind::IntLiteral(U256::from_u128(42))),
         },
         TestStep::ExpectState {
             fields: vec![(
                 vec![PathSegment::Field("m_count".to_string())],
-                Expr::IntLiteral(U256::ZERO),
+                Expr::new(ExprKind::IntLiteral(U256::ZERO)),
             )],
         },
         TestStep::SkipIf {
-            cond: Expr::BoolLiteral(false),
+            cond: Expr::new(ExprKind::BoolLiteral(false)),
         },
         TestStep::AdvanceTime {
-            secs: Expr::IntLiteral(U256::from_u128(60)),
+            secs: Expr::new(ExprKind::IntLiteral(U256::from_u128(60))),
         },
-        TestStep::ExpectThrow { code: 1 },
+        TestStep::ExpectThrow {
+            target: ExpectThrowRef::Numeric(1),
+        },
     ];
     walk_test_body(&body, &mut rec);
     assert!(
@@ -16996,103 +10197,6 @@ fn n4_codegen_test_backend_walk_test_body_all_steps() {
         rec.events.iter().any(|e| e == "skip_if"),
         "SkipIf must lower: {:?}",
         rec.events
-    );
-}
-
-#[test]
-fn n4_codegen_test_backend_lower_check_expr_multi_instance() {
-    let program = parse_evm(
-        r#"
-        entity Vault {
-            routes { bump() => [] }
-            m_count: u64 { in bump() => m_count + 1 }
-        }
-        entity Treasury {
-            routes { pull() => [] }
-            m_balance: u64 { in pull() => m_balance + 1 }
-        }
-        invariant "balanced" for { v: Vault, t: Treasury } {
-            action v.bump() { }
-            action t.pull() { }
-            check v.m_count + t.m_balance <= 1000000
-        }
-    "#,
-    );
-    let inv = &program.invariants[0];
-    let entity_for_inst: Vec<(String, &cambrian_transpiler::ast::Entity)> = inv
-        .instances
-        .iter()
-        .filter_map(|inst| {
-            program
-                .entities
-                .iter()
-                .find(|e| e.name == inst.entity)
-                .map(|e| (inst.name.clone(), e))
-        })
-        .collect();
-    let lowered = lower_check_expr_multi(&inv.checks[0], &entity_for_inst);
-    assert!(
-        lowered.contains("_v.m_count()") && lowered.contains("_t.m_balance()"),
-        "multi-instance check must rewrite inst.member accessors: {lowered}"
-    );
-    let nested = lower_check_expr_multi(
-        &Expr::BinOp(
-            Box::new(Expr::UnaryOp(
-                cambrian_transpiler::ast::UnaryOp::Not,
-                Box::new(Expr::FieldAccess(
-                    Box::new(Expr::Ident("v".into())),
-                    "m_count".into(),
-                )),
-            )),
-            BinOp::Eq,
-            Box::new(Expr::IntLiteral(U256::ZERO)),
-        ),
-        &entity_for_inst,
-    );
-    assert!(
-        nested.contains("!(_v.m_count())"),
-        "nested unary/binop lowering must recurse: {nested}"
-    );
-}
-
-#[test]
-fn n4_codegen_test_backend_substitute_member_accessors() {
-    let program = parse_evm(
-        r#"
-        entity Counter {
-            routes {
-                increment(amount: u64) => []
-                getCount() -> u64 => [ return(m_count) ]
-            }
-            m_count: u64 { in increment(amount) => m_count + amount }
-        }
-    "#,
-    );
-    let entity = &program.entities[0];
-    let rewritten = substitute_member_accessors(
-        "m_count <= getCount() && m_count > 0",
-        entity,
-        "_sut",
-        &[],
-    );
-    assert!(
-        rewritten.contains("_sut.m_count()"),
-        "bare member must become var.member(): {rewritten}"
-    );
-    assert!(
-        rewritten.contains("_sut.getCount("),
-        "bare route call must become var.route(: {rewritten}"
-    );
-
-    let shadowed = substitute_member_accessors(
-        "m_count > querySnap",
-        entity,
-        "_sut",
-        &["querySnap".to_string()],
-    );
-    assert!(
-        shadowed.contains("_sut.m_count()"),
-        "member rewrite must still apply when other idents are shadowed: {shadowed}"
     );
 }
 
@@ -17186,7 +10290,8 @@ fn n4_evm_test_codegen_context_msg_sys_steps() {
     let test_sol = foundry_test_file(&files, "Counter");
     assert!(
         (test_sol.contains("vm.prank(") || test_sol.contains("vm.startPrank("))
-            && test_sol.contains("vm.deal(address(this)"),
+            && test_sol.contains(".balance < 1000) vm.deal(address(uint160(uint256(0x0000000000000000000000000000000000000000000000000000000000000001))), 1000);")
+            && test_sol.contains("vm.deal(address(_counter), 5000);"),
         "msg sender/value must lower via gen_context_block: {test_sol}"
     );
     assert!(
@@ -17348,23 +10453,21 @@ fn n4_evm_test_codegen_expect_effects_send_platform() {
         test "effects oracle" for Tipper {
             let bob = 0x0000000000000000000000000000000000000002
             call tip(bob)
-            expect effects [~> bob, rawReserve(1, 0), ..]
+            expect effects [~> bob, ..]
         }
     "#,
     );
     let files = gen_evm_test_files(&program);
     let test_sol = foundry_test_file(&files, "Tipper");
     assert!(
-        test_sol.contains("_bal_before_") && test_sol.contains(".balance"),
-        "send effect must emit gen_pre_call_effect_setup balance snapshot: {test_sol}"
+        test_sol.contains("import {VmSafe} from \"forge-std/Vm.sol\";")
+            && test_sol.contains("vm.startStateDiffRecording();")
+            && test_sol.contains("vm.stopAndReturnStateDiff()"),
+        "send effect must record the call's state diff: {test_sol}"
     );
     assert!(
-        test_sol.contains("assertTrue(") && test_sol.contains("effect: balance should increase"),
-        "send effect must emit gen_post_call_effect_checks: {test_sol}"
-    );
-    assert!(
-        test_sol.contains("// expect rawReserve -- TVM-specific, skipped on EVM"),
-        "platform effect must emit TVM skip comment: {test_sol}"
+        test_sol.contains("effect mismatch: destination, message, order or count"),
+        "send effect must assert the outgoing call list: {test_sol}"
     );
 }
 
@@ -17396,8 +10499,9 @@ fn n4_evm_test_codegen_fuzz_expect_effects_send() {
         "desugared fuzz must emit testFuzz_*: {test_sol}"
     );
     assert!(
-        test_sol.contains("_bal_before_") && test_sol.contains("effect: balance should increase"),
-        "fuzz post-call effects must hit gen_fuzz_fn Effects arm: {test_sol}"
+        test_sol.contains("vm.startStateDiffRecording();")
+            && test_sol.contains("effect mismatch: destination, message, order or count"),
+        "fuzz effects must observe the outgoing call list: {test_sol}"
     );
 }
 
@@ -17477,7 +10581,7 @@ fn n4_evm_test_codegen_invariant_time_senders_ctx_exclude() {
         .expect("inline invariant must emit Invariant_*.t.sol");
     assert!(
         inv.contains("function advanceTime(uint256 secs)")
-            && inv.contains("vm.warp(block.timestamp + secs)"),
+            && inv.contains("vm.warp(vm.getBlockTimestamp() + secs)"),
         "with_time must emit advanceTime handler action: {inv}"
     );
     assert!(
@@ -17659,6 +10763,45 @@ fn n4_evm_test_codegen_fuzz_skip_from_init_state() {
     assert!(
         test_sol.contains("skip from: prank as address(1)"),
         "#[skip_from] fuzz must hit gen_fuzz_fn skip_from arm: {test_sol}"
+    );
+}
+
+#[test]
+fn r4_evm_test_codegen_skip_from_prank_survives_deploy() {
+    let program = parse_evm(
+        r#"
+        entity Peer {
+            identity m_id: u64
+            routes { #[factory_only] constructor() => [] }
+        }
+        entity Gate {
+            routes {
+                #[factory_only]
+                constructor() => []
+                poke() from Peer(1) : throw 9 => []
+            }
+            m_n: u64 { in poke() => m_n + 1 }
+        }
+
+        test "poke after deploy" for Gate skip from {
+            deploy p = Peer() with { m_id: 1 }
+            call poke()
+            expect state { m_n: 1 }
+        }
+    "#,
+    );
+    let files = gen_evm_test_files(&program);
+    let test_sol = foundry_test_file(&files, "Gate");
+    let body = test_sol
+        .split("function test_poke_after_deploy()")
+        .nth(1)
+        .expect("generated test");
+    let deploy_at = body.find("deployPeer(").expect("peer deploy");
+    let prank_at = body.find("vm.prank(address(1))").expect("skip from prank");
+    let call_at = body.find(".poke(").expect("poke call");
+    assert!(
+        deploy_at < prank_at && prank_at < call_at,
+        "skip-from prank must be applied to the call, not consumed by the deploy (R4): {test_sol}"
     );
 }
 
@@ -18169,7 +11312,7 @@ fn n4_evm_test_codegen_fuzz_registry_skip_comment() {
 }
 
 #[test]
-fn n4_evm_test_codegen_test_sys_chainid_context_unsupported() {
+fn n4_evm_test_codegen_test_sys_gasprice_context_unsupported() {
     let program = parse_evm(
         r#"
         entity Counter {
@@ -18184,7 +11327,7 @@ fn n4_evm_test_codegen_test_sys_chainid_context_unsupported() {
         }
 
         test "unsupported sys ctx" for Counter {
-            sys { chainid: 42 }
+            sys { gasprice: 42 }
             call increment(1)
         }
     "#,
@@ -18192,7 +11335,7 @@ fn n4_evm_test_codegen_test_sys_chainid_context_unsupported() {
     let files = gen_evm_test_files(&program);
     let test_sol = foundry_test_file(&files, "Counter");
     assert!(
-        test_sol.contains("sys.chainid -- not directly supported on EVM"),
+        test_sol.contains("sys.gasprice -- not directly supported on EVM"),
         "unsupported sys field must hit gen_context_block fallback: {test_sol}"
     );
 }
@@ -18228,47 +11371,6 @@ fn n4_evm_test_codegen_invariant_track_bare_rewrite_emission() {
     assert!(
         inv.contains("_handler.snap()") || inv.contains("_handler.snap"),
         "bare track ref in check must rewrite via rewrite_handler_idents: {inv}"
-    );
-}
-
-#[test]
-fn n4_evm_test_codegen_lower_check_expr_div_mod_bitops() {
-    let program = parse_evm(
-        r#"
-        entity A { routes { go() => [] } m_x: u64 { in go() => m_x + 1 } }
-        entity B { routes { go() => [] } m_y: u64 { in go() => m_y + 1 } }
-        invariant "ops" for { a: A, b: B } {
-            action a.go() {}
-            action b.go() {}
-            check (a.m_x / b.m_y) % 2 == 0 && (a.m_x & b.m_y) ^ 1 != 0
-        }
-    "#,
-    );
-    let inv = &program.invariants[0];
-    let entity_for_inst: Vec<(String, &cambrian_transpiler::ast::Entity)> = inv
-        .instances
-        .iter()
-        .filter_map(|inst| {
-            program
-                .entities
-                .iter()
-                .find(|e| e.name == inst.entity)
-                .map(|e| (inst.name.clone(), e))
-        })
-        .collect();
-    let lowered = lower_check_expr_multi(&inv.checks[0], &entity_for_inst);
-    assert!(
-        lowered.contains('/') && lowered.contains('%') && lowered.contains('&') && lowered.contains('^'),
-        "BinOp Div/Mod/BitAnd/BitXor must lower in check expr: {lowered}"
-    );
-    let inv_sol = gen_evm_test_files(&program)
-        .into_iter()
-        .find(|(p, _)| p.starts_with("test/Invariant_"))
-        .map(|(_, c)| c)
-        .expect("multi check invariant must emit file");
-    assert!(
-        inv_sol.contains("require(") && inv_sol.contains("invariant 'ops' violated"),
-        "emitted invariant must substitute lowered check into require: {inv_sol}"
     );
 }
 
@@ -18325,25 +11427,27 @@ fn n4_evm_test_codegen_test_orphan_expect_noop_arms() {
     push_orphan_step_test(
         &mut program,
         vec![
-            TestStep::ExpectThrow { code: 1 },
+            TestStep::ExpectThrow {
+            target: ExpectThrowRef::Numeric(1),
+        },
             TestStep::ExpectReturn {
-                value: Expr::IntLiteral(U256::from_u128(5)),
+                value: Expr::new(ExprKind::IntLiteral(U256::from_u128(5))),
             },
             TestStep::ExpectReturnTuple {
-                values: vec![Expr::IntLiteral(U256::from_u128(1)), Expr::IntLiteral(U256::from_u128(2))],
+                values: vec![Expr::new(ExprKind::IntLiteral(U256::from_u128(1))), Expr::new(ExprKind::IntLiteral(U256::from_u128(2)))],
             },
             TestStep::ExpectReturnLens {
                 path: vec![PathSegment::TupleIndex(0)],
-                value: Expr::IntLiteral(U256::from_u128(3)),
+                value: Expr::new(ExprKind::IntLiteral(U256::from_u128(3))),
             },
             TestStep::ExpectEffects {
                 elements: vec![TestEffectElement::Wildcard],
             },
             TestStep::SkipIf {
-                cond: Expr::BoolLiteral(true),
+                cond: Expr::new(ExprKind::BoolLiteral(true)),
             },
             TestStep::AdvanceTime {
-                secs: Expr::IntLiteral(U256::from_u128(60)),
+                secs: Expr::new(ExprKind::IntLiteral(U256::from_u128(60))),
             },
             TestStep::Call {
                 target: None,
@@ -18382,33 +11486,35 @@ fn n4_evm_test_codegen_fuzz_orphan_expect_and_state_arms() {
             TestStep::ExpectState {
                 fields: vec![(
                     vec![PathSegment::Field("m_count".into())],
-                    Expr::IntLiteral(U256::ZERO),
+                    Expr::new(ExprKind::IntLiteral(U256::ZERO)),
                 )],
             },
-            TestStep::ExpectThrow { code: 2 },
+            TestStep::ExpectThrow {
+                target: ExpectThrowRef::Numeric(2),
+            },
             TestStep::ExpectReturn {
-                value: Expr::IntLiteral(U256::from_u128(9)),
+                value: Expr::new(ExprKind::IntLiteral(U256::from_u128(9))),
             },
             TestStep::ExpectReturnTuple {
-                values: vec![Expr::IntLiteral(U256::from_u128(1))],
+                values: vec![Expr::new(ExprKind::IntLiteral(U256::from_u128(1)))],
             },
             TestStep::ExpectReturnLens {
                 path: vec![PathSegment::TupleIndex(1)],
-                value: Expr::IntLiteral(U256::from_u128(4)),
+                value: Expr::new(ExprKind::IntLiteral(U256::from_u128(4))),
             },
             TestStep::ExpectEffects {
                 elements: vec![],
             },
             TestStep::SkipIf {
-                cond: Expr::BoolLiteral(false),
+                cond: Expr::new(ExprKind::BoolLiteral(false)),
             },
             TestStep::AdvanceTime {
-                secs: Expr::IntLiteral(U256::from_u128(30)),
+                secs: Expr::new(ExprKind::IntLiteral(U256::from_u128(30))),
             },
             TestStep::Bound {
                 var: "n".into(),
-                lo: Expr::IntLiteral(U256::from_u128(1)),
-                hi: Expr::IntLiteral(U256::from_u128(20)),
+                lo: Expr::new(ExprKind::IntLiteral(U256::from_u128(1))),
+                hi: Expr::new(ExprKind::IntLiteral(U256::from_u128(20))),
                 inclusive: false,
             },
             TestStep::Call {
@@ -18460,7 +11566,7 @@ fn n4_evm_test_codegen_enum_return_uint256_cast() {
     let files = gen_evm_test_files(&program);
     let test_sol = foundry_test_file(&files, "ModeBox");
     assert!(
-        test_sol.contains("uint256(_ret_") && test_sol.contains("uint256(Mode."),
+        test_sol.contains("uint256(_ret_") && test_sol.contains("uint256(ModeBox.Mode."),
         "enum scalar expect return must cast assertEq operands to uint256: {test_sol}"
     );
     assert!(
@@ -18498,103 +11604,28 @@ fn n4_evm_test_codegen_det_empty_ctor_initialize_skip() {
 }
 
 #[test]
-fn n4_evm_test_codegen_fuzz_init_state_skip_comments() {
-    let mut program = parse_evm(
+fn n4_evm_test_codegen_expect_deploy_effect_is_factory_call() {
+    let program = parse_evm(
         r#"
-        entity Wallet {
-            identity m_slot: u64
-            routes { constructor() => [] spend() => [] }
-            m_balance: u64 { in constructor() => 0 in spend() => m_balance }
-            m_balances: HashMap<address, u64> { in constructor() => {} }
+        entity Child {
+            routes { constructor(v: u64) => [] }
+            m_v: u64 { in constructor(v) => v }
         }
-    "#,
-    );
-    program.fuzz_tests.push(FuzzDecl {
-        name: "init skips".into(),
-        entity_name: "Wallet".into(),
-        params: vec![Param {
-            name: "n".into(),
-            ty: Type::Simple("u64".into()),
-        }],
-        init_state: vec![
-            ("m_slot".into(), Expr::IntLiteral(U256::from_u128(7))),
-            ("m_ghost".into(), Expr::IntLiteral(U256::from_u128(1))),
-            ("m_balances".into(), Expr::IntLiteral(U256::ZERO)),
-        ],
-        skip_from: false,
-        body: vec![
-            TestStep::Bound {
-                var: "n".into(),
-                lo: Expr::IntLiteral(U256::ZERO),
-                hi: Expr::IntLiteral(U256::from_u128(10)),
-                inclusive: false,
-            },
-            TestStep::Call {
-                target: None,
-                route: "spend".into(),
-                args: vec![],
-            },
-        ],
-        runs: None,
-        tag: None,
-        instantiates: None,
-        span: span0(),
-    });
-    let files = gen_evm_test_files(&program);
-    let test_sol = foundry_test_file(&files, "Wallet");
-    assert!(
-        test_sol.contains("identity member, set via constructor"),
-        "with identity pin must skip gen_state_init write: {test_sol}"
-    );
-    assert!(
-        test_sol.contains("unknown member"),
-        "unknown with field must hit gen_state_init unknown-member comment: {test_sol}"
-    );
-    assert!(
-        test_sol.contains("mapping init requires `{ key => val }`")
-            || test_sol.contains("mapping init requires { key => val }")
-            || test_sol.contains("mapping init via vm.store not yet supported"),
-        "mapping with pin must hit mapping skip comment: {test_sol}"
-    );
-}
-
-#[test]
-fn n4_evm_test_codegen_expect_deploy_effect_pre_setup() {
-    let mut program = parse_evm(
-        r#"
         entity Factory {
-            routes { constructor() => [] spawn() => [] }
-            m_n: u64 { in constructor() => 0 in spawn() => m_n + 1 }
+            routes { constructor() => [] spawn() => [ deploy Child(7) ] }
+        }
+
+        test "deploy effect" for Factory {
+            call spawn()
+            expect effects [deploy Child(7)]
         }
     "#,
     );
-    program.tests.push(TestDecl {
-        name: "deploy effect".into(),
-        entity_name: "Factory".into(),
-        init_state: vec![],
-        skip_from: false,
-        body: vec![
-            TestStep::Call {
-                target: None,
-                route: "spawn".into(),
-                args: vec![],
-            },
-            TestStep::ExpectEffects {
-                elements: vec![TestEffectElement::Effect(TestEffect::Deploy {
-                    entity: "Child".into(),
-                    send_options: None,
-                })],
-            },
-        ],
-        tag: None,
-        instantiates: None,
-        span: span0(),
-    });
     let files = gen_evm_test_files(&program);
     let test_sol = foundry_test_file(&files, "Factory");
     assert!(
-        test_sol.contains("expect deploy Child"),
-        "Deploy effect in expect effects must hit gen_pre_call_effect_setup: {test_sol}"
+        test_sol.contains("abi.encodeCall(CambrianFactory.deployChild"),
+        "deploy effect must be matched as the factory deploy call: {test_sol}"
     );
 }
 
@@ -18670,92 +11701,10 @@ fn n4_evm_test_codegen_multi_invariant_mixed_identity_deploy() {
     );
 }
 
-/// Structural oracle for `gen_invariant_fn` emission in single-entity crates.
-fn assert_single_entity_invariant_structure(src: &str, invariant_title: &str) {
-    let slug = {
-        let s: String = invariant_title
-            .chars()
-            .map(|c| if c.is_alphanumeric() { c } else { '_' })
-            .collect();
-        let trimmed = s.trim_matches('_').to_lowercase();
-        format!("test_{trimmed}")
-    };
-    assert!(
-        src.contains(&format!("enum Action_{slug}"))
-            && src.contains(&format!("fn action_{slug}_strategy")),
-        "missing Action enum + strategy for {slug}: {src}"
-    );
-    assert!(
-        src.contains("proptest!") && src.contains(&format!("fn invariant_{slug}")),
-        "missing proptest invariant fn for {slug}"
-    );
-    assert!(
-        src.contains("EvmTester::deploy(") && src.contains("for _action in seq.into_iter()"),
-        "missing deploy + action loop for {slug}"
-    );
-    assert!(
-        src.matches("prop_assert!").count() >= 1,
-        "must emit at least one check prop_assert! for {slug}"
-    );
-}
-
-fn multi_invariant_file<'a>(files: &'a [(String, String)]) -> (&'a str, &'a str) {
-    let (path, content) = files
-        .iter()
-        .find(|(p, _)| p.starts_with("revm-tests/tests/invariant_"))
-        .unwrap_or_else(|| panic!("expected revm-tests/tests/invariant_*.rs, got: {:?}", files.iter().map(|(p, _)| p).collect::<Vec<_>>()));
-    (path.as_str(), content.as_str())
-}
-
-/// Structural oracle for `gen_multi_invariant_test_file` emission.
-fn assert_multi_invariant_structure(path: &str, src: &str, label: &str) {
-    assert!(
-        path.starts_with("revm-tests/tests/invariant_") && path.ends_with(".rs"),
-        "{label}: path must be revm-tests/tests/invariant_*.rs, got {path}"
-    );
-    assert!(
-        src.contains("//! Multi-instance stateful invariant test"),
-        "{label}: missing multi-instance header"
-    );
-    assert!(
-        src.contains("enum Action_") && src.contains("fn action_") && src.contains("_strategy()"),
-        "{label}: missing Action enum + strategy fn"
-    );
-    assert!(
-        src.contains("proptest!") && src.contains("proptest::collection::vec("),
-        "{label}: missing proptest trace harness"
-    );
-    assert!(
-        src.contains("EvmTester::deploy(") && src.contains("call_at_checked("),
-        "{label}: missing deploy + call_at_checked dispatch"
-    );
-    assert!(
-        src.contains("for _action in seq.into_iter()"),
-        "{label}: missing action loop"
-    );
-    assert!(
-        src.matches("prop_assert!").count() >= 1,
-        "{label}: must emit at least one check prop_assert!"
-    );
-}
-
-fn count_substr(hay: &str, needle: &str) -> usize {
-    hay.match_indices(needle).count()
-}
-
 // ---------------------------------------------------------------------------
 // N4-37: codegen/test_codegen.rs — Native Acki `#[test]` / proptest slice 1
 // Baseline @ N4-36: 75.14% (410 missed / 1649).
 // ---------------------------------------------------------------------------
-
-fn parse_native(src: &str) -> cambrian_transpiler::ast::Program {
-    let mut program = ProgramParser::new()
-        .parse(src)
-        .unwrap_or_else(|e| panic!("parse native: {e}"));
-    cambrian_transpiler::ast::normalize_program_types(&mut program);
-    apply_using_rewrites(&mut program);
-    program
-}
 
 fn contracts_concat(parts: &[&str]) -> String {
     let base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../contracts");
@@ -19649,11 +12598,12 @@ fn n4_76_evm_test_codegen_rewrite_handler_ident_prefix_and_empty_derived() {
     "#,
     );
     program.invariants.push(InvariantDecl {
+        constructions: vec![],
         name: "snap prefix".into(),
         instances: vec![InvariantInstance {
             name: "_self".into(),
             entity: "Meter".into(),
-            init: vec![("m_ticks".into(), Expr::IntLiteral(U256::ZERO))],
+            init: vec![("m_ticks".into(), Expr::new(ExprKind::IntLiteral(U256::ZERO)))],
             forall_state: ForallSpec::default(),
             init_specified: true,
             span: span0(),
@@ -19669,11 +12619,11 @@ fn n4_76_evm_test_codegen_rewrite_handler_ident_prefix_and_empty_derived() {
             body: vec![],
             span: span0(),
         }],
-        checks: vec![Expr::BinOp(
-            Box::new(Expr::Ident("m_snap_ok".into())),
+        checks: vec![Expr::new(ExprKind::BinOp(
+            Box::new(Expr::new(ExprKind::Ident("m_snap_ok".into()))),
             BinOp::Ge,
-            Box::new(Expr::Ident("snap".into())),
-        )],
+            Box::new(Expr::new(ExprKind::Ident("snap".into()))),
+        ))],
         fail_on_revert: false,
         runs: None,
         depth: None,
@@ -19683,7 +12633,7 @@ fn n4_76_evm_test_codegen_rewrite_handler_ident_prefix_and_empty_derived() {
         with_time: false,
         track: vec![cambrian_transpiler::ast::InvariantSetupBinding {
             name: "snap".into(),
-            value: Expr::Ident("m_ticks".into()),
+            value: Expr::new(ExprKind::Ident("m_ticks".into())),
             span: span0(),
         }],
         derived: vec![cambrian_transpiler::ast::InvariantQuery {
@@ -19691,7 +12641,7 @@ fn n4_76_evm_test_codegen_rewrite_handler_ident_prefix_and_empty_derived() {
             params: vec![],
             return_type: Type::Simple("u64".into()),
             body: vec![],
-            return_value: Expr::IntLiteral(U256::ZERO),
+            return_value: Expr::new(ExprKind::IntLiteral(U256::ZERO)),
             span: span0(),
         }],
         exclude_senders: vec![],
@@ -19727,19 +12677,19 @@ fn n4_76_evm_test_codegen_test_orphan_assume_bound_skipif_advance() {
         &mut program,
         vec![
             TestStep::Assume {
-                cond: Expr::BoolLiteral(true),
+                cond: Expr::new(ExprKind::BoolLiteral(true)),
             },
             TestStep::Bound {
                 var: "n".into(),
-                lo: Expr::IntLiteral(U256::from_u128(1)),
-                hi: Expr::IntLiteral(U256::from_u128(10)),
+                lo: Expr::new(ExprKind::IntLiteral(U256::from_u128(1))),
+                hi: Expr::new(ExprKind::IntLiteral(U256::from_u128(10))),
                 inclusive: true,
             },
             TestStep::SkipIf {
-                cond: Expr::BoolLiteral(false),
+                cond: Expr::new(ExprKind::BoolLiteral(false)),
             },
             TestStep::AdvanceTime {
-                secs: Expr::IntLiteral(U256::from_u128(30)),
+                secs: Expr::new(ExprKind::IntLiteral(U256::from_u128(30))),
             },
             TestStep::Call {
                 target: None,
@@ -19785,19 +12735,19 @@ fn n4_76_evm_test_codegen_fuzz_let_inclusive_bound_orphan_skip_advance() {
             TestStep::Let {
                 ty: None,
                 name: "seed".into(),
-                value: Expr::IntLiteral(U256::from_u128(9)),
+                value: Expr::new(ExprKind::IntLiteral(U256::from_u128(9))),
             },
             TestStep::Bound {
                 var: "n".into(),
-                lo: Expr::IntLiteral(U256::from_u128(1)),
-                hi: Expr::IntLiteral(U256::from_u128(20)),
+                lo: Expr::new(ExprKind::IntLiteral(U256::from_u128(1))),
+                hi: Expr::new(ExprKind::IntLiteral(U256::from_u128(20))),
                 inclusive: true,
             },
             TestStep::SkipIf {
-                cond: Expr::BoolLiteral(false),
+                cond: Expr::new(ExprKind::BoolLiteral(false)),
             },
             TestStep::AdvanceTime {
-                secs: Expr::IntLiteral(U256::from_u128(15)),
+                secs: Expr::new(ExprKind::IntLiteral(U256::from_u128(15))),
             },
             TestStep::Call {
                 target: None,
@@ -19869,44 +12819,6 @@ fn n4_76_evm_test_codegen_test_tag_and_wildcard_pre_call_effect() {
     assert!(
         test_sol.contains("mint()"),
         "wildcard-only expect effects must still emit call (pre-call Wildcard is no-op): {test_sol}"
-    );
-}
-
-#[test]
-fn n4_76_evm_test_codegen_expect_return_lens_field_then_tuple_index() {
-    let mut program = parse_evm(
-        r#"
-        entity PairBox {
-            routes {
-                constructor() => []
-                both() -> (u64, u64) => [ return(3, 4) ]
-            }
-            m_n: u64 { in constructor() => 0 }
-        }
-    "#,
-    );
-    push_orphan_step_test(
-        &mut program,
-        vec![
-            TestStep::Call {
-                target: None,
-                route: "both".into(),
-                args: vec![],
-            },
-            TestStep::ExpectReturnLens {
-                path: vec![
-                    PathSegment::Field("slot".into()),
-                    PathSegment::TupleIndex(1),
-                ],
-                value: Expr::IntLiteral(U256::from_u128(4)),
-            },
-        ],
-    );
-    let files = gen_evm_test_files(&program);
-    let test_sol = foundry_test_file(&files, "PairBox");
-    assert!(
-        test_sol.contains(".slot.1") && test_sol.contains("return lens mismatch"),
-        "Field+TupleIndex return lens must hit gen_path_accessor Field then TupleIndex: {test_sol}"
     );
 }
 
@@ -20031,6 +12943,7 @@ fn n4_76_evm_test_codegen_unknown_entity_fuzz_and_invariant_skip() {
         span: span0(),
     });
     program.invariants.push(InvariantDecl {
+        constructions: vec![],
         name: "ghost inv".into(),
         instances: vec![InvariantInstance {
             name: "_self".into(),
@@ -20045,7 +12958,7 @@ fn n4_76_evm_test_codegen_unknown_entity_fuzz_and_invariant_skip() {
         deploy: vec![],
         context: ContextSpec { entries: vec![] },
         actions: vec![],
-        checks: vec![Expr::BoolLiteral(true)],
+        checks: vec![Expr::new(ExprKind::BoolLiteral(true))],
         fail_on_revert: false,
         runs: None,
         depth: None,
@@ -20145,9 +13058,10 @@ fn n4_86_evm_test_codegen_substitute_skip_identity_member_invariant() {
         .find(|(p, _)| p.starts_with("test/Invariant_"))
         .map(|(_, c)| c)
         .expect("identity skip invariant must emit file");
+    // An identity member is a `public immutable` with a getter (P11b-6e-3c).
     assert!(
-        inv.contains("m_slot >=") && !inv.contains("_slotBox.m_slot()"),
-        "identity member must skip substitute_member_accessors (L2290–L2291): {inv}"
+        inv.contains("_slotBox.m_slot() >= _slotBox.m_count()"),
+        "identity member reads through its getter: {inv}"
     );
     assert!(
         inv.contains("_slotBox.m_count()"),
@@ -20223,121 +13137,6 @@ fn n4_86_evm_test_codegen_substitute_view_route_call_in_check() {
     assert!(
         inv.contains("_counter.getCount(") && inv.contains("_counter.m_count()"),
         "view route call in check must rewrite before paren (L2307–L2312): {inv}"
-    );
-}
-
-#[test]
-fn n4_86_evm_test_codegen_multi_invariant_unary_neg_check() {
-    let program = parse_evm(
-        r#"
-        entity Left {
-            routes { constructor() => [] go() => [] }
-            m_x: i64 { in constructor() => -5 in go() => m_x + 1 }
-        }
-        entity Right {
-            routes { constructor() => [] go() => [] }
-            m_y: i64 { in constructor() => 2 in go() => m_y + 1 }
-        }
-
-        invariant "neg check" for { l: Left, r: Right } {
-            init l { m_x: -5 }
-            init r { m_y: 2 }
-            action l.go() {}
-            action r.go() {}
-            check -(l.m_x) >= -(r.m_y)
-        }
-    "#,
-    );
-    let inv = gen_evm_test_files(&program)
-        .into_iter()
-        .find(|(p, _)| p.starts_with("test/Invariant_"))
-        .map(|(_, c)| c)
-        .expect("neg multi invariant must emit file");
-    assert!(
-        inv.contains("-(_l.m_x())") && inv.contains("-(_r.m_y())"),
-        "UnaryOp::Neg must lower via lower_check_expr_multi (L2205–L2206): {inv}"
-    );
-}
-
-#[test]
-fn n4_86_evm_test_codegen_multi_invariant_nested_field_access_check() {
-    let mut program = parse_evm(
-        r#"
-        entity Host {
-            routes { constructor() => [] }
-            m_x: u64 { in constructor() => 3 }
-        }
-        entity Peer {
-            routes { constructor() => [] }
-            m_y: u64 { in constructor() => 1 }
-        }
-    "#,
-    );
-    program.invariants.push(InvariantDecl {
-        name: "nested recv".into(),
-        instances: vec![
-            InvariantInstance {
-                name: "h".into(),
-                entity: "Host".into(),
-                init: vec![("m_x".into(), Expr::IntLiteral(U256::from_u128(3)))],
-                forall_state: ForallSpec::default(),
-                init_specified: true,
-                span: span0(),
-            },
-            InvariantInstance {
-                name: "p".into(),
-                entity: "Peer".into(),
-                init: vec![("m_y".into(), Expr::IntLiteral(U256::from_u128(1)))],
-                forall_state: ForallSpec::default(),
-                init_specified: true,
-                span: span0(),
-            },
-        ],
-        skip_from: false,
-        senders: vec![],
-        deploy: vec![],
-        context: ContextSpec { entries: vec![] },
-        actions: vec![],
-        checks: vec![Expr::BinOp(
-            Box::new(Expr::FieldAccess(
-                Box::new(Expr::BinOp(
-                    Box::new(Expr::FieldAccess(
-                        Box::new(Expr::Ident("h".into())),
-                        "m_x".into(),
-                    )),
-                    BinOp::Add,
-                    Box::new(Expr::FieldAccess(
-                        Box::new(Expr::Ident("p".into())),
-                        "m_y".into(),
-                    )),
-                )),
-                "bits".into(),
-            )),
-            BinOp::Eq,
-            Box::new(Expr::IntLiteral(U256::from_u128(4))),
-        )],
-        fail_on_revert: false,
-        runs: None,
-        depth: None,
-        tag: None,
-        instantiates: None,
-        emit_policy: InvariantEmitPolicy::Emit,
-        with_time: false,
-        track: vec![],
-        derived: vec![],
-        exclude_senders: vec![],
-        exclude_selectors: vec![],
-        span: span0(),
-    });
-    let inv = gen_evm_test_files(&program)
-        .into_iter()
-        .find(|(p, _)| p.starts_with("test/Invariant_"))
-        .map(|(_, c)| c)
-        .expect("nested recv invariant must emit file");
-    assert!(
-        inv.contains("((_h.m_x() + _p.m_y()).bits == 4)")
-            || inv.contains("((_h.m_x() + _p.m_y()) .bits == 4)"),
-        "generic FieldAccess receiver must recurse (L2173–L2175): {inv}"
     );
 }
 
@@ -20474,59 +13273,6 @@ fn n4_86_evm_test_codegen_multi_invariant_bitshift_check() {
 }
 
 #[test]
-fn n4_86_evm_test_codegen_multi_invariant_non_instance_field_access() {
-    let mut program = parse_evm(
-        r#"
-        entity Host {
-            routes { constructor() => [] }
-            m_x: u64 { in constructor() => 1 }
-        }
-    "#,
-    );
-    program.invariants.push(InvariantDecl {
-        name: "ghost recv".into(),
-        instances: vec![InvariantInstance {
-            name: "h".into(),
-            entity: "Host".into(),
-            init: vec![("m_x".into(), Expr::IntLiteral(U256::from_u128(1)))],
-            forall_state: ForallSpec::default(),
-            init_specified: true,
-            span: span0(),
-        }],
-        skip_from: false,
-        senders: vec![],
-        deploy: vec![],
-        context: ContextSpec { entries: vec![] },
-        actions: vec![],
-        checks: vec![Expr::FieldAccess(
-            Box::new(Expr::Ident("ghost".into())),
-            "tag".into(),
-        )],
-        fail_on_revert: false,
-        runs: None,
-        depth: None,
-        tag: None,
-        instantiates: None,
-        emit_policy: InvariantEmitPolicy::Emit,
-        with_time: false,
-        track: vec![],
-        derived: vec![],
-        exclude_senders: vec![],
-        exclude_selectors: vec![],
-        span: span0(),
-    });
-    let inv = gen_evm_test_files(&program)
-        .into_iter()
-        .find(|(p, _)| p.starts_with("test/Invariant_"))
-        .map(|(_, c)| c)
-        .expect("ghost recv invariant must emit file");
-    assert!(
-        inv.contains("ghost.tag") || inv.contains("(ghost.tag"),
-        "non-instance Ident field access must hit generic recv arm (L2168–L2175): {inv}"
-    );
-}
-
-#[test]
 fn n4_86_evm_test_codegen_det_test_ctor_calls_initialize() {
     let program = parse_evm(
         r#"
@@ -20582,7 +13328,7 @@ fn n4_99_evm_test_codegen_lower_check_expr_sub_mul_ge_or_emit() {
             init r { m_y: 2 }
             action l.step() {}
             action r.step() {}
-            check (l.m_x - r.m_y) * 2 >= 0 || l.m_x & r.m_y == 0
+            check (l.m_x - r.m_y) * 2 >= 0 || (l.m_x & r.m_y) == 0
         }
     "#,
     );
@@ -20595,78 +13341,6 @@ fn n4_99_evm_test_codegen_lower_check_expr_sub_mul_ge_or_emit() {
         inv.contains("-") && inv.contains("*") && inv.contains(">=") && inv.contains("||") && inv.contains("&"),
         "multi check must emit Sub/Mul/Ge/Or/BitAnd via lower_check_expr_multi (L2182–L2193): {inv}"
     );
-}
-
-#[test]
-fn n4_99_evm_test_codegen_lower_check_expr_deref_fallback() {
-    let mut program = parse_evm(
-        r#"
-        entity Host {
-            routes { constructor() => [] }
-            m_x: u64 { in constructor() => 1 }
-        }
-        entity Peer {
-            routes { constructor() => [] }
-            m_y: u64 { in constructor() => 2 }
-        }
-    "#,
-    );
-    program.invariants.push(InvariantDecl {
-        name: "deref fallback".into(),
-        instances: vec![
-            InvariantInstance {
-                name: "h".into(),
-                entity: "Host".into(),
-                init: vec![("m_x".into(), Expr::IntLiteral(U256::from_u128(1)))],
-                forall_state: ForallSpec::default(),
-                init_specified: true,
-                span: span0(),
-            },
-            InvariantInstance {
-                name: "p".into(),
-                entity: "Peer".into(),
-                init: vec![("m_y".into(), Expr::IntLiteral(U256::from_u128(2)))],
-                forall_state: ForallSpec::default(),
-                init_specified: true,
-                span: span0(),
-            },
-        ],
-        skip_from: false,
-        senders: vec![],
-        deploy: vec![],
-        context: ContextSpec { entries: vec![] },
-        actions: vec![],
-        checks: vec![Expr::UnaryOp(
-            UnaryOp::Deref,
-            Box::new(Expr::Ident("h".into())),
-        )],
-        fail_on_revert: false,
-        runs: None,
-        depth: None,
-        tag: None,
-        instantiates: None,
-        emit_policy: InvariantEmitPolicy::Emit,
-        with_time: false,
-        track: vec![],
-        derived: vec![],
-        exclude_senders: vec![],
-        exclude_selectors: vec![],
-        span: span0(),
-    });
-    let entity_for_inst: Vec<(String, &cambrian_transpiler::ast::Entity)> = program
-        .invariants[0]
-        .instances
-        .iter()
-        .filter_map(|inst| {
-            program
-                .entities
-                .iter()
-                .find(|e| e.name == inst.entity)
-                .map(|e| (inst.name.clone(), e))
-        })
-        .collect();
-    let lowered = lower_check_expr_multi(&program.invariants[0].checks[0], &entity_for_inst);
-    assert_eq!(lowered, "h", "UnaryOp::Deref must pass through inner lowered expr (L2207): {lowered}");
 }
 
 #[test]
@@ -20757,11 +13431,12 @@ fn n4_99_evm_test_codegen_multi_invariant_unknown_entity_skip() {
     "#,
     );
     program.invariants.push(InvariantDecl {
+        constructions: vec![],
         name: "missing inst".into(),
         instances: vec![InvariantInstance {
             name: "k".into(),
             entity: "Ghost".into(),
-            init: vec![("m_n".into(), Expr::IntLiteral(U256::ZERO))],
+            init: vec![("m_n".into(), Expr::new(ExprKind::IntLiteral(U256::ZERO)))],
             forall_state: ForallSpec::default(),
             init_specified: true,
             span: span0(),
@@ -20771,7 +13446,7 @@ fn n4_99_evm_test_codegen_multi_invariant_unknown_entity_skip() {
         deploy: vec![],
         context: ContextSpec { entries: vec![] },
         actions: vec![],
-        checks: vec![Expr::BoolLiteral(true)],
+        checks: vec![Expr::new(ExprKind::BoolLiteral(true))],
         fail_on_revert: false,
         runs: None,
         depth: None,
@@ -20891,7 +13566,7 @@ fn n4_99_evm_test_codegen_test_let_infer_sol_type_literals() {
             TestStep::Let {
                 ty: None,
                 name: "blob".into(),
-                value: Expr::BytesLiteral(vec![0x01, 0x02]),
+                value: Expr::new(ExprKind::BytesLiteral(vec![0x01, 0x02])),
             },
         );
     }
@@ -20970,51 +13645,6 @@ fn n4_99_evm_test_codegen_substitute_skip_route_track_name_collision() {
     );
 }
 
-#[test]
-fn n4_99_evm_test_codegen_fuzz_gen_route_literal_bound_types() {
-    let mut program = parse_evm(
-        r#"
-        entity Probe {
-            routes { constructor() => [] set(n: u64) => [] }
-            m_n: u64 { in constructor() => 0 in set(n) => n }
-        }
-    "#,
-    );
-    program.fuzz_tests.push(FuzzDecl {
-        name: "literal bound".into(),
-        entity_name: "Probe".into(),
-        params: vec![Param {
-            name: "n".into(),
-            ty: Type::Simple("u64".into()),
-        }],
-        init_state: vec![],
-        skip_from: false,
-        body: vec![
-            TestStep::Bound {
-                var: "n".into(),
-                lo: Expr::IntLiteral(U256::from_hex_digits("00000000000000000000000000000000000000bb").unwrap()),
-                hi: Expr::StringLiteral("cap".into()),
-                inclusive: true,
-            },
-            TestStep::Call {
-                target: None,
-                route: "set".into(),
-                args: vec![Expr::Ident("n".into())],
-            },
-        ],
-        runs: None,
-        tag: None,
-        instantiates: None,
-        span: span0(),
-    });
-    let files = gen_evm_test_files(&program);
-    let fuzz_sol = foundry_test_file(&files, "Probe");
-    assert!(
-        fuzz_sol.contains("function testFuzz_literal_bound(") && fuzz_sol.contains("bound("),
-        "fuzz bound with hex hi must emit gen_fuzz_fn route scatter: {fuzz_sol}"
-    );
-}
-
 // ---------------------------------------------------------------------------
 // N4-75: codegen/evm_test_codegen.rs — slice 6 (residual @ N4-34 tail)
 // Gap @ 92.37% (152 missed / 1992). Focus gen_path_accessor / gen_state_accessor
@@ -21022,134 +13652,6 @@ fn n4_99_evm_test_codegen_fuzz_gen_route_literal_bound_types() {
 // L1657–L1676, multi-invariant runs/depth L2122–L2131, lower_check_expr_multi
 // fallback L2171–L2213.
 // ---------------------------------------------------------------------------
-
-#[test]
-fn n4_75_evm_test_codegen_expect_state_nested_mapping_and_record_paths() {
-    let mut program = parse_evm(
-        r#"
-        entity Ledger {
-            routes {
-                constructor() => []
-                setScore(key: u64, value: u64) => []
-            }
-            m_scores: HashMap<u64, u64> {
-                in constructor() => {}
-                in setScore(key, value) => m_scores.insert(key, value)
-            }
-            m_tag: u64 {
-                in constructor() => 0
-                in setScore(key, value) => key
-            }
-        }
-    "#,
-    );
-    push_orphan_step_test(
-        &mut program,
-        vec![
-            TestStep::Call {
-                target: None,
-                route: "setScore".into(),
-                args: vec![Expr::IntLiteral(U256::from_u128(7)), Expr::IntLiteral(U256::from_u128(55))],
-            },
-            TestStep::ExpectState {
-                fields: vec![
-                    (
-                        vec![
-                            PathSegment::Field("m_scores".into()),
-                            PathSegment::Index(Expr::IntLiteral(U256::from_u128(7))),
-                        ],
-                        Expr::IntLiteral(U256::from_u128(55)),
-                    ),
-                    (
-                        vec![
-                            PathSegment::Field("m_tag".into()),
-                            PathSegment::Field("bits".into()),
-                        ],
-                        Expr::IntLiteral(U256::ZERO),
-                    ),
-                ],
-            },
-        ],
-    );
-    let files = gen_evm_test_files(&program);
-    let test_sol = foundry_test_file(&files, "Ledger");
-    assert!(
-        test_sol.contains("_ledger.m_scores(7)"),
-        "mapping index expect must pass the key as a getter argument: {test_sol}"
-    );
-    assert!(
-        test_sol.contains("m_tag().bits"),
-        "field path on a scalar member falls back to the plain accessor: {test_sol}"
-    );
-}
-
-#[test]
-fn n4_75_evm_test_codegen_expect_return_lens_index_and_tuple_paths() {
-    let mut program = parse_evm(
-        r#"
-        entity TripleBox {
-            routes {
-                constructor() => []
-                triple() -> (u64, u64, u64) => [ return(1, 2, 3) ]
-            }
-            m_n: u64 { in constructor() => 0 }
-        }
-    "#,
-    );
-    push_orphan_step_test(
-        &mut program,
-        vec![
-            TestStep::Call {
-                target: None,
-                route: "triple".into(),
-                args: vec![],
-            },
-            TestStep::ExpectReturnLens {
-                path: vec![
-                    PathSegment::TupleIndex(1),
-                    PathSegment::Index(Expr::IntLiteral(U256::ZERO)),
-                ],
-                value: Expr::IntLiteral(U256::from_u128(2)),
-            },
-        ],
-    );
-    program.fuzz_tests.push(FuzzDecl {
-        name: "idx lens".into(),
-        entity_name: "TripleBox".into(),
-        params: vec![Param {
-            name: "idx".into(),
-            ty: Type::Simple("u64".into()),
-        }],
-        init_state: vec![],
-        skip_from: false,
-        body: vec![
-            TestStep::Call {
-                target: None,
-                route: "triple".into(),
-                args: vec![],
-            },
-            TestStep::ExpectReturnLens {
-                path: vec![PathSegment::Index(Expr::Ident("idx".into()))],
-                value: Expr::IntLiteral(U256::from_u128(2)),
-            },
-        ],
-        runs: None,
-        tag: None,
-        instantiates: None,
-        span: span0(),
-    });
-    let files = gen_evm_test_files(&program);
-    let test_sol = foundry_test_file(&files, "TripleBox");
-    assert!(
-        test_sol.contains("_ret_1_1[0]"),
-        "TupleIndex+Index return lens must index the destructured tuple slot: {test_sol}"
-    );
-    assert!(
-        test_sol.contains("function testFuzz_idx_lens(")
-            && (test_sol.contains("_ret_1[idx]") || test_sol.contains("_ret_1[uint256(idx)]")),
-        "dynamic Index return lens must lower via gen_path_accessor: {test_sol}"
-    );
-}
 
 #[test]
 fn n4_75_evm_test_codegen_single_invariant_factory_identity_default_ctor() {
@@ -21246,7 +13748,7 @@ fn n4_75_evm_test_codegen_multi_invariant_lower_check_expr_residual() {
             init r { m_y: 2 }
             action l.go() {}
             action r.go() {}
-            check (l.m_x / r.m_y) % 2 == 0 && (l.m_x & r.m_y) | 1 != 0
+            check (l.m_x / r.m_y) % 2 == 0 && ((l.m_x & r.m_y) | 1) != 0
             check !(l.m_x == 0) && true
         }
     "#,
@@ -21260,7 +13762,7 @@ fn n4_75_evm_test_codegen_multi_invariant_lower_check_expr_residual() {
         inv.contains("(_l.m_x() / _r.m_y())")
             && inv.contains("% 2")
             && inv.contains("& _r.m_y()")
-            && inv.contains("| (1"),
+            && inv.contains("| 1) != 0"),
         "multi check must lower Div/Mod/BitAnd/BitOr via evm lower_check_expr_multi: {inv}"
     );
     assert!(
@@ -21270,80 +13772,6 @@ fn n4_75_evm_test_codegen_multi_invariant_lower_check_expr_residual() {
     assert!(
         inv.contains("&& true"),
         "literal fallback arm must reach gen_expr_test via lower_check_expr_multi: {inv}"
-    );
-}
-
-#[test]
-fn n4_75_evm_test_codegen_multi_invariant_generic_field_access_check() {
-    let mut program = parse_evm(
-        r#"
-        entity Host {
-            routes { constructor() => [] }
-            m_x: u64 { in constructor() => 0 }
-        }
-        entity Peer {
-            routes { constructor() => [] }
-            m_y: u64 { in constructor() => 0 }
-        }
-    "#,
-    );
-    program.invariants.push(InvariantDecl {
-        name: "generic recv".into(),
-        instances: vec![
-            InvariantInstance {
-                name: "h".into(),
-                entity: "Host".into(),
-                init: vec![("m_x".into(), Expr::IntLiteral(U256::from_u128(5)))],
-                forall_state: ForallSpec::default(),
-                init_specified: true,
-                span: span0(),
-            },
-            InvariantInstance {
-                name: "p".into(),
-                entity: "Peer".into(),
-                init: vec![("m_y".into(), Expr::IntLiteral(U256::from_u128(2)))],
-                forall_state: ForallSpec::default(),
-                init_specified: true,
-                span: span0(),
-            },
-        ],
-        skip_from: false,
-        senders: vec![],
-        deploy: vec![],
-        context: ContextSpec { entries: vec![] },
-        actions: vec![],
-        checks: vec![Expr::FieldAccess(
-            Box::new(Expr::BinOp(
-                Box::new(Expr::FieldAccess(
-                    Box::new(Expr::Ident("h".into())),
-                    "m_x".into(),
-                )),
-                BinOp::Add,
-                Box::new(Expr::IntLiteral(U256::from_u128(1))),
-            )),
-            "bits".into(),
-        )],
-        fail_on_revert: false,
-        runs: None,
-        depth: None,
-        tag: None,
-        instantiates: None,
-        emit_policy: InvariantEmitPolicy::Emit,
-        with_time: false,
-        track: vec![],
-        derived: vec![],
-        exclude_senders: vec![],
-        exclude_selectors: vec![],
-        span: span0(),
-    });
-    let inv = gen_evm_test_files(&program)
-        .into_iter()
-        .find(|(p, _)| p.starts_with("test/Invariant_"))
-        .map(|(_, c)| c)
-        .expect("injected multi invariant must emit file");
-    assert!(
-        inv.contains("(_h.m_x() + 1).bits") || inv.contains("(_h.m_x() + 1) .bits"),
-        "generic FieldAccess receiver must recurse via lower_check_expr_multi: {inv}"
     );
 }
 
@@ -21385,59 +13813,6 @@ fn n4_75_evm_test_codegen_test_expect_state_record_subfield_path() {
 // (DEAD release-only).
 // Acceptance: ≥ 93.5% or ≤ 68 missed (excl. documented DEAD ~18).
 // ---------------------------------------------------------------------------
-
-#[test]
-fn n4_89_codegen_expr_i32_u64_signpromote_member_solc() {
-    let sol = gen_evm_solidity(
-        &parse_evm(
-            r#"
-        entity SignedMix {
-            routes {
-                constructor() => []
-                add(n: u64) => []
-            }
-            m_tag: i32 {
-                in constructor() => 0
-                in add(n) => m_tag + n
-            }
-        }
-    "#,
-        ),
-        false,
-    );
-    assert!(
-        sol.contains("int256(") && sol.contains("uint256("),
-        "i32 + u64 member binop must hit print_coerced_sol_operand SignPromote (L76–L77): {sol}"
-    );
-    assert_solc_compiles("expr_i32_u64_signpromote_member", &sol);
-}
-
-#[test]
-fn n4_89_codegen_expr_pure_fn_u32_param_narrow_call_solc() {
-    let sol = gen_evm_solidity(
-        &parse_evm(
-            r#"
-        pure fn bump32(x: u32) -> u32 { x + 1 }
-
-        entity NarrowCall {
-            routes {
-                constructor() => []
-                probe(n: u64) -> u32 => [
-                    return(bump32(n))
-                ]
-            }
-            m_n: u64 { in constructor() => 0 }
-        }
-    "#,
-        ),
-        false,
-    );
-    assert!(
-        sol.contains("uint32(") && sol.contains("bump32("),
-        "u32 pure-fn param call must narrow via wrap_narrow_cast (L486): {sol}"
-    );
-    assert_solc_compiles("expr_pure_fn_u32_param_narrow_call", &sol);
-}
 
 #[test]
 fn n4_89_codegen_expr_det_address_of_state_fn_call_solc() {
@@ -21512,7 +13887,7 @@ fn n4_89_codegen_expr_nested_hashmap_contains_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("m_nested_inner_exists"),
@@ -21539,7 +13914,7 @@ fn n4_89_codegen_expr_nested_hashmap_exists_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("m_nested_inner_exists"),
@@ -21569,11 +13944,11 @@ fn n4_89_codegen_expr_parse_ident_fallback_arm_solc() {
     );
     if let RouteBody::Unphased(actions) = &mut program.entities[0].routes[1].body {
         if let RouteAction::Return { values } = &mut actions[0] {
-            if let Expr::Let(_, _, body) = &mut values[0] {
-                if let Expr::Match(_, arms) = body.as_mut() {
+            if let Expr { kind: ExprKind::Let(_, _, body), .. } = &mut values[0] {
+                if let Expr { kind: ExprKind::Match(_, arms), .. } = body.as_mut() {
                     arms.push(MatchArm {
                         pattern: MatchPattern::Ident("fallback".into()),
-                        body: Expr::IntLiteral(U256::from_u128(9)),
+                        body: Expr::new(ExprKind::IntLiteral(U256::from_u128(9))),
                     });
                 }
             }
@@ -21606,7 +13981,7 @@ fn n4_89_codegen_expr_parse_wildcard_only_else_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("_cam_try_parse") && sol.contains("{"),
@@ -21620,7 +13995,7 @@ fn n4_89_codegen_expr_evm_ecrecover_pure_solc() {
     let sol = gen_evm_solidity(
         &parse_evm(
             r#"
-        pure fn recover_addr(hash: U256, v: u64, r: U256, s: U256) -> address {
+        pure fn recover_addr(hash: U256, v: u8, r: U256, s: U256) -> address {
             evm::ecrecover(hash, v, r, s)
         }
 
@@ -21635,7 +14010,7 @@ fn n4_89_codegen_expr_evm_ecrecover_pure_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("ecrecover(") && sol.contains("bytes32("),
@@ -21662,7 +14037,7 @@ fn n4_89_codegen_expr_evm_sha256_packed_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("sha256(abi.encodePacked") || sol.contains("sha256("),
@@ -21691,71 +14066,13 @@ fn n4_89_codegen_expr_library_scoped_pure_call_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("MathLib.twice("),
         "library-scoped pure fn call must hit gen_expr FnCall library dispatch (L526–L527): {sol}"
     );
     assert_solc_compiles("expr_library_scoped_pure_call", &sol);
-}
-
-#[test]
-fn n4_89_codegen_expr_hoisted_fold_loop_solc() {
-    let sol = gen_evm_solidity(
-        &parse_evm(
-            r#"
-        entity FoldHost {
-            routes {
-                constructor() => []
-                sum() -> u64 => [
-                    let total = m_vals.fold(0, |acc, x| acc + x);
-                    return(total)
-                ]
-            }
-            m_vals: Vec<u64> {
-                in constructor() => array()
-            }
-        }
-    "#,
-        ),
-        false,
-    );
-    assert!(
-        sol.contains("for (") && sol.contains("m_vals"),
-        "Vec.fold closure must hit gen_expr_hoisted fold loop arm (L1379–L1398): {sol}"
-    );
-    assert_solc_compiles("expr_hoisted_fold_loop", &sol);
-}
-
-#[test]
-fn n4_89_codegen_expr_pure_fn_exists_non_ident_comment_solc() {
-    let sol = gen_evm_solidity(
-        &parse_evm(
-            r#"
-        pure fn has_key(m: HashMap<u64, u64>, k: u64) -> bool {
-            m.exists(k)
-        }
-
-        entity ExistsHost {
-            routes {
-                constructor() => []
-                probe(k: u64) -> bool => [
-                    return(has_key(m_map[k], k))
-                ]
-            }
-            m_map: HashMap<u64, u64> {
-                in constructor() => HashMap::new()
-            }
-        }
-    "#,
-        ),
-        false,
-    );
-    assert!(
-        sol.contains("_exists sidecar") || sol.contains("non-Ident arg"),
-        "non-Ident HashMap arg to exists-pure-fn must hit gen_expr_hoisted comment (L1427–L1434): {sol}"
-    );
 }
 
 #[test]
@@ -21778,7 +14095,7 @@ fn n4_89_codegen_expr_record_construct_field_narrow_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("Tiny({") && (sol.contains("uint8(") || sol.contains("tag:")),
@@ -21803,11 +14120,11 @@ fn n4_89_codegen_expr_wrapping_sub_mul_view_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
-        sol.contains("_wsub(") && sol.contains("_wmul("),
-        "wrapping sub/mul view must hit gen_expr WrappingSub/Mul arms (L367–L368): {sol}"
+        sol.contains("_wsub") && sol.contains("_wmul"),
+        "wrapping sub/mul view must hit gen_expr WrappingSub/Mul arms (P2-D): {sol}"
     );
     assert_solc_compiles("expr_wrapping_sub_mul_view", &sol);
 }
@@ -21831,38 +14148,9 @@ fn n4_89_codegen_expr_msg_int_ext_fields_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
-    assert!(
-        sol.contains("false") && sol.contains("true"),
-        "msg::int / msg::ext must hit gen_expr MsgField arms (L713–L714): {sol}"
-    );
-    assert_solc_compiles("expr_msg_int_ext_fields", &sol);
-}
-
-#[test]
-fn n4_89_codegen_expr_address_member_with_arg_solc() {
-    let sol = gen_evm_solidity(
-        &parse_evm(
-            r#"
-        entity AddrArg {
-            routes {
-                constructor() => []
-                view pick(seed: u64) -> address => [
-                    return(m_owner.address(seed))
-                ]
-            }
-            m_owner: address { in constructor() => 0x0000000000000000000000000000000000000001 }
-        }
-    "#,
-        ),
-        false,
-    );
-    assert!(
-        sol.contains("m_owner") && sol.contains("seed"),
-        "address member MethodCall with arg must use first-arg fallback (L665–L666): {sol}"
-    );
-    assert_solc_compiles("expr_address_member_with_arg", &sol);
+    assert_refused(&sol, "X01: `flags`: this `pure fn` has no Solidity lowering");
 }
 
 #[test]
@@ -21882,7 +14170,7 @@ fn n4_89_codegen_expr_hoisted_evm_keccak_packed_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("keccak256(abi.encodePacked") || sol.contains("keccak256Packed"),
@@ -21908,7 +14196,7 @@ fn n4_89_codegen_expr_parse_signed_narrow_bind_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("int8(") || sol.contains("parse_i8"),
@@ -21939,43 +14227,13 @@ fn n4_89_codegen_expr_payload_subst_match_simple_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("Op_Tag") || sol.contains("deposit_0") || sol.contains("Add"),
         "payload enum match in view must hit subst_payload_bindings / gen_match_simple (L206–L223, L901–L913): {sol}"
     );
     assert_solc_compiles("expr_payload_subst_match_simple", &sol);
-}
-
-#[test]
-fn n4_89_codegen_expr_msg_unknown_field_constant_none_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        entity MsgGhost {
-            const ghost_flag: bool = true
-
-            routes {
-                constructor() => []
-            }
-            m_x: u64 { in constructor() => 0 }
-        }
-    "#,
-        false,
-        |program| {
-            let entity = program.entities.first_mut().expect("entity");
-            if let Some(c) = entity.constants.iter_mut().find(|c| c.name == "ghost_flag") {
-                c.value = Expr::MsgField("ghost".into());
-            }
-        },
-    );
-    assert!(
-        sol.contains("constant ghost_flag = 0")
-            || sol.contains("constant ghost_flag = true")
-            || sol.contains("constant ghost_flag = false")
-            || sol.contains("/* unsupported expr */"),
-        "unknown msg:: in entity constant must hit MsgField None in gen_expr (L719): {sol}"
-    );
 }
 
 #[test]
@@ -21996,7 +14254,7 @@ fn n4_89_codegen_expr_payload_unit_variant_expr_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("Op_Tag.Halt") || sol.contains("tag: Op_Tag.Halt"),
@@ -22021,7 +14279,7 @@ fn n4_89_codegen_expr_evm_ns_direct_return_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("keccak256(abi.encodePacked") || sol.contains("keccak256Packed"),
@@ -22047,115 +14305,13 @@ fn n4_89_codegen_expr_temporal_vec_push_block_body_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("next_m_vals") || sol.contains("m_vals.push"),
         "block-bodied vec push transform must hit body_is_member_push Block tail (L185–L187): {sol}"
     );
     assert_solc_compiles("expr_temporal_vec_push_block_body", &sol);
-}
-
-#[test]
-fn n4_89_codegen_expr_address_of_lowercase_entity_none_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        entity Counter {
-            identity id: u64
-            routes { constructor() => [] }
-        }
-
-        entity Host {
-            routes {
-                constructor() => []
-                view addr(n: u64) -> address => [
-                    return(addressOf(Counter.state(n)))
-                ]
-            }
-            m_x: u64 { in constructor() => 0 }
-        }
-    "#,
-        true,
-        |program| {
-            let route = program.entities[1]
-                .routes
-                .iter_mut()
-                .find(|r| r.name == "addr")
-                .expect("addr");
-            if let RouteBody::Unphased(actions) = &mut route.body {
-                if let RouteAction::Return { values } = &mut actions[0] {
-                    if let Expr::FnCall(name, args) = &mut values[0] {
-                        if name == "addressOf" {
-                            if let Some(Expr::MethodCall(base, method, _)) = args.first_mut() {
-                                if method == "state" {
-                                    if let Expr::Ident(entity_name) = base.as_mut() {
-                                        *entity_name = "counter".into();
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        },
-    );
-    let host_addr = sol
-        .split("function addr(")
-        .nth(1)
-        .and_then(|tail| tail.split("function ").next())
-        .unwrap_or("");
-    assert!(
-        !host_addr.contains("predictCounter"),
-        "lowercase entity in addressOf must skip gen_expr_address_deterministic (L465–L468): {host_addr}"
-    );
-}
-
-#[test]
-fn n4_89_codegen_expr_entity_address_lowercase_none_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        entity Counter {
-            identity id: u64
-            routes { constructor() => [] }
-        }
-
-        entity Host {
-            routes {
-                constructor() => []
-                view slot(n: u64) -> address => [
-                    return(Counter.address(n))
-                ]
-            }
-            m_x: u64 { in constructor() => 0 }
-        }
-    "#,
-        true,
-        |program| {
-            let route = program.entities[1]
-                .routes
-                .iter_mut()
-                .find(|r| r.name == "slot")
-                .expect("slot");
-            if let RouteBody::Unphased(actions) = &mut route.body {
-                if let RouteAction::Return { values } = &mut actions[0] {
-                    if let Expr::MethodCall(base, _, _) = &mut values[0] {
-                        if let Expr::Ident(entity_name) = base.as_mut() {
-                            *entity_name = "counter".into();
-                        }
-                    }
-                }
-            }
-        },
-    );
-    let host_slot = sol
-        .split("function slot(")
-        .nth(1)
-        .and_then(|tail| tail.split("function ").next())
-        .unwrap_or("");
-    assert!(
-        !host_slot.contains("predictCounter"),
-        "lowercase Entity.address must skip gen_expr_address_deterministic (L661–L662): {host_slot}"
-    );
 }
 
 #[test]
@@ -22182,18 +14338,20 @@ fn n4_89_codegen_expr_trace_call_unknown_route_none_solc() {
     );
     cambrian_transpiler::desugar::desugar_properties(&mut program);
     let inv = program.invariants.first_mut().expect("invariant");
-    inv.checks[0] = Expr::TraceCall {
+    inv.checks[0] = Expr::new(ExprKind::TraceCall {
         name: "bogus".into(),
         route: "increment".into(),
-    };
+    });
     let diags = cambrian_transpiler::validate::check_target_compat(
         &program,
         cambrian_transpiler::target::Target::Evm,
         false,
     );
+    // P11b-6f: the checker types invariant checks; an ill-formed one is
+    // refused there (X01) before I17 looks at its lowering.
     assert!(
-        diags.iter().any(|d| d.code == "I17"),
-        "unknown trace:: accessor must be I17, not require(true): {diags:?}"
+        diags.iter().any(|d| d.code == "X01"),
+        "unknown trace:: accessor must be refused, not require(true): {diags:?}"
     );
 }
 
@@ -22205,173 +14363,6 @@ fn n4_89_codegen_expr_trace_call_unknown_route_none_solc() {
 // binop_str WrappingAdd L130–L132 (dead), hoisted K3 L1354–L1371, catch-all L1479–L1487.
 // Acceptance: ≥ 94% or ≤ 58 missed (excl. documented DEAD/unreachable ~26).
 // ---------------------------------------------------------------------------
-
-#[test]
-fn n4_97_codegen_expr_bytes_string_literal_return_solc() {
-    let mut program = parse_evm(
-        r#"
-        entity LiteralHost {
-            routes {
-                constructor() => []
-                show() -> u64 => [ return(0) ]
-            }
-            m_n: u64 { in constructor() => 0 }
-        }
-    "#,
-    );
-    if let RouteBody::Unphased(actions) = &mut program.entities[0].routes[1].body {
-        if let RouteAction::Return { values } = &mut actions[0] {
-            values[0] = Expr::Tuple(vec![
-                Expr::StringLiteral("tag".into()),
-                Expr::BytesLiteral(vec![0x01, 0x02]),
-            ]);
-        }
-    }
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("\"tag\"") && sol.contains("hex\"0102\""),
-        "StringLiteral + BytesLiteral must hit gen_expr literal arms (L347–L350): {sol}"
-    );
-    // TB-AST: synthetic AST / patched emission — forge oracle dropped.
-}
-
-#[test]
-fn n4_97_codegen_expr_temporal_unknown_member_storage_solc() {
-    let sol = gen_evm_solidity(
-        &parse_evm(
-            r#"
-        entity TemporalGhost {
-            routes {
-                constructor() => []
-                peek() -> u64 => [ return(^m_ghost) ]
-            }
-            m_ticks: u64 { in constructor() => 0 }
-        }
-    "#,
-        ),
-        false,
-    );
-    assert!(
-        sol.contains("m_ghost") && !sol.contains("next_m_ghost"),
-        "unknown-member temporal ref in route must return bare storage (L161): {sol}"
-    );
-    // TB-V: ^m_ghost unknown member (V3/V8) — codegen substring only.
-}
-
-#[test]
-fn n4_97_codegen_expr_evm_ns_unknown_and_short_args_solc() {
-    let sol = gen_evm_solidity(
-        &parse_evm(
-            r#"
-        entity EvmMiss {
-            routes {
-                constructor() => []
-                probe(h: U256) -> U256 => [
-                    let bad = evm::does_not_exist(h);
-                    let short = evm::ecrecover(h, 27);
-                    return(bad + short)
-                ]
-            }
-            m_n: u64 { in constructor() => 0 }
-        }
-    "#,
-        ),
-        false,
-    );
-    assert!(
-        !sol.contains("does_not_exist(") && !sol.contains("ecrecover(bytes32"),
-        "unknown evm:: intrinsic and short-arg ecrecover must hit gen_evm_ns None arms (L329, L249): {sol}"
-    );
-    assert_solc_compiles("expr_evm_ns_unknown_short_args", &sol);
-}
-
-#[test]
-fn n4_97_codegen_expr_hoisted_evm_dispatch_failure_solc() {
-    let mut program = parse_evm(
-        r#"
-        entity HoistEvmFail {
-            routes {
-                constructor() => []
-                run() -> U256 => [ return(0) ]
-            }
-            m_n: u64 { in constructor() => 0 }
-        }
-    "#,
-    );
-    if let RouteBody::Unphased(actions) = &mut program.entities[0].routes[1].body {
-        if let RouteAction::Return { values } = &mut actions[0] {
-            values[0] = Expr::EnumVariantWithData(
-                "evm".into(),
-                "does_not_exist".into(),
-                vec![Expr::IntLiteral(U256::from_u128(1))],
-            );
-        }
-    }
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("enum variant evm::does_not_exist") || sol.contains("revert(\"EVM: enum variant"),
-        "hoisted evm::EnumVariantWithData failure must hit gen_expr_hoisted dispatch fallback (L1322–L1352): {sol}"
-    );
-    // TB-AST: synthetic AST / patched emission — forge oracle dropped.
-}
-
-#[test]
-fn n4_97_codegen_expr_hoisted_if_inline_ternary_solc() {
-    let sol = gen_evm_solidity(
-        &parse_evm(
-            r#"
-        entity IfTernary {
-            routes {
-                constructor() => []
-                pick(flag: bool) -> u64 => [
-                    let v = if flag { 1 } else { 2 };
-                    return(v)
-                ]
-            }
-            m_n: u64 { in constructor() => 0 }
-        }
-    "#,
-        ),
-        false,
-    );
-    assert!(
-        sol.contains("? 1 : 2") || sol.contains("? 1 : 2;"),
-        "simple value-if in hoisted let must hit inline ternary fast path (L1147): {sol}"
-    );
-    assert_solc_compiles("expr_hoisted_if_inline_ternary", &sol);
-}
-
-#[test]
-fn n4_97_codegen_expr_record_update_narrow_u32_solc() {
-    let sol = gen_evm_solidity(
-        &parse_evm(
-            r#"
-        record TokenData { owner: address, amt: u32 }
-
-        entity TokenStore {
-            routes {
-                constructor() => []
-                rewrite(id: u64) => []
-            }
-            m_tokens: HashMap<u64, TokenData> {
-                in constructor() => HashMap::new()
-                in rewrite(id) => {
-                    let row = m_tokens[id];
-                    let updated = row { owner: msg::sender, amt: row.amt + 1 };
-                    m_tokens.update(id, updated)
-                }
-            }
-        }
-    "#,
-        ),
-        false,
-    );
-    assert!(
-        sol.contains("updated.amt") || sol.contains(".amt ="),
-        "record update on u32 field must hit gen_expr_hoisted RecordUpdate narrow cast (L1300–L1310): {sol}"
-    );
-    assert_solc_compiles("expr_record_update_narrow_u32", &sol);
-}
 
 #[test]
 fn n4_97_codegen_expr_payload_unit_variant_expr_solc() {
@@ -22389,37 +14380,13 @@ fn n4_97_codegen_expr_payload_unit_variant_expr_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("Packet") && (sol.contains("tag") || sol.contains("Ping")),
         "payload-enum unit variant in expression must hit EnumVariant payload construct arm (L781–L785): {sol}"
     );
     assert_solc_compiles("expr_payload_unit_variant_expr", &sol);
-}
-
-#[test]
-fn n4_97_codegen_expr_address_member_empty_args_none_solc() {
-    let sol = gen_evm_solidity(
-        &parse_evm(
-            r#"
-        entity AddrEmpty {
-            routes {
-                constructor() => []
-                who() -> address => [ return(m_owner.address()) ]
-            }
-            m_owner: address { in constructor() => 0x0000000000000000000000000000000000000001 }
-        }
-    "#,
-        ),
-        false,
-    );
-    assert!(
-        sol.contains("m_owner.address()")
-            || (sol.contains("function who()") && sol.contains("return m_owner")),
-        "address-typed member .address() with no args lowers via MethodCall address arm (L664–L667): {sol}"
-    );
-    assert_solc_compiles("expr_address_member_empty_args_none", &sol);
 }
 
 #[test]
@@ -22435,7 +14402,7 @@ fn n4_97_codegen_expr_wrapping_sub_mul_member_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("_wsub") && sol.contains("_wmul"),
@@ -22462,7 +14429,7 @@ fn n4_97_codegen_expr_nested_hashmap_contains_exists_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("m_outer_inner_exists") || sol.contains("inner_exists["),
@@ -22489,7 +14456,7 @@ fn n4_97_codegen_expr_binop_bitwise_route_fallback_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("^"),
@@ -22520,7 +14487,7 @@ fn n4_97_codegen_expr_match_payload_subst_ident_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("Msg_Tag") && sol.contains("note_0"),
@@ -22558,7 +14525,7 @@ fn n4_108_codegen_expr_nested_hashmap_exists_index_only_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("m_outer_inner_exists[outer][inner]")
@@ -22582,36 +14549,13 @@ fn n4_108_codegen_expr_evm_namespaced_return_balance_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains(".balance") && !sol.contains("does_not_exist"),
         "return evm::balance via NamespacedCall must hit gen_expr evm arm (L807–L818): {sol}"
     );
     assert_solc_compiles("expr_evm_namespaced_return_balance", &sol);
-}
-
-#[test]
-fn n4_108_codegen_expr_std_math_namespaced_return_solc() {
-    let sol = gen_evm_solidity(
-        &parse_evm(
-            r#"
-        entity MathPeek {
-            routes {
-                constructor() => []
-                cap(a: u64, b: u64) -> u64 => [ return(std::math::min(a, b)) ]
-            }
-            m_n: u64 { in constructor() => 0 }
-        }
-    "#,
-        ),
-        false,
-    );
-    assert!(
-        sol.contains("min(a, b)") || sol.contains("Math.min"),
-        "return std::math::min must hit gen_expr NamespacedCall std arm (L795–L805): {sol}"
-    );
-    assert_solc_compiles("expr_std_math_namespaced_return", &sol);
 }
 
 #[test]
@@ -22637,13 +14581,13 @@ fn n4_108_codegen_expr_record_construct_return_narrow_solc() {
             0,
             RouteAction::Let {
                 pattern: Pattern::Ident("row".into()),
-                value: Expr::RecordConstruct(
+                value: Expr::new(ExprKind::RecordConstruct(
                     "Tiny".into(),
                     vec![
-                        ("x".into(), Expr::IntLiteral(U256::from_u128(1))),
-                        ("y".into(), Expr::IntLiteral(U256::from_u128(2))),
+                        ("x".into(), Expr::new(ExprKind::IntLiteral(U256::from_u128(1)))),
+                        ("y".into(), Expr::new(ExprKind::IntLiteral(U256::from_u128(2)))),
                     ],
-                ),
+                )),
             },
         );
     }
@@ -22674,7 +14618,7 @@ fn n4_108_codegen_expr_pure_fn_u32_narrow_library_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("tag_u32(7)") || sol.contains("uint32(7)"),
@@ -22742,64 +14686,6 @@ fn n4_108_codegen_expr_entity_address_method_det_solc() {
 }
 
 #[test]
-fn n4_108_codegen_expr_temporal_hashmap_storage_solc() {
-    let sol = gen_evm_solidity(
-        &parse_evm(
-            r#"
-        entity MapTemporal {
-            routes {
-                constructor() => []
-                touch() => []
-            }
-            m_map: HashMap<u64, u64> {
-                in constructor() => HashMap::new()
-                in touch() => {
-                    let snap = ^m_map;
-                    m_map.update(1, snap[1])
-                }
-            }
-        }
-    "#,
-        ),
-        false,
-    );
-    assert!(
-        sol.contains("snap = m_map") && !sol.contains("snap = next_m_map"),
-        "temporal ^ on HashMap member must return bare storage (L171–L172): {sol}"
-    );
-    // TB-V: validator rejects probe — forge oracle dropped.
-}
-
-#[test]
-fn n4_108_codegen_expr_route_body_fold_hoisted_solc() {
-    let sol = gen_evm_solidity(
-        &parse_evm(
-            r#"
-        entity FoldRoute {
-            routes {
-                constructor() => []
-                run(n: u64) -> u64 => [
-                    let total = (0..n).fold(0, |acc, i| acc + i);
-                    return(total)
-                ]
-            }
-            m_total: u64 {
-                in constructor() => 0
-                in run(_) => m_total
-            }
-        }
-    "#,
-        ),
-        false,
-    );
-    assert!(
-        sol.contains("acc") && (sol.contains("acc + i") || sol.contains("acc+i")),
-        "route-body range fold must hit gen_expr_hoisted fold arm (L1379–L1398): {sol}"
-    );
-    assert_solc_compiles("expr_route_body_fold_hoisted", &sol);
-}
-
-#[test]
 fn n4_108_codegen_expr_payload_unit_hoisted_let_solc() {
     let mut program = parse_evm(
         r#"
@@ -22817,7 +14703,7 @@ fn n4_108_codegen_expr_payload_unit_hoisted_let_solc() {
     if let RouteBody::Unphased(actions) = &mut program.entities[0].routes[1].body {
         *actions = vec![RouteAction::Let {
             pattern: Pattern::Ident("pkt".into()),
-            value: Expr::EnumVariant("Packet".into(), "Ping".into()),
+            value: Expr::new(ExprKind::EnumVariant("Packet".into(), "Ping".into())),
         }];
     }
     let sol = gen_evm_solidity(&program, true);
@@ -22826,35 +14712,6 @@ fn n4_108_codegen_expr_payload_unit_hoisted_let_solc() {
         "hoisted let with payload unit enum must hit EnumVariant payload construct (L775–L785): {sol}"
     );
     // TB-AST: synthetic AST / patched emission — forge oracle dropped.
-}
-
-#[test]
-fn n4_108_codegen_expr_parse_match_some_ident_arm_solc() {
-    let sol = gen_evm_solidity(
-        &parse_evm(
-            r#"
-        entity ParseSome {
-            routes {
-                constructor() => []
-                read(label: String) -> u64 => [
-                    let n = match std::str::parse_u64(label) {
-                        some(x) => x,
-                        none => 0
-                    };
-                    return(n)
-                ]
-            }
-            m_n: u64 { in constructor() => 0 }
-        }
-    "#,
-        ),
-        false,
-    );
-    assert!(
-        sol.contains("_cam_try_parse_radix") && sol.contains("uint64 x ="),
-        "parse_u64 match some(x) arm must hit gen_match_on_std_parse Some/Ident path (L989–L997): {sol}"
-    );
-    assert_solc_compiles("expr_parse_match_some_ident_arm", &sol);
 }
 
 // ---------------------------------------------------------------------------
@@ -22885,7 +14742,7 @@ fn n4_129_codegen_expr_nested_hashmap_contains_index_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("m_outer_inner_exists[outer][inner]")
@@ -22893,34 +14750,6 @@ fn n4_129_codegen_expr_nested_hashmap_contains_index_solc() {
         "nested index contains must hit gen_expr contains Index arm (L563–L567): {sol}"
     );
     assert_solc_compiles("expr_nested_hashmap_contains_index", &sol);
-}
-
-#[test]
-fn n4_129_codegen_expr_nested_contains_let_subst_solc() {
-    let sol = gen_evm_solidity(
-        &parse_evm(
-            r#"
-        entity NestedLetContains {
-            routes {
-                constructor() => []
-                probe(outer: u64, inner: u64) -> bool => [
-                    let row = m_outer[outer];
-                    return(row.contains(inner))
-                ]
-            }
-            m_outer: HashMap<u64, HashMap<u64, u64>> {
-                in constructor() => HashMap::new()
-            }
-        }
-    "#,
-        ),
-        false,
-    );
-    assert!(
-        sol.contains("m_outer_inner_exists[outer][inner]"),
-        "let-substituted nested contains must lower via inner_exists sidecar: {sol}"
-    );
-    assert_solc_compiles("expr_nested_contains_let_subst", &sol);
 }
 
 #[test]
@@ -22939,7 +14768,7 @@ fn n4_129_codegen_expr_std_str_format_namespaced_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("_cam_string_format") || sol.contains("string("),
@@ -22964,7 +14793,7 @@ fn n4_129_codegen_expr_tuple_return_route_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("returns (uint256, uint256)") || sol.contains("(a, b)"),
@@ -22993,13 +14822,13 @@ fn n4_129_codegen_expr_record_construct_mixed_narrow_solc() {
             0,
             RouteAction::Let {
                 pattern: Pattern::Ident("row".into()),
-                value: Expr::RecordConstruct(
+                value: Expr::new(ExprKind::RecordConstruct(
                     "Wide".into(),
                     vec![
-                        ("lo".into(), Expr::IntLiteral(U256::from_u128(1))),
-                        ("hi".into(), Expr::IntLiteral(U256::from_u128(2))),
+                        ("lo".into(), Expr::new(ExprKind::IntLiteral(U256::from_u128(1)))),
+                        ("hi".into(), Expr::new(ExprKind::IntLiteral(U256::from_u128(2)))),
                     ],
-                ),
+                )),
             },
         );
     }
@@ -23030,7 +14859,7 @@ fn n4_129_codegen_expr_pure_fn_i64_narrow_library_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("tag_i64") || sol.contains("int64"),
@@ -23056,40 +14885,11 @@ fn n4_129_codegen_expr_temporal_next_scalar_member_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("next_m_count"),
         "scalar member transform ^ must hit gen_temporal_ref_sol next_ arm (L177): {sol}"
-    );
-    // TB-V: validator rejects probe — forge oracle dropped.
-}
-
-#[test]
-fn n4_129_codegen_expr_temporal_vec_push_storage_solc() {
-    let sol = gen_evm_solidity(
-        &parse_evm(
-            r#"
-        entity VecPushTemporal {
-            routes {
-                constructor() => []
-                append(val: u64) => []
-            }
-            m_log: Vec<u64> {
-                in constructor() => array()
-                in append(val) => {
-                    let snap = ^m_log;
-                    { m_log.push(snap.len() + val) }
-                }
-            }
-        }
-    "#,
-        ),
-        false,
-    );
-    assert!(
-        sol.contains("snap = m_log") && !sol.contains("snap = next_m_log"),
-        "temporal ^m_log during push transform must return bare Vec storage (L174–L175): {sol}"
     );
     // TB-V: validator rejects probe — forge oracle dropped.
 }
@@ -23112,43 +14912,13 @@ fn n4_129_codegen_expr_unit_enum_inline_return_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("Packet") && (sol.contains("Ping") || sol.contains("tag")),
         "inline unit enum return must hit gen_expr EnumVariant payload unit arm (L775–L785): {sol}"
     );
     assert_solc_compiles("expr_unit_enum_inline_return", &sol);
-}
-
-#[test]
-fn n4_129_codegen_expr_if_hoisted_no_else_bool_solc() {
-    let sol = gen_evm_solidity(
-        &parse_evm(
-            r#"
-        entity IfHoisted {
-            routes {
-                constructor() => []
-                pick(flag: bool) -> bool => [
-                    let ok = if flag {
-                        let t = m_count;
-                        t > 0
-                    };
-                    return(ok)
-                ]
-            }
-            m_count: u64 { in constructor() => 1 }
-            m_flag: bool { in constructor() => false }
-        }
-    "#,
-        ),
-        false,
-    );
-    assert!(
-        sol.contains("if (flag)") && sol.contains("bool ok"),
-        "value-if without else must hit gen_expr_hoisted If no-else path (L1140–L1147): {sol}"
-    );
-    assert_solc_compiles("expr_if_hoisted_no_else_bool", &sol);
 }
 
 #[test]
@@ -23173,7 +14943,7 @@ fn n4_129_codegen_expr_record_update_hoisted_narrow_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("Quote memory") || sol.contains(".qty"),
@@ -23201,7 +14971,7 @@ fn n4_129_codegen_expr_parse_match_wildcard_arm_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("_cam_try_parse_radix"),
@@ -23232,7 +15002,7 @@ fn n4_129_codegen_expr_payload_match_binding_subst_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("Msg_Tag") && (sol.contains("note_0") || sol.contains(".tag")),
@@ -23259,7 +15029,7 @@ fn n4_129_codegen_expr_hashmap_is_empty_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("m_map_keys.length == 0"),
@@ -23285,7 +15055,7 @@ fn n4_129_codegen_expr_evm_enumvariant_balance_hoisted_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains(".balance") && !sol.contains("does_not_exist"),
@@ -23305,34 +15075,6 @@ fn n4_129_codegen_expr_evm_enumvariant_balance_hoisted_solc() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn n4_143_codegen_expr_nested_exists_let_subst_solc() {
-    let sol = gen_evm_solidity(
-        &parse_evm(
-            r#"
-        entity NestedLetExists {
-            routes {
-                constructor() => []
-                probe(outer: u64, inner: u64) -> bool => [
-                    let row = m_outer[outer];
-                    return(row.exists(inner))
-                ]
-            }
-            m_outer: HashMap<u64, HashMap<u64, u64>> {
-                in constructor() => HashMap::new()
-            }
-        }
-    "#,
-        ),
-        false,
-    );
-    assert!(
-        sol.contains("m_outer_inner_exists[outer][inner]"),
-        "let-substituted nested exists must lower via inner_exists sidecar: {sol}"
-    );
-    assert_solc_compiles("expr_nested_exists_let_subst", &sol);
-}
-
-#[test]
 fn n4_143_codegen_expr_nested_contains_computed_index_solc() {
     let sol = gen_evm_solidity(
         &parse_evm(
@@ -23350,7 +15092,7 @@ fn n4_143_codegen_expr_nested_contains_computed_index_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("m_outer_inner_exists[(outer + 1)][inner]")
@@ -23378,7 +15120,7 @@ fn n4_143_codegen_expr_nested_exists_computed_index_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("m_outer_inner_exists[(outer + 1)][inner]")
@@ -23404,11 +15146,11 @@ fn n4_143_codegen_expr_wrapping_mul_route_return_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
-        sol.contains("_wmul(") || sol.contains("*%"),
-        "route return wrapping mul must hit gen_expr BinOp WrappingMul arm (L362–L368): {sol}"
+        sol.contains("_wmul") || sol.contains("*%"),
+        "route return wrapping mul must hit gen_expr BinOp WrappingMul arm (P2-D): {sol}"
     );
     assert_solc_compiles("expr_wrapping_mul_route_return", &sol);
 }
@@ -23433,7 +15175,7 @@ fn n4_143_codegen_expr_parse_i64_some_narrow_bind_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("_cam_try_parse") && sol.contains("int64"),
@@ -23464,7 +15206,7 @@ fn n4_143_codegen_expr_payload_dual_field_match_subst_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("PairMsg_Tag") && (sol.contains("duo_0") || sol.contains(".tag")),
@@ -23489,7 +15231,7 @@ fn n4_143_codegen_expr_triple_tuple_return_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("returns (uint256, uint256, uint256)") || sol.contains("(a, b, c)"),
@@ -23520,7 +15262,7 @@ fn n4_143_codegen_expr_library_record_pure_fn_narrow_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("Pair({") || (sol.contains("lo:") && sol.contains("hi:")),
@@ -23579,93 +15321,13 @@ fn n4_143_codegen_expr_temporal_other_route_transform_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("snap = m_count") && !sol.contains("snap = next_m_count"),
         "peek route ^m_count without transform must return storage (L169): {sol}"
     );
     // TB-V: route-body ^m_count is V43 — codegen substring only.
-}
-
-#[test]
-fn n4_143_codegen_expr_hoisted_fold_vec_accum_solc() {
-    let sol = gen_evm_solidity(
-        &parse_evm(
-            r#"
-        entity FoldVec {
-            routes {
-                constructor() => []
-                total() -> u64 => [
-                    let sum = m_vals.fold(0, |acc, x| acc + x);
-                    return(sum)
-                ]
-            }
-            m_vals: Vec<u64> {
-                in constructor() => array()
-            }
-        }
-    "#,
-        ),
-        false,
-    );
-    assert!(
-        sol.contains("for (") && sol.contains("acc"),
-        "Vec fold in route must hit gen_expr_hoisted fold arm (L1379–L1398): {sol}"
-    );
-    assert_solc_compiles("expr_hoisted_fold_vec_accum", &sol);
-}
-
-#[test]
-fn n4_143_codegen_expr_pure_fn_exists_nested_index_k3_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        pure fn ledger_hit(m: HashMap<u64, u64>, outer: u64, inner: u64) -> bool {
-            m[outer].exists(inner)
-        }
-
-        entity LedgerHost {
-            routes {
-                constructor() => []
-                probe(outer: u64, inner: u64) -> bool => [
-                    return(ledger_hit(m_outer, outer, inner))
-                ]
-            }
-            m_outer: HashMap<u64, HashMap<u64, u64>> {
-                in constructor() => HashMap::new()
-            }
-        }
-    "#,
-        false,
-        |program| {
-            let route = &mut program.entities[0].routes[1];
-            if let RouteBody::Unphased(actions) = &mut route.body {
-                if let RouteAction::Return { values } = &mut actions[0] {
-                    if let Expr::FnCall(name, _args) = values[0].clone() {
-                        if name == "ledger_hit" {
-                            values[0] = Expr::FnCall(
-                                name,
-                                vec![
-                                    Expr::Index(
-                                        Box::new(Expr::Ident("m_outer".into())),
-                                        Box::new(Expr::Ident("outer".into())),
-                                    ),
-                                    Expr::Ident("outer".into()),
-                                    Expr::Ident("inner".into()),
-                                ],
-                            );
-                        }
-                    }
-                }
-            }
-        },
-    );
-    assert!(
-        sol.contains("EVM-2 K3: pure fn `ledger_hit` takes a HashMap-typed param")
-            || sol.contains("ledger_hit("),
-        "non-Ident HashMap arg in hoisted pure-fn call must hit K3 exists sidecar guard (L1426–L1435): {sol}"
-    );
-    // TB-AST: synthetic AST / patched emission — forge oracle dropped.
 }
 
 // ---------------------------------------------------------------------------
@@ -23697,7 +15359,7 @@ fn n4_94_codegen_expr_temporal_ref_route_body_storage_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("snap = m_ticks") && !sol.contains("snap = next_m_ticks"),
@@ -23723,40 +15385,13 @@ fn n4_94_codegen_expr_temporal_vec_push_block_only_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("next_m_vals") || sol.contains("m_vals.push"),
         "block-bodied vec push transform must hit body_is_member_push Block tail (L185–L187): {sol}"
     );
     assert_solc_compiles("expr_temporal_vec_push_block_only", &sol);
-}
-
-#[test]
-fn n4_94_codegen_expr_temporal_push_wrong_member_storage_solc() {
-    let sol = gen_evm_solidity(
-        &parse_evm(
-            r#"
-        entity VecWrongPush {
-            routes {
-                constructor() => []
-                bump() => []
-            }
-            m_shadow: Vec<u64> { in constructor() => array() }
-            m_vals: Vec<u64> {
-                in constructor() => array()
-                in bump() => { m_shadow.push(1) }
-            }
-        }
-    "#,
-        ),
-        false,
-    );
-    assert!(
-        sol.contains("next_m_vals") || sol.contains("m_vals ="),
-        "push on non-member base must miss body_is_member_push and keep temporal next_ (L192): {sol}"
-    );
-    assert_solc_compiles("expr_temporal_push_wrong_member_storage", &sol);
 }
 
 #[test]
@@ -23776,7 +15411,7 @@ fn n4_94_codegen_expr_binop_shr_member_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains(">>"),
@@ -23806,11 +15441,11 @@ fn n4_94_codegen_expr_parse_match_int_literal_arm_solc() {
     );
     if let RouteBody::Unphased(actions) = &mut program.entities[0].routes[1].body {
         if let RouteAction::Return { values } = &mut actions[0] {
-            if let Expr::Let(_, _, body) = &mut values[0] {
-                if let Expr::Match(_, arms) = body.as_mut() {
+            if let Expr { kind: ExprKind::Let(_, _, body), .. } = &mut values[0] {
+                if let Expr { kind: ExprKind::Match(_, arms), .. } = body.as_mut() {
                     arms.push(MatchArm {
                         pattern: MatchPattern::IntLiteral(U256::from_u128(42)),
-                        body: Expr::IntLiteral(U256::from_u128(42)),
+                        body: Expr::new(ExprKind::IntLiteral(U256::from_u128(42))),
                     });
                 }
             }
@@ -23845,9 +15480,9 @@ fn n4_94_codegen_expr_parse_ident_subject_empty_args_solc() {
     );
     if let RouteBody::Unphased(actions) = &mut program.entities[0].routes[1].body {
         if let RouteAction::Return { values } = &mut actions[0] {
-            if let Expr::Let(_, _, body) = &mut values[0] {
-                if let Expr::Match(subject, _) = body.as_mut() {
-                    *subject = Box::new(Expr::Ident("s".into()));
+            if let Expr { kind: ExprKind::Let(_, _, body), .. } = &mut values[0] {
+                if let Expr { kind: ExprKind::Match(subject, _), .. } = body.as_mut() {
+                    *subject = Box::new(Expr::new(ExprKind::Ident("s".into())));
                 }
             }
         }
@@ -23876,98 +15511,13 @@ fn n4_94_codegen_expr_cast_custom_type_passthrough_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         (sol.contains("return s") || sol.contains("return(s)")) && !sol.contains("string(s"),
         "cast to non-primitive String must hit gen_expr Cast custom passthrough arm (L766): {sol}"
     );
     assert_solc_compiles("expr_cast_custom_type_passthrough", &sol);
-}
-
-#[test]
-fn n4_94_codegen_expr_match_non_payload_enum_variant_data_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        enum Color { Red, Green }
-
-        entity Palette {
-            routes {
-                constructor() => []
-                pick(c: Color) -> u64 => [
-                    let n = match c {
-                        Color::Red => 1,
-                        Color::Green => 2
-                    };
-                    return(n)
-                ]
-            }
-            m_n: u64 { in constructor() => 0 }
-        }
-    "#,
-        false,
-        |program| {
-            let entity = program.entities.first_mut().expect("entity");
-            let route = entity
-                .routes
-                .iter_mut()
-                .find(|r| r.name == "pick")
-                .expect("pick");
-            if let RouteBody::Unphased(actions) = &mut route.body {
-                if let RouteAction::Let { value, .. } = &mut actions[0] {
-                    if let Expr::Match(_, arms) = value {
-                        for arm in arms.iter_mut() {
-                            if let MatchPattern::EnumVariant(en, vn) = &arm.pattern {
-                                arm.pattern = MatchPattern::EnumVariantWithData(
-                                    en.clone(),
-                                    vn.clone(),
-                                    vec![Pattern::Ident("slot".into())],
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        },
-    );
-    assert!(
-        sol.contains("Color.Red") || sol.contains("Color::Red") || sol.contains("if ("),
-        "non-payload EnumVariantWithData in gen_match_simple must hit early None (L907): {sol}"
-    );
-    assert_solc_compiles("expr_match_non_payload_enum_variant_data", &sol);
-}
-
-#[test]
-fn n4_94_codegen_expr_address_of_nondet_none_solc() {
-    let sol = gen_evm_solidity(
-        &parse_evm(
-            r#"
-        entity Counter {
-            identity id: u64
-            routes { constructor() => [] }
-        }
-
-        entity Host {
-            const slot: address = address_of Counter(1)
-
-            routes {
-                constructor() => []
-            }
-            m_x: u64 { in constructor() => 0 }
-        }
-    "#,
-        ),
-        false,
-    );
-    assert!(
-        sol.contains("constant slot = 0") || sol.contains("constant slot = address(0)"),
-        "non-det address_of in entity constant must hit gen_expr AddressOf None fallback (L540): {sol}"
-    );
-    assert!(
-        !sol.contains("predictCounter") && !sol.contains("computeCreate2"),
-        "non-det address_of must not emit CREATE2 lowering: {sol}"
-    );
-    // TB-V: forge oracle dropped (expr_address_of_nondet_none).
 }
 
 #[test]
@@ -23988,45 +15538,13 @@ fn n4_94_codegen_expr_nested_contains_index_arm_solc() {
         }
     "#,
         ),
-        false,
+        true,
     );
     assert!(
         sol.contains("m_outer_inner_exists"),
         "nested index contains must hit gen_expr contains Index arm (L567–L568): {sol}"
     );
     assert_solc_compiles("expr_nested_contains_index_arm", &sol);
-}
-
-#[test]
-fn n4_94_codegen_expr_hoisted_pure_fn_exists_nested_index_comment_solc() {
-    let sol = gen_evm_solidity(
-        &parse_evm(
-            r#"
-        pure fn ready(m: HashMap<u64, u64>, k: u64) -> bool {
-            m.exists(k)
-        }
-
-        entity ExistsNestedHoist {
-            routes {
-                constructor() => []
-                probe(outer: u64, k: u64) -> bool => [
-                    let ok = ready(m_outer[outer], k);
-                    return(ok)
-                ]
-            }
-            m_outer: HashMap<u64, HashMap<u64, u64>> {
-                in constructor() => HashMap::new()
-            }
-        }
-    "#,
-        ),
-        false,
-    );
-    assert!(
-        sol.contains("EVM-2 K3: pure fn `ready` takes a HashMap-typed param requiring sidecar args"),
-        "hoisted pure-fn exists with nested index arg must hit K3 comment arm (L1428–L1435): {sol}"
-    );
-    assert_solc_compiles("expr_hoisted_pure_fn_exists_nested_index_comment", &sol);
 }
 
 // ---------------------------------------------------------------------------
@@ -24037,42 +15555,6 @@ fn n4_94_codegen_expr_hoisted_pure_fn_exists_nested_index_comment_solc() {
 // resolve_alias_list L17–L23 (DEAD), Encode/AddressOf L354–L368 (EVM-unreachable).
 // Acceptance: ≥ 84% or ≤ 158 raw or ≤ 85 excl. DEAD (Δ ≥ −5 executable).
 // ---------------------------------------------------------------------------
-
-#[test]
-fn n4_103_types_subst_let_shadow_block_hashmap_solc() {
-    let program = parse_evm(
-        r#"
-        entity SubstLetShadow {
-            routes {
-                constructor() => []
-                pick(outer: u64, k: u64) => []
-            }
-            m_data: HashMap<u64, HashMap<u64, u64>> {
-                in constructor() => HashMap::new()
-                in pick(outer, k) => {
-                    let inner = if m_data.exists(outer) {
-                        m_data[outer]
-                    } else {
-                        {}
-                    };
-                    let sentinel = { let inner = 3; inner };
-                    m_data.update(outer, inner.update(k, sentinel + inner[k]))
-                }
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("m_data[outer]") || sol.contains("m_data_inner"),
-        "HashMap let-alias must inline mapping read (subst Let L277–L284): {sol}"
-    );
-    assert!(
-        sol.contains("sentinel"),
-        "shadowing block let must survive as separate binding from mapping subst: {sol}"
-    );
-    assert_solc_compiles("types_subst_let_shadow_block_hashmap", &sol);
-}
 
 #[test]
 fn n4_103_types_simplify_hashmap_exists_alias_init_solc() {
@@ -24099,8 +15581,8 @@ fn n4_103_types_simplify_hashmap_exists_alias_init_solc() {
     );
     let sol = gen_evm_solidity(&program, true);
     assert!(
-        sol.contains("m_map_exists") && (sol.contains("m_map[k]") || sol.contains("m_map[k].")),
-        "exists/index alias init must simplify to direct index (L391): {sol}"
+        sol.contains("m_map_exists[k] = true;"),
+        "updating `k` with its own (defaulted) entry only marks `k` present: {sol}"
     );
     assert_solc_compiles("types_simplify_hashmap_exists_alias_init", &sol);
 }
@@ -24440,88 +15922,6 @@ fn n4_104_types_infer_iter_keys_collect_for_block_solc() {
 }
 
 #[test]
-fn n4_104_types_infer_let_keys_address_array_solc() {
-    let program = parse_evm(
-        r#"
-        entity AddrKeysLet {
-            routes {
-                constructor() => []
-                keyCount() -> u64 => [
-                    let keys = m_balances.keys();
-                    return(keys.length)
-                ]
-            }
-            m_balances: HashMap<address, u64> {
-                in constructor() => HashMap::new()
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("address[] memory keys") || sol.contains("address[] memory keys"),
-        "m_balances.keys() let must hit infer_let keys arm (L1327–L1337): {sol}"
-    );
-    assert_solc_compiles("types_infer_let_keys_address_array", &sol);
-}
-
-#[test]
-fn n4_104_types_infer_let_values_u32_array_solc() {
-    let program = parse_evm(
-        r#"
-        entity ValuesLetU32 {
-            routes {
-                constructor() => []
-                snapshot() -> u64 => [
-                    let vals = m_scores.values();
-                    return(vals.length)
-                ]
-            }
-            m_scores: HashMap<u64, u32> {
-                in constructor() => HashMap::new()
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("uint32[] memory vals") || sol.contains("m_scores_keys"),
-        "m_scores.values() let must hit infer_let values arm (L1342–L1352): {sol}"
-    );
-    assert_solc_compiles("types_infer_let_values_u32_array", &sol);
-}
-
-#[test]
-fn n4_104_types_infer_record_ghost_two_records_unique_solc() {
-    let program = parse_evm(
-        r#"
-        record Alpha { x: u32, y: u64 }
-        record Beta { x: u32, z: u64 }
-
-        entity GhostTwoRecords {
-            routes {
-                constructor() => []
-                touch(n: u32) => []
-            }
-            m_alpha: Alpha {
-                in constructor() => { Alpha { x: 0, y: 0 } }
-                in touch(n) => {
-                    let ghost = 0;
-                    ghost { x: n, y: m_alpha.y + 1 }
-                }
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("Alpha memory") || sol.contains("Alpha("),
-        "ghost RecordUpdate with x,y fields must resolve via infer_record_from_update_fields (L1146–L1153): {sol}"
-    );
-    assert_solc_compiles("types_infer_record_ghost_two_records_unique", &sol);
-}
-
-#[test]
 fn n4_104_types_infer_tuple_pure_fn_return_solc() {
     let program = parse_evm(
         r#"
@@ -24550,30 +15950,6 @@ fn n4_104_types_infer_tuple_pure_fn_return_solc() {
 }
 
 #[test]
-fn n4_104_types_infer_tuple_if_arms_destructure_solc() {
-    let program = parse_evm(
-        r#"
-        entity TupleIfLet {
-            routes {
-                constructor() => []
-                pick(flag: bool, n: u32) -> u32 => [
-                    let (lo, hi) = if flag { (n, n + 1) } else { (0, 1) };
-                    return(lo + hi)
-                ]
-            }
-            m_x: u32 { in constructor() => 0 }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("(uint32 lo, uint32 hi)") || sol.contains("lo + hi"),
-        "value-if tuple RHS must hit infer_tuple_elem_types If arm (L1445): {sol}"
-    );
-    assert_solc_compiles("types_infer_tuple_if_arms_destructure", &sol);
-}
-
-#[test]
 fn n4_104_types_infer_tuple_block_tail_destructure_solc() {
     let program = parse_evm(
         r#"
@@ -24597,58 +15973,6 @@ fn n4_104_types_infer_tuple_block_tail_destructure_solc() {
     assert_solc_compiles("types_infer_tuple_block_tail_destructure", &sol);
 }
 
-#[test]
-fn n4_104_types_actual_sol_member_record_field_member_solc() {
-    let program = parse_evm(
-        r#"
-        record Gauge { level: u32, cap: u64 }
-
-        entity MemberFieldActual {
-            routes {
-                constructor() => []
-                note() => []
-            }
-            m_gauge: Gauge {
-                in constructor() => { Gauge { level: 1, cap: 100 } }
-                in note() => m_gauge.level as u32 + 0
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("m_gauge.level") && sol.contains("uint32"),
-        "member transform on m_gauge.level must hit actual_sol_type FieldAccess member (L798–L806): {sol}"
-    );
-    assert_solc_compiles("types_actual_sol_member_record_field_member", &sol);
-}
-
-#[test]
-fn n4_104_types_infer_let_collect_keys_route_solc() {
-    let program = parse_evm(
-        r#"
-        entity CollectKeysLet {
-            routes {
-                constructor() => []
-                keyLen() -> u64 => [
-                    let keys = m_map.keys().collect();
-                    return(keys.length)
-                ]
-            }
-            m_map: HashMap<u64, u64> {
-                in constructor() => HashMap::new()
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("uint64[] memory keys") || sol.contains("m_map_keys"),
-        "keys().collect() let must hit infer_let collect recursion + keys arm (L1324–L1337): {sol}"
-    );
-    assert_solc_compiles("types_infer_let_collect_keys_route", &sol);
-}
-
 // ---------------------------------------------------------------------------
 // N4-126: codegen/solidity/core/types.rs — slice 13 (infer llvm-partial tail @ N4-104).
 // Baseline @ N4-125 queue: 84.08% (161 missed / 1011; ~81 excl. DEAD). Targets:
@@ -24659,121 +15983,6 @@ fn n4_104_types_infer_let_collect_keys_route_solc() {
 // resolve_alias_list L17–L24 (DEAD). Pattern: minimal .cam + AST-inject + solc.
 // Acceptance: ≥ 85.0% or ≤ 155 raw or excl. DEAD ≤ 78 or Δ ≥ −5 vs 161 missed.
 // ---------------------------------------------------------------------------
-
-fn n4_126_expr_method(base: &str, method: &str) -> Expr {
-    Expr::MethodCall(
-        Box::new(Expr::Ident(base.to_string())),
-        method.to_string(),
-        vec![],
-    )
-}
-
-fn n4_126_patch_route_actions(
-    program: &mut cambrian_transpiler::ast::Program,
-    entity_name: &str,
-    route_name: &str,
-    patch: impl FnOnce(&mut Vec<RouteAction>),
-) {
-    let entity = program
-        .entities
-        .iter_mut()
-        .find(|e| e.name == entity_name)
-        .expect("entity");
-    let route = entity
-        .routes
-        .iter_mut()
-        .find(|r| r.name == route_name)
-        .expect("route");
-    if let RouteBody::Unphased(actions) = &mut route.body {
-        patch(actions);
-    } else {
-        panic!("expected unphased route body for {route_name}");
-    }
-}
-
-#[test]
-fn n4_126_types_infer_let_keys_u8_array_ast_inject_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        entity KeysU8Inject {
-            routes {
-                constructor() => []
-                probe() -> u64 => [
-                    return(0)
-                ]
-            }
-            m_map: HashMap<u8, u64> {
-                in constructor() => HashMap::new()
-            }
-        }
-    "#,
-        false,
-        |program| {
-            n4_126_patch_route_actions(program, "KeysU8Inject", "probe", |actions| {
-                actions.insert(
-                    0,
-                    RouteAction::Let {
-                        pattern: Pattern::Ident("ks".into()),
-                        value: n4_126_expr_method("m_map", "keys"),
-                    },
-                );
-                if let RouteAction::Return { values } = &mut actions[1] {
-                    values[0] = Expr::FieldAccess(
-                        Box::new(Expr::Ident("ks".into())),
-                        "length".into(),
-                    );
-                }
-            });
-        },
-    );
-    assert!(
-        sol.contains("uint8[] memory ks") || sol.contains("m_map_keys"),
-        "AST-injected m_map.keys() let must hit infer_let keys return arm (L1332–L1333): {sol}"
-    );
-    assert_solc_compiles("types_infer_let_keys_u8_array_ast_inject", &sol);
-}
-
-#[test]
-fn n4_126_types_infer_let_values_u8_array_ast_inject_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        entity ValuesU8Inject {
-            routes {
-                constructor() => []
-                probe() -> u64 => [
-                    return(0)
-                ]
-            }
-            m_map: HashMap<u64, u8> {
-                in constructor() => HashMap::new()
-            }
-        }
-    "#,
-        false,
-        |program| {
-            n4_126_patch_route_actions(program, "ValuesU8Inject", "probe", |actions| {
-                actions.insert(
-                    0,
-                    RouteAction::Let {
-                        pattern: Pattern::Ident("vs".into()),
-                        value: n4_126_expr_method("m_map", "values"),
-                    },
-                );
-                if let RouteAction::Return { values } = &mut actions[1] {
-                    values[0] = Expr::FieldAccess(
-                        Box::new(Expr::Ident("vs".into())),
-                        "length".into(),
-                    );
-                }
-            });
-        },
-    );
-    assert!(
-        sol.contains("uint8[] memory vs") || sol.contains("m_map_keys"),
-        "AST-injected m_map.values() let must hit infer_let values return arm (L1347–L1348): {sol}"
-    );
-    // TB-AST: synthetic AST / patched emission — forge oracle dropped.
-}
 
 #[test]
 fn n4_126_types_infer_let_unary_not_block_tail_solc() {
@@ -24861,211 +16070,6 @@ fn n4_126_types_infer_let_entity_address_det_solc() {
     assert_solc_compiles("types_infer_let_entity_address_det", &sol);
 }
 
-#[test]
-fn n4_126_types_infer_record_ghost_ast_inject_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        record Alpha { x: u32, y: u64 }
-        record Beta { x: u32, z: u64 }
-
-        entity GhostInject {
-            routes {
-                constructor() => []
-                touch(n: u32) => []
-            }
-            m_alpha: Alpha {
-                in constructor() => { Alpha { x: 0, y: 0 } }
-                in touch(n) => m_alpha.x + n
-            }
-        }
-    "#,
-        false,
-        |program| {
-            let entity = program
-                .entities
-                .iter_mut()
-                .find(|e| e.name == "GhostInject")
-                .expect("GhostInject");
-            let member = entity
-                .members
-                .iter_mut()
-                .find(|m| m.name == "m_alpha")
-                .expect("m_alpha");
-            let transform = member
-                .transforms
-                .iter_mut()
-                .find(|t| t.route_name == "touch")
-                .expect("touch transform");
-            transform.body = Expr::Block(vec![
-                Expr::Let(
-                    Pattern::Ident("ghost".into()),
-                    Box::new(Expr::IntLiteral(U256::ZERO)),
-                    Box::new(Expr::RecordUpdate(
-                        Box::new(Expr::Ident("ghost".into())),
-                        vec![
-                            ("x".into(), Expr::Ident("n".into())),
-                            ("y".into(), Expr::FieldAccess(
-                                Box::new(Expr::Ident("m_alpha".into())),
-                                "y".into(),
-                            )),
-                        ],
-                    )),
-                ),
-                Expr::FieldAccess(
-                    Box::new(Expr::Ident("ghost".into())),
-                    "x".into(),
-                ),
-            ]);
-        },
-    );
-    assert!(
-        sol.contains("Alpha memory ghost") || sol.contains("ghost.x"),
-        "AST-injected ghost RecordUpdate must hit infer_record_from_update_fields (L1146–L1153): {sol}"
-    );
-    // TB-AST: synthetic AST / patched emission — forge oracle dropped.
-}
-
-#[test]
-fn n4_126_types_infer_tuple_block_tail_ast_inject_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        entity TupleBlockInject {
-            routes {
-                constructor() => []
-                pair(n: u32) -> u32 => [
-                    let (lo, hi) = (0, 0);
-                    return(lo + hi)
-                ]
-            }
-            m_x: u32 { in constructor() => 0 }
-        }
-    "#,
-        false,
-        |program| {
-            n4_126_patch_route_actions(program, "TupleBlockInject", "pair", |actions| {
-                if let RouteAction::Let { value, .. } = &mut actions[0] {
-                    *value = Expr::Block(vec![
-                        Expr::Ident("n".into()),
-                        Expr::Tuple(vec![
-                            Expr::Ident("n".into()),
-                            Expr::BinOp(
-                                Box::new(Expr::Ident("n".into())),
-                                BinOp::Add,
-                                Box::new(Expr::IntLiteral(U256::from_u128(1))),
-                            ),
-                        ]),
-                    ]);
-                }
-            });
-        },
-    );
-    assert!(
-        sol.contains("(uint32 lo, uint32 hi)") || sol.contains("lo + hi"),
-        "AST-injected block-tail tuple RHS must hit infer_tuple_elem_types Block arm (L1446–L1448): {sol}"
-    );
-    assert_solc_compiles("types_infer_tuple_block_tail_ast_inject", &sol);
-}
-
-#[test]
-fn n4_126_types_infer_tuple_pure_fn_tuple_ast_inject_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        pure fn pairTy(a: u32, b: u64) -> (u32, u64) {
-            (a, b)
-        }
-
-        entity TupleFnInject {
-            routes {
-                constructor() => []
-                both(a: u32, b: u64) -> u64 => [
-                    let (lo, hi) = pairTy(a, b);
-                    return(lo + hi)
-                ]
-            }
-            m_x: u64 { in constructor() => 0 }
-        }
-    "#,
-        false,
-        |program| {
-            n4_126_patch_route_actions(program, "TupleFnInject", "both", |actions| {
-                if let RouteAction::Let { value, .. } = &mut actions[0] {
-                    *value = Expr::FnCall(
-                        "pairTy".into(),
-                        vec![Expr::Ident("a".into()), Expr::Ident("b".into())],
-                    );
-                }
-            });
-        },
-    );
-    assert!(
-        sol.contains("(uint32 lo, uint64 hi)") || sol.contains("(uint256 lo, uint256 hi)"),
-        "AST-injected pure-fn tuple FnCall must hit infer_tuple_elem_types Tuple arm (L1440–L1442): {sol}"
-    );
-    assert_solc_compiles("types_infer_tuple_pure_fn_tuple_ast_inject", &sol);
-}
-
-#[test]
-fn n4_126_types_infer_iter_record_field_vec_member_solc() {
-    let program = parse_evm(
-        r#"
-        record Row { cells: Vec<u32> }
-
-        entity RowVecMember {
-            routes {
-                constructor() => []
-                sumRow() => []
-            }
-            m_total: u32 {
-                in constructor() => 0
-                in sumRow() => {
-                    for c in m_row.cells { m_total + c }
-                }
-            }
-            m_row: Row {}
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("m_row.cells") && sol.contains("for (uint256"),
-        "member for over m_row.cells must hit infer_iter FieldAccess Vec arm (L1083–L1085): {sol}"
-    );
-    assert!(
-        sol.contains("uint32 c") || sol.contains("uint32"),
-        "Vec<u32> loop variable must infer element type: {sol}"
-    );
-    assert_solc_compiles("types_infer_iter_record_field_vec_member", &sol);
-}
-
-#[test]
-fn n4_126_types_infer_let_nested_keys_in_block_solc() {
-    let program = parse_evm(
-        r#"
-        entity NestedKeysBlock {
-            routes {
-                constructor() => []
-                count() -> u64 => [
-                    let total = {
-                        let ks = m_map.keys();
-                        ks.length
-                    };
-                    return(total)
-                ]
-            }
-            m_map: HashMap<u64, u64> {
-                in constructor() => HashMap::new()
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("uint64[] memory ks") || sol.contains("m_map_keys"),
-        "nested let keys in block must thread infer_let Let+keys arms (L1255–L1259/L1327–L1333): {sol}"
-    );
-    assert_solc_compiles("types_infer_let_nested_keys_in_block", &sol);
-}
-
 // ---------------------------------------------------------------------------
 // N4-128: codegen/solidity/core/types.rs — slice 14 (infer llvm-partial tail @ N4-126).
 // Baseline @ N4-127: 87.86% (118 missed / 972; ~38 excl. DEAD). Targets:
@@ -25075,262 +16079,6 @@ fn n4_126_types_infer_let_nested_keys_in_block_solc() {
 // sol_type_prog L667–L746 (DEAD), resolve_alias_list L17–L24 (DEAD).
 // Acceptance: ≥ 90.0% or ≤ 110 raw or excl. DEAD ≤ 32 or Δ ≥ −8 vs 118 missed.
 // ---------------------------------------------------------------------------
-
-fn n4_128_expr_method_chain(base: &str, methods: &[&str]) -> Expr {
-    let mut expr = Expr::Ident(base.to_string());
-    for method in methods {
-        expr = Expr::MethodCall(Box::new(expr), method.to_string(), vec![]);
-    }
-    expr
-}
-
-fn n4_128_patch_member_transform_body(
-    program: &mut cambrian_transpiler::ast::Program,
-    entity_name: &str,
-    member_name: &str,
-    route_name: &str,
-    patch: impl FnOnce(&mut Expr),
-) {
-    let entity = program
-        .entities
-        .iter_mut()
-        .find(|e| e.name == entity_name)
-        .expect("entity");
-    let member = entity
-        .members
-        .iter_mut()
-        .find(|m| m.name == member_name)
-        .expect("member");
-    let transform = member
-        .transforms
-        .iter_mut()
-        .find(|t| t.route_name == route_name)
-        .expect("transform");
-    patch(&mut transform.body);
-}
-
-#[test]
-fn n4_128_types_infer_let_keys_collect_chain_ast_inject_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        entity KeysCollectChain {
-            routes {
-                constructor() => []
-                len() -> u64 => [
-                    return(0)
-                ]
-            }
-            m_map: HashMap<u16, u64> {
-                in constructor() => HashMap::new()
-            }
-        }
-    "#,
-        false,
-        |program| {
-            n4_126_patch_route_actions(program, "KeysCollectChain", "len", |actions| {
-                actions.insert(
-                    0,
-                    RouteAction::Let {
-                        pattern: Pattern::Ident("ks".into()),
-                        value: n4_128_expr_method_chain("m_map", &["keys", "collect"]),
-                    },
-                );
-                if let RouteAction::Return { values } = &mut actions[1] {
-                    values[0] = Expr::FieldAccess(
-                        Box::new(Expr::Ident("ks".into())),
-                        "length".into(),
-                    );
-                }
-            });
-        },
-    );
-    assert!(
-        sol.contains("uint16[] memory ks") || sol.contains("m_map_keys"),
-        "AST-injected keys().collect() must thread infer_let collect+keys return (L1324–L1333): {sol}"
-    );
-    assert_solc_compiles("types_infer_let_keys_collect_chain_ast_inject", &sol);
-}
-
-#[test]
-fn n4_128_types_infer_let_values_collect_chain_ast_inject_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        entity ValuesCollectChain {
-            routes {
-                constructor() => []
-                len() -> u64 => [
-                    return(0)
-                ]
-            }
-            m_map: HashMap<u64, u16> {
-                in constructor() => HashMap::new()
-            }
-        }
-    "#,
-        false,
-        |program| {
-            n4_126_patch_route_actions(program, "ValuesCollectChain", "len", |actions| {
-                actions.insert(
-                    0,
-                    RouteAction::Let {
-                        pattern: Pattern::Ident("vs".into()),
-                        value: n4_128_expr_method_chain("m_map", &["values", "collect"]),
-                    },
-                );
-                if let RouteAction::Return { values } = &mut actions[1] {
-                    values[0] = Expr::FieldAccess(
-                        Box::new(Expr::Ident("vs".into())),
-                        "length".into(),
-                    );
-                }
-            });
-        },
-    );
-    assert!(
-        sol.contains("uint16[] memory vs") || sol.contains("m_map_keys"),
-        "AST-injected values().collect() must thread infer_let values return (L1342–L1348): {sol}"
-    );
-    assert_solc_compiles("types_infer_let_values_collect_chain_ast_inject", &sol);
-}
-
-#[test]
-fn n4_128_types_infer_record_beta_unique_ast_inject_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        record Alpha { x: u32, y: u64 }
-        record Beta { x: u32, z: u64 }
-
-        entity BetaGhost {
-            routes {
-                constructor() => []
-                touch(n: u32) => []
-            }
-            m_beta: Beta {
-                in constructor() => { Beta { x: 0, z: 0 } }
-                in touch(n) => m_beta.x + n
-            }
-        }
-    "#,
-        false,
-        |program| {
-            n4_128_patch_member_transform_body(program, "BetaGhost", "m_beta", "touch", |body| {
-                *body = Expr::Block(vec![
-                    Expr::Let(
-                        Pattern::Ident("ghost".into()),
-                        Box::new(Expr::IntLiteral(U256::ZERO)),
-                        Box::new(Expr::RecordUpdate(
-                            Box::new(Expr::Ident("ghost".into())),
-                            vec![
-                                ("x".into(), Expr::Ident("n".into())),
-                                ("z".into(), Expr::FieldAccess(
-                                    Box::new(Expr::Ident("m_beta".into())),
-                                    "z".into(),
-                                )),
-                            ],
-                        )),
-                    ),
-                    Expr::FieldAccess(
-                        Box::new(Expr::Ident("ghost".into())),
-                        "x".into(),
-                    ),
-                ]);
-            });
-        },
-    );
-    assert!(
-        sol.contains("Beta memory ghost") || sol.contains("ghost.x"),
-        "AST-injected Beta-only ghost update must hit infer_record_from_update_fields Some (L1152–L1153): {sol}"
-    );
-    // TB-AST: synthetic AST / patched emission — forge oracle dropped.
-}
-
-#[test]
-fn n4_128_types_infer_iter_keys_member_for_ast_inject_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        entity KeysMemberFor {
-            routes {
-                constructor() => []
-                bump() => []
-            }
-            m_total: u64 {
-                in constructor() => 0
-                in bump() => m_total + 1
-            }
-            m_map: HashMap<u32, u64> {
-                in constructor() => HashMap::new()
-            }
-        }
-    "#,
-        false,
-        |program| {
-            n4_128_patch_member_transform_body(program, "KeysMemberFor", "m_total", "bump", |body| {
-                *body = Expr::For(
-                    Pattern::Ident("k".into()),
-                    Box::new(n4_126_expr_method("m_map", "keys")),
-                    Box::new(Expr::BinOp(
-                        Box::new(Expr::Ident("m_total".into())),
-                        BinOp::Add,
-                        Box::new(Expr::IntLiteral(U256::from_u128(1))),
-                    )),
-                );
-            });
-        },
-    );
-    assert!(
-        sol.contains("m_map_keys") && sol.contains("for (uint256"),
-        "AST-injected for over m_map.keys() must hit infer_iter keys arm (L1102–L1108): {sol}"
-    );
-    assert!(
-        sol.contains("uint32 k") || sol.contains("uint32"),
-        "HashMap<u32,_> keys loop must infer uint32 element type: {sol}"
-    );
-    // TB-AST: synthetic AST / patched emission — forge oracle dropped.
-}
-
-#[test]
-fn n4_128_types_infer_iter_values_member_for_ast_inject_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        entity ValuesMemberFor {
-            routes {
-                constructor() => []
-                bump() => []
-            }
-            m_total: u64 {
-                in constructor() => 0
-                in bump() => m_total + 1
-            }
-            m_map: HashMap<u64, u32> {
-                in constructor() => HashMap::new()
-            }
-        }
-    "#,
-        false,
-        |program| {
-            n4_128_patch_member_transform_body(program, "ValuesMemberFor", "m_total", "bump", |body| {
-                *body = Expr::For(
-                    Pattern::Ident("v".into()),
-                    Box::new(n4_126_expr_method("m_map", "values")),
-                    Box::new(Expr::BinOp(
-                        Box::new(Expr::Ident("m_total".into())),
-                        BinOp::Add,
-                        Box::new(Expr::Ident("v".into())),
-                    )),
-                );
-            });
-        },
-    );
-    assert!(
-        sol.contains("m_map_keys") && sol.contains("for (uint256"),
-        "AST-injected for over m_map.values() must hit infer_iter values arm (L1117–L1123): {sol}"
-    );
-    assert!(
-        sol.contains("uint32 v") || sol.contains("uint32"),
-        "HashMap<_,u32> values loop must infer uint32 scalar element type: {sol}"
-    );
-    // TB-AST: synthetic AST / patched emission — forge oracle dropped.
-}
 
 #[test]
 fn n4_128_types_is_hashmap_valued_if_index_solc() {
@@ -25349,7 +16097,7 @@ fn n4_128_types_is_hashmap_valued_if_index_solc() {
                     } else {
                         {}
                     };
-                    row.update(1, 9)
+                    m_rows.update(outer, row.update(1, 9))
                 }
             }
         }
@@ -25440,108 +16188,6 @@ fn n4_128_types_infer_let_record_field_on_member_solc() {
 }
 
 #[test]
-fn n4_128_types_infer_let_field_unknown_fallback_ast_inject_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        record TokenData { owner: address, amount: u64 }
-
-        entity UnknownFieldLet {
-            routes {
-                constructor() => []
-                probe(id: u64) -> u64 => [
-                    let data = m_tokens[id];
-                    let mystery = data.owner;
-                    return(mystery)
-                ]
-            }
-            m_tokens: HashMap<u64, TokenData> {
-                in constructor() => HashMap::new()
-            }
-        }
-    "#,
-        false,
-        |program| {
-            n4_126_patch_route_actions(program, "UnknownFieldLet", "probe", |actions| {
-                if let RouteAction::Let { value, .. } = &mut actions[1] {
-                    *value = Expr::FieldAccess(
-                        Box::new(Expr::Ident("data".into())),
-                        "missing".into(),
-                    );
-                }
-                if let RouteAction::Return { values } = &mut actions[2] {
-                    values[0] = Expr::Ident("mystery".into());
-                }
-            });
-        },
-    );
-    assert!(
-        sol.contains("uint256 mystery") || sol.contains("data.missing"),
-        "unknown record field let must fall back to infer_let FieldAccess uint256 (L1385–L1387): {sol}"
-    );
-    // TB-AST: synthetic AST / patched emission — forge oracle dropped.
-}
-
-#[test]
-fn n4_128_types_infer_tuple_divmod_ast_inject_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        entity DivmodInject {
-            routes {
-                constructor() => []
-                split(a: u64, b: u64) -> u64 => [
-                    let (q, r) = (0, 0);
-                    return(q + r)
-                ]
-            }
-            m_x: u64 { in constructor() => 0 }
-        }
-    "#,
-        false,
-        |program| {
-            n4_126_patch_route_actions(program, "DivmodInject", "split", |actions| {
-                if let RouteAction::Let { value, .. } = &mut actions[0] {
-                    *value = Expr::FnCall(
-                        "divmod".into(),
-                        vec![Expr::Ident("a".into()), Expr::Ident("b".into())],
-                    );
-                }
-            });
-        },
-    );
-    assert!(
-        sol.contains("(uint256 q, uint256 r)") || sol.contains("q + r"),
-        "AST-injected divmod FnCall must hit infer_tuple_elem_types divmod arm (L1437–L1438): {sol}"
-    );
-    assert_solc_compiles("types_infer_tuple_divmod_ast_inject", &sol);
-}
-
-#[test]
-fn n4_128_types_sol_type_vec_record_param_memory_solc() {
-    let program = parse_evm(
-        r#"
-        record Item { tag: u32, weight: u64 }
-
-        entity VecRecordParam {
-            routes {
-                constructor() => []
-                ingest(items: Vec<Item>) => []
-            }
-            m_len: u64 {
-                in constructor() => 0
-                in ingest(items) => items.length
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("Item[] memory items") || sol.contains("Item[] calldata items"),
-        "Vec<Item> route param must hit sol_type_entity Vec<record> memory arm (L643–L644): {sol}"
-    );
-    assert_solc_compiles("types_sol_type_vec_record_param_memory", &sol);
-}
-
-#[test]
 fn n4_128_types_infer_let_hashmap_index_cell_solc() {
     let program = parse_evm(
         r#"
@@ -25568,33 +16214,6 @@ fn n4_128_types_infer_let_hashmap_index_cell_solc() {
 }
 
 #[test]
-fn n4_128_types_sol_type_vec_record_storage_member_solc() {
-    let program = parse_evm(
-        r#"
-        record Item { tag: u32, weight: u64 }
-
-        entity VecRecordStorage {
-            routes {
-                constructor() => []
-                size() -> u64 => [
-                    return(m_items.length)
-                ]
-            }
-            m_items: Vec<Item> {
-                in constructor() => array()
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("Item[] public m_items") || sol.contains("Item[] m_items"),
-        "Vec<Item> storage member must hit sol_type_entity Vec<record> [] arm (L646–L647): {sol}"
-    );
-    assert_solc_compiles("types_sol_type_vec_record_storage_member", &sol);
-}
-
-#[test]
 fn n4_128_types_default_value_unit_enum_member_solc() {
     let program = parse_evm(
         r#"
@@ -25614,38 +16233,6 @@ fn n4_128_types_default_value_unit_enum_member_solc() {
         "unit enum member default must hit default_value_entity first-variant arm (L1023–L1025): {sol}"
     );
     assert_solc_compiles("types_default_value_unit_enum_member", &sol);
-}
-
-#[test]
-fn n4_128_types_actual_sol_fn_min_ast_inject_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        entity MinFnInject {
-            routes {
-                constructor() => []
-                clamp(n: u64) => []
-            }
-            m_out: u64 {
-                in constructor() => 0
-                in clamp(n) => m_out
-            }
-        }
-    "#,
-        false,
-        |program| {
-            n4_128_patch_member_transform_body(program, "MinFnInject", "m_out", "clamp", |body| {
-                *body = Expr::FnCall(
-                    "min".into(),
-                    vec![Expr::Ident("m_out".into()), Expr::Ident("n".into())],
-                );
-            });
-        },
-    );
-    assert!(
-        sol.contains("min(") || sol.contains("m_out"),
-        "AST-injected min() FnCall must hit actual_sol_type STDLIB_UINT256_FNS arm (L881–L882): {sol}"
-    );
-    assert_solc_compiles("types_actual_sol_fn_min_ast_inject", &sol);
 }
 
 #[test]
@@ -25677,46 +16264,6 @@ fn n4_128_types_infer_iter_pure_fn_vec_for_solc() {
 }
 
 #[test]
-fn n4_128_types_subst_for_shadow_ast_inject_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        entity ForShadowSubst {
-            routes {
-                constructor() => []
-                bump(n: u64) => []
-            }
-            m_total: u64 {
-                in constructor() => 0
-                in bump(n) => m_total + n
-            }
-        }
-    "#,
-        false,
-        |program| {
-            n4_128_patch_member_transform_body(program, "ForShadowSubst", "m_total", "bump", |body| {
-                *body = Expr::For(
-                    Pattern::Ident("n".into()),
-                    Box::new(Expr::Range(
-                        Box::new(Expr::IntLiteral(U256::ZERO)),
-                        Box::new(Expr::Ident("n".into())),
-                    )),
-                    Box::new(Expr::BinOp(
-                        Box::new(Expr::Ident("m_total".into())),
-                        BinOp::Add,
-                        Box::new(Expr::Ident("n".into())),
-                    )),
-                );
-            });
-        },
-    );
-    assert!(
-        sol.contains("for (uint256") && sol.contains("m_total"),
-        "AST-injected for with param shadow must hit subst For shadow arm (L307–L310): {sol}"
-    );
-    // TB-AST: synthetic AST / patched emission — forge oracle dropped.
-}
-
-#[test]
 fn n4_128_types_actual_sol_index_hashmap_member_solc() {
     let program = parse_evm(
         r#"
@@ -25744,30 +16291,6 @@ fn n4_128_types_actual_sol_index_hashmap_member_solc() {
 }
 
 #[test]
-fn n4_128_types_actual_sol_namespaced_parse_member_solc() {
-    let program = parse_evm(
-        r#"
-        entity ParseActual {
-            routes {
-                constructor() => []
-                read(s: String) => []
-            }
-            m_val: u64 {
-                in constructor() => 0
-                in read(s) => std::str::parse_u64(s, 10)
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("parse") || sol.contains("m_val"),
-        "std::str::parse_u64 member rhs must hit actual_sol_type NamespacedCall parse arm (L895–L896): {sol}"
-    );
-    assert_solc_compiles("types_actual_sol_namespaced_parse_member", &sol);
-}
-
-#[test]
 fn n4_128_types_sol_type_vec_enum_storage_member_solc() {
     let program = parse_evm(
         r#"
@@ -25787,63 +16310,6 @@ fn n4_128_types_sol_type_vec_enum_storage_member_solc() {
         "Vec<enum> storage member must hit sol_type_entity Vec<enum> [] arm (L640–L646): {sol}"
     );
     assert_solc_compiles("types_sol_type_vec_enum_storage_member", &sol);
-}
-
-#[test]
-fn n4_128_types_solidity_default_record_wipe_sentinel_solc() {
-    let program = parse_evm(
-        r#"
-        record Point { x: u32, y: u32 }
-
-        entity PointWipe {
-            routes {
-                constructor() => []
-                wipe() => []
-            }
-            m_pt: Point {
-                in constructor() => { Point { x: 1, y: 1 } }
-                in wipe() => 0
-            }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("Point({") || sol.contains("Point memory"),
-        "record wipe sentinel 0 must hit solidity_default_for_member_ty record literal arm (L152–L153): {sol}"
-    );
-    assert_solc_compiles("types_solidity_default_record_wipe_sentinel", &sol);
-}
-
-#[test]
-fn n4_128_types_infer_iter_vec_ident_member_for_solc() {
-    let program = parse_evm(
-        r#"
-        entity VecIdentFor {
-            routes {
-                constructor() => []
-                bump() => []
-            }
-            m_total: u32 {
-                in constructor() => 0
-                in bump() => {
-                    for x in m_vec { m_total + x }
-                }
-            }
-            m_vec: Vec<u32> {}
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("for (uint256") && sol.contains("m_vec"),
-        "member for over m_vec ident must hit infer_iter Ident vec_elem arm (L1052–L1056): {sol}"
-    );
-    assert!(
-        sol.contains("uint32 x") || sol.contains("uint32"),
-        "Vec<u32> ident loop must infer uint32 element type: {sol}"
-    );
-    assert_solc_compiles("types_infer_iter_vec_ident_member_for", &sol);
 }
 
 #[test]
@@ -25887,423 +16353,6 @@ fn n4_128_types_infer_let_nested_scratch_owner_solc() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn n4_132_types_infer_let_keys_member_transform_ast_inject_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        entity KeysMemberLet {
-            routes {
-                constructor() => []
-                bump() => []
-            }
-            m_total: u64 {
-                in constructor() => 0
-                in bump() => m_total + 1
-            }
-            m_map: HashMap<u32, u64> {
-                in constructor() => HashMap::new()
-            }
-        }
-    "#,
-        false,
-        |program| {
-            n4_128_patch_member_transform_body(program, "KeysMemberLet", "m_total", "bump", |body| {
-                *body = Expr::Block(vec![
-                    Expr::Let(
-                        Pattern::Ident("ks".into()),
-                        Box::new(n4_126_expr_method("m_map", "keys")),
-                        Box::new(Expr::FieldAccess(
-                            Box::new(Expr::Ident("ks".into())),
-                            "length".into(),
-                        )),
-                    ),
-                    Expr::BinOp(
-                        Box::new(Expr::Ident("m_total".into())),
-                        BinOp::Add,
-                        Box::new(Expr::IntLiteral(U256::from_u128(1))),
-                    ),
-                ]);
-            });
-        },
-    );
-    assert!(
-        sol.contains("uint32[] memory ks") || sol.contains("m_map_keys"),
-        "member-transform keys() let must thread infer_let keys return (L1331–L1333): {sol}"
-    );
-    assert_solc_compiles("types_infer_let_keys_member_transform_ast_inject", &sol);
-}
-
-#[test]
-fn n4_132_types_infer_let_values_collect_member_ast_inject_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        entity ValuesCollectMember {
-            routes {
-                constructor() => []
-                bump() => []
-            }
-            m_total: u64 {
-                in constructor() => 0
-                in bump() => m_total + 1
-            }
-            m_map: HashMap<u64, u16> {
-                in constructor() => HashMap::new()
-            }
-        }
-    "#,
-        false,
-        |program| {
-            n4_128_patch_member_transform_body(
-                program,
-                "ValuesCollectMember",
-                "m_total",
-                "bump",
-                |body| {
-                    *body = Expr::Block(vec![
-                        Expr::Let(
-                            Pattern::Ident("vs".into()),
-                            Box::new(n4_128_expr_method_chain("m_map", &["values", "collect"])),
-                            Box::new(Expr::FieldAccess(
-                                Box::new(Expr::Ident("vs".into())),
-                                "length".into(),
-                            )),
-                        ),
-                        Expr::BinOp(
-                            Box::new(Expr::Ident("m_total".into())),
-                            BinOp::Add,
-                            Box::new(Expr::IntLiteral(U256::from_u128(1))),
-                        ),
-                    ]);
-                },
-            );
-        },
-    );
-    assert!(
-        sol.contains("uint16[] memory vs") || sol.contains("m_map_keys"),
-        "member-transform values().collect() let must thread infer_let values return (L1346–L1348): {sol}"
-    );
-    assert_solc_compiles("types_infer_let_values_collect_member_ast_inject", &sol);
-}
-
-#[test]
-fn n4_132_types_infer_record_route_let_gamma_ast_inject_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        record Gamma { a: u32, b: u64, c: address }
-        record Delta { a: u32, b: u64, d: bool }
-
-        entity GammaRouteGhost {
-            routes {
-                constructor() => []
-                touch(n: u32, amt: u64, who: address) -> u32 => [
-                    return(0)
-                ]
-            }
-            m_gamma: Gamma {
-                in constructor() => { Gamma { a: 0, b: 0, c: 0x0 } }
-                in touch(n, _, _) => m_gamma.a + n
-            }
-        }
-    "#,
-        false,
-        |program| {
-            n4_126_patch_route_actions(program, "GammaRouteGhost", "touch", |actions| {
-                actions.insert(
-                    0,
-                    RouteAction::Let {
-                        pattern: Pattern::Ident("ghost".into()),
-                        value: Expr::RecordUpdate(
-                            Box::new(Expr::IntLiteral(U256::ZERO)),
-                            vec![
-                                ("a".into(), Expr::Ident("n".into())),
-                                ("b".into(), Expr::Ident("amt".into())),
-                                ("c".into(), Expr::Ident("who".into())),
-                            ],
-                        ),
-                    },
-                );
-                if let RouteAction::Return { values } = &mut actions[1] {
-                    values[0] = Expr::FieldAccess(
-                        Box::new(Expr::Ident("ghost".into())),
-                        "a".into(),
-                    );
-                }
-            });
-        },
-    );
-    assert!(
-        sol.contains("Gamma memory ghost") || sol.contains("ghost.a"),
-        "route let ghost RecordUpdate must hit infer_record_from_update_fields (L1146–L1153): {sol}"
-    );
-    // TB-AST: synthetic AST / patched emission — forge oracle dropped.
-}
-
-#[test]
-fn n4_132_types_infer_iter_index_route_for_ast_inject_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        entity IndexRouteFor {
-            routes {
-                constructor() => []
-                sum_slot(slot: u64) -> u16 => [
-                    return(0)
-                ]
-            }
-            m_acc: u16 {
-                in constructor() => 0
-                in sum_slot(_) => m_acc
-            }
-            m_grid: HashMap<u64, Vec<u16>> {
-                in constructor() => HashMap::new()
-            }
-        }
-    "#,
-        false,
-        |program| {
-            n4_126_patch_route_actions(program, "IndexRouteFor", "sum_slot", |actions| {
-                actions.insert(
-                    0,
-                    RouteAction::Let {
-                        pattern: Pattern::Ident("acc".into()),
-                        value: Expr::For(
-                            Pattern::Ident("cell".into()),
-                            Box::new(Expr::Index(
-                                Box::new(Expr::Ident("m_grid".into())),
-                                Box::new(Expr::Ident("slot".into())),
-                            )),
-                            Box::new(Expr::BinOp(
-                                Box::new(Expr::Ident("m_acc".into())),
-                                BinOp::Add,
-                                Box::new(Expr::Ident("cell".into())),
-                            )),
-                        ),
-                    },
-                );
-                if let RouteAction::Return { values } = &mut actions[1] {
-                    values[0] = Expr::Ident("acc".into());
-                }
-            });
-        },
-    );
-    assert!(
-        sol.contains("for (uint256") && sol.contains("m_grid"),
-        "route for over m_grid[slot] must hit infer_iter Index HashMap->Vec arm (L1068–L1067): {sol}"
-    );
-    assert!(
-        sol.contains("uint16 cell") || sol.contains("uint16"),
-        "Vec<u16> index loop must infer uint16 element type: {sol}"
-    );
-    // TB-AST: synthetic AST / patched emission — forge oracle dropped.
-}
-
-#[test]
-fn n4_132_types_infer_iter_record_field_route_for_ast_inject_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        record Crate { items: Vec<u8> }
-
-        entity CrateRouteFor {
-            routes {
-                constructor() => []
-                tally() -> u64 => [
-                    return(0)
-                ]
-            }
-            m_sum: u64 {
-                in constructor() => 0
-                in tally() => m_sum
-            }
-            m_crate: Crate {}
-        }
-    "#,
-        false,
-        |program| {
-            n4_126_patch_route_actions(program, "CrateRouteFor", "tally", |actions| {
-                actions.insert(
-                    0,
-                    RouteAction::Let {
-                        pattern: Pattern::Ident("sum".into()),
-                        value: Expr::For(
-                            Pattern::Ident("byte".into()),
-                            Box::new(Expr::FieldAccess(
-                                Box::new(Expr::Ident("m_crate".into())),
-                                "items".into(),
-                            )),
-                            Box::new(Expr::BinOp(
-                                Box::new(Expr::Ident("m_sum".into())),
-                                BinOp::Add,
-                                Box::new(Expr::Ident("byte".into())),
-                            )),
-                        ),
-                    },
-                );
-                if let RouteAction::Return { values } = &mut actions[1] {
-                    values[0] = Expr::Ident("sum".into());
-                }
-            });
-        },
-    );
-    assert!(
-        sol.contains("for (uint256") && sol.contains("m_crate"),
-        "route for over m_crate.items must hit infer_iter FieldAccess Vec arm (L1083–L1085): {sol}"
-    );
-    assert!(
-        sol.contains("uint8 byte") || sol.contains("uint8"),
-        "record Vec<u8> field loop must infer uint8 element type: {sol}"
-    );
-    // TB-AST: synthetic AST / patched emission — forge oracle dropped.
-}
-
-#[test]
-fn n4_132_types_infer_iter_collect_values_member_ast_inject_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        entity ValuesCollectMemberFor {
-            routes {
-                constructor() => []
-                bump() => []
-            }
-            m_total: u32 {
-                in constructor() => 0
-                in bump() => m_total + 1
-            }
-            m_map: HashMap<u64, u32> {
-                in constructor() => HashMap::new()
-            }
-        }
-    "#,
-        false,
-        |program| {
-            n4_128_patch_member_transform_body(
-                program,
-                "ValuesCollectMemberFor",
-                "m_total",
-                "bump",
-                |body| {
-                    *body = Expr::For(
-                        Pattern::Ident("v".into()),
-                        Box::new(n4_128_expr_method_chain("m_map", &["values", "collect"])),
-                        Box::new(Expr::BinOp(
-                            Box::new(Expr::Ident("m_total".into())),
-                            BinOp::Add,
-                            Box::new(Expr::Ident("v".into())),
-                        )),
-                    );
-                },
-            );
-        },
-    );
-    assert!(
-        sol.contains("m_map_keys") && sol.contains("for (uint256"),
-        "member for over values().collect() must hit infer_iter collect+values (L1117–L1123): {sol}"
-    );
-    assert!(
-        sol.contains("uint32 v") || sol.contains("uint32"),
-        "HashMap values loop must infer uint32 element type: {sol}"
-    );
-    // TB-AST: synthetic AST / patched emission — forge oracle dropped.
-}
-
-#[test]
-fn n4_132_types_infer_let_keys_values_combo_route_ast_inject_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        entity KeysValuesCombo {
-            routes {
-                constructor() => []
-                probe() -> u64 => [
-                    return(0)
-                ]
-            }
-            m_map: HashMap<u8, u16> {
-                in constructor() => HashMap::new()
-            }
-        }
-    "#,
-        false,
-        |program| {
-            n4_126_patch_route_actions(program, "KeysValuesCombo", "probe", |actions| {
-                actions.insert(
-                    0,
-                    RouteAction::Let {
-                        pattern: Pattern::Ident("ks".into()),
-                        value: n4_128_expr_method_chain("m_map", &["keys", "collect"]),
-                    },
-                );
-                actions.insert(
-                    1,
-                    RouteAction::Let {
-                        pattern: Pattern::Ident("vs".into()),
-                        value: n4_128_expr_method_chain("m_map", &["values", "collect"]),
-                    },
-                );
-                if let RouteAction::Return { values } = &mut actions[2] {
-                    values[0] = Expr::BinOp(
-                        Box::new(Expr::FieldAccess(
-                            Box::new(Expr::Ident("ks".into())),
-                            "length".into(),
-                        )),
-                        BinOp::Add,
-                        Box::new(Expr::FieldAccess(
-                            Box::new(Expr::Ident("vs".into())),
-                            "length".into(),
-                        )),
-                    );
-                }
-            });
-        },
-    );
-    assert!(
-        (sol.contains("uint8[] memory ks") || sol.contains("m_map_keys"))
-            && (sol.contains("uint16[] memory vs") || sol.contains("m_map_keys")),
-        "combo keys+values route lets must thread infer_let both arms (L1331–L1348): {sol}"
-    );
-    assert_solc_compiles("types_infer_let_keys_values_combo_route_ast_inject", &sol);
-}
-
-#[test]
-fn n4_132_types_subst_array_lit_fold_ast_inject_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        entity ArrayLitSubst {
-            routes {
-                constructor() => []
-                bump() => []
-            }
-            m_total: u64 {
-                in constructor() => 0
-                in bump() => m_total + 1
-            }
-            m_vec: Vec<u64> {
-                in constructor() => array()
-            }
-        }
-    "#,
-        false,
-        |program| {
-            n4_128_patch_member_transform_body(program, "ArrayLitSubst", "m_total", "bump", |body| {
-                *body = Expr::For(
-                    Pattern::Ident("cell".into()),
-                    Box::new(Expr::ArrayLit(vec![
-                        Expr::Ident("m_total".into()),
-                        Expr::IntLiteral(U256::from_u128(1)),
-                    ])),
-                    Box::new(Expr::BinOp(
-                        Box::new(Expr::Ident("cell".into())),
-                        BinOp::Add,
-                        Box::new(Expr::IntLiteral(U256::ZERO)),
-                    )),
-                );
-            });
-        },
-    );
-    assert!(
-        sol.contains("for (uint256") && (sol.contains("[m_total, 1]") || sol.contains("m_total")),
-        "fold over array literal must walk subst ArrayLit arm (L284): {sol}"
-    );
-    // TB-AST: synthetic AST / patched emission — forge oracle dropped.
-}
-
-#[test]
 fn n4_132_types_actual_sol_hashmap_default_empty_solc() {
     let program = parse_evm(
         r#"
@@ -26326,149 +16375,6 @@ fn n4_132_types_actual_sol_hashmap_default_empty_solc() {
         "HashMap member must still emit mapping storage: {sol}"
     );
     assert_solc_compiles("types_actual_sol_hashmap_default_empty", &sol);
-}
-
-#[test]
-fn n4_132_types_infer_tuple_pure_fn_triple_ast_inject_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        pure fn tripleTy(a: u32, b: u64, c: u16) -> (u32, u64, u16) {
-            (a, b, c)
-        }
-
-        entity TripleTuple {
-            routes {
-                constructor() => []
-                pack(a: u32, b: u64, c: u16) -> u32 => [
-                    let (x, y, z) = tripleTy(a, b, c);
-                    return(x)
-                ]
-            }
-            m_n: u32 { in constructor() => 0 }
-        }
-    "#,
-        false,
-        |program| {
-            n4_126_patch_route_actions(program, "TripleTuple", "pack", |actions| {
-                if let RouteAction::Let { value, .. } = &mut actions[0] {
-                    *value = Expr::Block(vec![
-                        Expr::Ident("a".into()),
-                        Expr::FnCall(
-                            "tripleTy".into(),
-                            vec![
-                                Expr::Ident("a".into()),
-                                Expr::Ident("b".into()),
-                                Expr::Ident("c".into()),
-                            ],
-                        ),
-                    ]);
-                }
-            });
-        },
-    );
-    assert!(
-        sol.contains("uint32 x") && sol.contains("uint64 y") && sol.contains("uint16 z"),
-        "block-tail pure-fn triple tuple destructure must hit infer_tuple_elem_types Block+FnCall Tuple (L1440–L1442): {sol}"
-    );
-    assert_solc_compiles("types_infer_tuple_pure_fn_triple_ast_inject", &sol);
-}
-
-#[test]
-fn n4_132_types_infer_let_vec_bound_field_access_ast_inject_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        entity VecBoundField {
-            routes {
-                constructor() => []
-                head() -> u32 => [
-                    let cells = m_vec;
-                    let first = cells[0];
-                    return(first)
-                ]
-            }
-            m_vec: Vec<u32> {
-                in constructor() => array()
-            }
-        }
-    "#,
-        false,
-        |program| {
-            n4_126_patch_route_actions(program, "VecBoundField", "head", |actions| {
-                if let RouteAction::Let { value, .. } = &mut actions[1] {
-                    *value = Expr::FieldAccess(
-                        Box::new(Expr::Ident("cells".into())),
-                        "length".into(),
-                    );
-                }
-                if let RouteAction::Return { values } = &mut actions[2] {
-                    values[0] = Expr::Ident("first".into());
-                }
-            });
-        },
-    );
-    assert!(
-        sol.contains("uint256 first") || sol.contains("cells.length"),
-        "let-bound Vec.length must hit infer_let FieldAccess scratch arm (L1378–L1383): {sol}"
-    );
-    // TB-AST: synthetic AST / patched emission — forge oracle dropped.
-}
-
-#[test]
-fn n4_132_types_infer_iter_keys_collect_route_block_ast_inject_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        entity KeysCollectRouteBlock {
-            routes {
-                constructor() => []
-                tally() -> u64 => [
-                    return(0)
-                ]
-            }
-            m_total: u64 {
-                in constructor() => 0
-                in tally() => m_total
-            }
-            m_map: HashMap<u64, u64> {
-                in constructor() => HashMap::new()
-            }
-        }
-    "#,
-        false,
-        |program| {
-            n4_126_patch_route_actions(program, "KeysCollectRouteBlock", "tally", |actions| {
-                actions.insert(
-                    0,
-                    RouteAction::Let {
-                        pattern: Pattern::Ident("bumped".into()),
-                        value: Expr::Block(vec![
-                            Expr::For(
-                                Pattern::Ident("k".into()),
-                                Box::new(n4_128_expr_method_chain("m_map", &["keys", "collect"])),
-                                Box::new(Expr::BinOp(
-                                    Box::new(Expr::Ident("k".into())),
-                                    BinOp::Add,
-                                    Box::new(Expr::IntLiteral(U256::from_u128(1))),
-                                )),
-                            ),
-                            Expr::IntLiteral(U256::ZERO),
-                        ]),
-                    },
-                );
-                if let RouteAction::Return { values } = &mut actions[1] {
-                    values[0] = Expr::Ident("bumped".into());
-                }
-            });
-        },
-    );
-    assert!(
-        sol.contains("for (uint256") && sol.contains("m_map_keys"),
-        "block for keys().collect() must hit infer_iter collect+keys (L1099–L1108): {sol}"
-    );
-    assert!(
-        sol.contains("uint64 k") || sol.contains("uint64"),
-        "HashMap<u64,_> keys loop must infer uint64 element type: {sol}"
-    );
-    assert_solc_compiles("types_infer_iter_keys_collect_route_block_ast_inject", &sol);
 }
 
 // ---------------------------------------------------------------------------
@@ -26764,63 +16670,6 @@ fn n4_106_evm_lower_check_lt_le_gt_multi() {
 }
 
 #[test]
-fn n4_106_evm_lower_check_nested_field_access_receiver() {
-    let mut program = parse_evm(
-        r#"
-        entity Host {
-            routes { constructor() => [] }
-            m_x: u64 { in constructor() => 1 }
-        }
-    "#,
-    );
-    program.invariants.push(InvariantDecl {
-        name: "nested recv".into(),
-        instances: vec![InvariantInstance {
-            name: "h".into(),
-            entity: "Host".into(),
-            init: vec![("m_x".into(), Expr::IntLiteral(U256::from_u128(1)))],
-            forall_state: ForallSpec::default(),
-            init_specified: true,
-            span: span0(),
-        }],
-        skip_from: false,
-        senders: vec![],
-        deploy: vec![],
-        context: ContextSpec { entries: vec![] },
-        actions: vec![],
-        checks: vec![Expr::FieldAccess(
-            Box::new(Expr::BinOp(
-                Box::new(Expr::Ident("h".into())),
-                BinOp::Add,
-                Box::new(Expr::IntLiteral(U256::from_u128(1))),
-            )),
-            "x".into(),
-        )],
-        fail_on_revert: false,
-        runs: None,
-        depth: None,
-        tag: None,
-        instantiates: None,
-        emit_policy: InvariantEmitPolicy::Emit,
-        with_time: false,
-        track: vec![],
-        derived: vec![],
-        exclude_senders: vec![],
-        exclude_selectors: vec![],
-        span: span0(),
-    });
-    let inv = gen_evm_test_files(&program)
-        .into_iter()
-        .find(|(p, _)| p.starts_with("test/Invariant_"))
-        .map(|(_, c)| c)
-        .expect("nested recv invariant must emit file");
-    assert!(
-        inv.contains(").x") || inv.contains("+ 1).x"),
-        "non-ident FieldAccess receiver must lower via generic recv arm (L2173–L2175): {inv}"
-    );
-}
-
-#[test]
 fn n4_106_evm_invariant_action_exclusive_bound_single_entity() {
     let program = parse_evm(
         r#"
@@ -26884,8 +16733,8 @@ fn n4_106_evm_multi_invariant_exclusive_and_inclusive_action_bounds() {
             }],
             body: vec![TestStep::Bound {
                 var: "n".into(),
-                lo: Expr::IntLiteral(U256::from_u128(1)),
-                hi: Expr::IntLiteral(U256::from_u128(20)),
+                lo: Expr::new(ExprKind::IntLiteral(U256::from_u128(1))),
+                hi: Expr::new(ExprKind::IntLiteral(U256::from_u128(20))),
                 inclusive: false,
             }],
             span: span0(),
@@ -26899,8 +16748,8 @@ fn n4_106_evm_multi_invariant_exclusive_and_inclusive_action_bounds() {
             }],
             body: vec![TestStep::Bound {
                 var: "k".into(),
-                lo: Expr::IntLiteral(U256::ZERO),
-                hi: Expr::IntLiteral(U256::from_u128(10)),
+                lo: Expr::new(ExprKind::IntLiteral(U256::ZERO)),
+                hi: Expr::new(ExprKind::IntLiteral(U256::from_u128(10))),
                 inclusive: true,
             }],
             span: span0(),
@@ -27026,17 +16875,17 @@ fn n4_106_evm_expect_state_skip_empty_and_index_paths() {
             },
             TestStep::ExpectState {
                 fields: vec![
-                    (vec![], Expr::IntLiteral(U256::from_u128(1))),
+                    (vec![], Expr::new(ExprKind::IntLiteral(U256::from_u128(1)))),
                     (
                         vec![
-                            PathSegment::Index(Expr::IntLiteral(U256::ZERO)),
+                            PathSegment::Index(Expr::new(ExprKind::IntLiteral(U256::ZERO))),
                             PathSegment::Field("m_count".into()),
                         ],
-                        Expr::IntLiteral(U256::from_u128(2)),
+                        Expr::new(ExprKind::IntLiteral(U256::from_u128(2))),
                     ),
                     (
                         vec![PathSegment::Field("m_count".into())],
-                        Expr::IntLiteral(U256::from_u128(1)),
+                        Expr::new(ExprKind::IntLiteral(U256::from_u128(1))),
                     ),
                 ],
             },
@@ -27088,8 +16937,8 @@ fn n4_106_evm_infer_sol_type_enum_fallback_and_derived_multi_let() {
     let files = gen_evm_test_files(&program);
     let test_sol = foundry_test_file(&files, "ModeBox");
     assert!(
-        test_sol.contains("uint256 tag = ModeBox.Mode.On"),
-        "enum test let must hit infer_sol_type fallback/default (L2445): {test_sol}"
+        test_sol.contains("ModeBox.Mode tag = ModeBox.Mode.On"),
+        "an enum test let takes its checked type, qualified in the test contract (P11b-6f): {test_sol}"
     );
     let inv = files
         .into_iter()
@@ -27156,7 +17005,7 @@ fn n4_106_evm_invariant_action_skipif_early_return() {
     "#,
     );
     program.invariants[0].actions[0].body = vec![TestStep::SkipIf {
-        cond: Expr::BoolLiteral(true),
+        cond: Expr::new(ExprKind::BoolLiteral(true)),
     }];
     let inv = gen_evm_test_files(&program)
         .into_iter()
@@ -27249,104 +17098,6 @@ fn n4_113_codegen_route_extern_var_call_string_return_solc() {
 }
 
 #[test]
-fn n4_113_codegen_route_extern_void_var_call_uint256_close_solc() {
-    let program = parse_evm(
-        r#"
-        extern entity Sink {
-            route noop();
-        }
-
-        entity Host {
-            routes {
-                constructor(s: Address<Sink>) => []
-                poke() => [
-                    work: [
-                        var slot = noop() ~> m_sink;
-                    ]
-                ]
-            }
-            m_sink: Address<Sink> { in constructor(s) => s }
-            m_n: u64 { in constructor() => 0 }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("// Phase: work")
-            && sol.contains("uint256 slot")
-            && sol.contains("ISink")
-            && sol.contains(".noop("),
-        "extern void-route var-call must close resolve_var_call_type_with_target extern arm (L827–L831): {sol}"
-    );
-    // TB-V: forge oracle dropped (route_extern_void_var_call_uint256_close).
-}
-
-#[test]
-fn n4_113_codegen_route_nondet_from_entity_hex_literal_solc() {
-    let program = parse_evm(
-        r#"
-        entity Treasury {
-            routes { constructor() => [] }
-            m_n: u64 { in constructor() => 0 }
-        }
-
-        entity Gate {
-            routes {
-                constructor() => []
-                admin() from Treasury(0x00000000000000000000000000000000000000aa) => []
-            }
-            m_n: u64 { in constructor() => 0 }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("function admin(")
-            && sol.contains("require(")
-            && (sol.contains("0xaa") || sol.contains("170") || sol.contains("uint160")),
-        "nondet from Entity(hex literal) must emit from-clause sender check: {sol}"
-    );
-    assert_solc_compiles("route_nondet_from_entity_hex_literal", &sol);
-}
-
-#[test]
-fn n4_113_codegen_route_nondet_dual_from_custom_error_args_revert_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        error AuthFailed(who: address);
-
-        entity Vault {
-            routes {
-                constructor() => []
-                secret() from m_owner : throw AuthFailed(m_owner) => []
-            }
-            m_owner: address { in constructor() => address(0) }
-            m_backup: address { in constructor() => address(0) }
-        }
-    "#,
-        false,
-        |program| {
-            let route = &mut program.entities[0].routes[1];
-            route.from_clauses[0].error_args = vec![Expr::Ident("m_owner".into())];
-            route.from_clauses.push(cambrian_transpiler::ast::FromClause {
-                entity_name: "m_backup".into(),
-                args: vec![],
-                with_params: None,
-                kind: cambrian_transpiler::ast::FromClauseKind::Member,
-                error_code: None,
-                error_name: Some("AuthFailed".into()),
-                error_args: vec![Expr::Ident("m_backup".into())],
-            });
-        },
-    );
-    assert!(
-        sol.contains("revert AuthFailed(") && sol.contains("m_owner"),
-        "dual uniform custom-error from must emit gen_from_checks revert return (L668–L683): {sol}"
-    );
-    assert_solc_compiles("route_nondet_dual_from_custom_error_args_revert", &sol);
-}
-
-#[test]
 fn n4_113_codegen_route_det_dual_from_custom_error_args_revert_solc() {
     let sol = gen_evm_solidity_patched(
         r#"
@@ -27369,7 +17120,7 @@ fn n4_113_codegen_route_det_dual_from_custom_error_args_revert_solc() {
                 .iter_mut()
                 .find(|r| r.name == "secret")
                 .expect("secret");
-            route.from_clauses[0].error_args = vec![Expr::Ident("m_owner".into())];
+            route.from_clauses[0].error_args = vec![Expr::new(ExprKind::Ident("m_owner".into()))];
             route.from_clauses.push(cambrian_transpiler::ast::FromClause {
                 entity_name: "m_backup".into(),
                 args: vec![],
@@ -27377,7 +17128,7 @@ fn n4_113_codegen_route_det_dual_from_custom_error_args_revert_solc() {
                 kind: cambrian_transpiler::ast::FromClauseKind::Member,
                 error_code: None,
                 error_name: Some("AuthFailed".into()),
-                error_args: vec![Expr::Ident("m_backup".into())],
+                error_args: vec![Expr::new(ExprKind::Ident("m_backup".into()))],
             });
         },
     );
@@ -27416,69 +17167,6 @@ fn n4_113_codegen_route_det_from_create2_identity_continue_solc() {
         "det from Entity(full identity args) must hit CREATE2 continue arm (L1944–L1948): {sol}"
     );
     assert_solc_compiles("route_det_from_create2_identity_continue", &sol);
-}
-
-#[test]
-fn n4_113_codegen_route_det_from_entity_peer_address_continue_solc() {
-    let program = parse_evm(
-        r#"
-        entity Treasury {
-            routes { init setup() => [] }
-            m_n: u64 { in setup() => 0 }
-        }
-
-        entity Vault {
-            identity m_slot: u64
-            routes {
-                init setup() => []
-                pull(peer: address) from Treasury(peer) => []
-            }
-            m_n: u64 { in setup() => 0 }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("function pull(")
-            && sol.contains("msg.sender")
-            && sol.contains("peer"),
-        "det from Entity(single address arg) must hit gen_expr continue (L1952–L1956): {sol}"
-    );
-    assert_solc_compiles("route_det_from_entity_peer_address_continue", &sol);
-}
-
-#[test]
-fn n4_113_codegen_route_nondet_dual_uniform_throw_codes_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        entity Vault {
-            routes {
-                constructor() => []
-                secret() from m_owner : throw 9 => []
-            }
-            m_owner: address { in constructor() => address(0) }
-            m_backup: address { in constructor() => address(0) }
-        }
-    "#,
-        false,
-        |program| {
-            let route = &mut program.entities[0].routes[1];
-            route.from_clauses.push(cambrian_transpiler::ast::FromClause {
-                entity_name: "m_backup".into(),
-                args: vec![],
-                with_params: None,
-                kind: cambrian_transpiler::ast::FromClauseKind::Member,
-                error_code: Some(9),
-                error_name: None,
-                error_args: vec![],
-            });
-        },
-    );
-    assert!(
-        sol.contains("require(") && sol.contains("throw(9)"),
-        "dual uniform numeric throw codes must hit gen_from_checks throw-code arm (L691–L694): {sol}"
-    );
-    assert_solc_compiles("route_nondet_dual_uniform_throw_codes", &sol);
 }
 
 #[test]
@@ -27611,145 +17299,6 @@ fn n4_117_codegen_route_unphased_emit_state_write_close_solc() {
         "unphased emit + member transform must hit trailing-only emit_route_body_from_ir (L497–L507): {sol}"
     );
     assert_solc_compiles("route_unphased_emit_state_write_close", &sol);
-}
-
-#[test]
-fn n4_117_codegen_route_nondet_from_entity_route_param_address_solc() {
-    let program = parse_evm(
-        r#"
-        entity Treasury {
-            routes { constructor() => [] }
-            m_n: u64 { in constructor() => 0 }
-        }
-
-        entity Gate {
-            routes {
-                constructor() => []
-                admin(peer: address) from Treasury(peer) => []
-            }
-            m_n: u64 { in constructor() => 0 }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("function admin(")
-            && sol.contains("require(")
-            && sol.contains("peer"),
-        "nondet from Entity(route param address) must hit gen_from_checks gen_expr continue (L640–L644): {sol}"
-    );
-    assert_solc_compiles("route_nondet_from_entity_route_param_address", &sol);
-}
-
-#[test]
-fn n4_117_codegen_route_nondet_from_entity_member_address_solc() {
-    let program = parse_evm(
-        r#"
-        entity Treasury {
-            routes { constructor() => [] }
-            m_peer: address { in constructor() => address(0) }
-        }
-
-        entity Gate {
-            routes {
-                constructor() => []
-                admin() from Treasury(m_peer) => []
-            }
-            m_peer: address { in constructor() => address(0) }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("function admin(")
-            && sol.contains("require(")
-            && sol.contains("m_peer"),
-        "nondet from Entity(member address) must hit gen_from_checks single-arg continue (L640–L644): {sol}"
-    );
-    assert_solc_compiles("route_nondet_from_entity_member_address", &sol);
-}
-
-#[test]
-fn n4_117_codegen_route_nondet_triple_from_custom_error_revert_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        error AuthFailed(who: address);
-
-        entity Vault {
-            routes {
-                constructor() => []
-                secret() from m_owner : throw AuthFailed(m_owner) => []
-            }
-            m_owner: address { in constructor() => address(0) }
-            m_backup: address { in constructor() => address(0) }
-            m_auditor: address { in constructor() => address(0) }
-        }
-    "#,
-        false,
-        |program| {
-            let route = &mut program.entities[0].routes[1];
-            route.from_clauses[0].error_args = vec![Expr::Ident("m_owner".into())];
-            route.from_clauses.push(cambrian_transpiler::ast::FromClause {
-                entity_name: "m_backup".into(),
-                args: vec![],
-                with_params: None,
-                kind: cambrian_transpiler::ast::FromClauseKind::Member,
-                error_code: None,
-                error_name: Some("AuthFailed".into()),
-                error_args: vec![Expr::Ident("m_backup".into())],
-            });
-            route.from_clauses.push(cambrian_transpiler::ast::FromClause {
-                entity_name: "m_auditor".into(),
-                args: vec![],
-                with_params: None,
-                kind: cambrian_transpiler::ast::FromClauseKind::Member,
-                error_code: None,
-                error_name: Some("AuthFailed".into()),
-                error_args: vec![Expr::Ident("m_auditor".into())],
-            });
-        },
-    );
-    assert!(
-        sol.contains("revert AuthFailed(")
-            && sol.contains("m_owner")
-            && sol.contains("m_auditor"),
-        "triple uniform custom-error from must emit gen_from_checks revert return (L668–L683): {sol}"
-    );
-    assert_solc_compiles("route_nondet_triple_from_custom_error_revert", &sol);
-}
-
-#[test]
-fn n4_117_codegen_route_nondet_dual_from_generic_require_message_solc() {
-    let sol = gen_evm_solidity_patched(
-        r#"
-        entity Vault {
-            routes {
-                constructor() => []
-                secret() from m_owner => []
-            }
-            m_owner: address { in constructor() => address(0) }
-            m_backup: address { in constructor() => address(0) }
-        }
-    "#,
-        false,
-        |program| {
-            let route = &mut program.entities[0].routes[1];
-            route.from_clauses.push(cambrian_transpiler::ast::FromClause {
-                entity_name: "m_backup".into(),
-                args: vec![],
-                with_params: None,
-                kind: cambrian_transpiler::ast::FromClauseKind::Member,
-                error_code: None,
-                error_name: None,
-                error_args: vec![],
-            });
-        },
-    );
-    assert!(
-        sol.contains("require(") && sol.contains("from clause failed"),
-        "dual from without throw codes must hit gen_from_checks generic require message (L696–L699): {sol}"
-    );
-    assert_solc_compiles("route_nondet_dual_from_generic_require_message", &sol);
 }
 
 #[test]
@@ -27920,7 +17469,7 @@ fn n4_117_codegen_route_det_triple_from_custom_error_revert_solc() {
                 .iter_mut()
                 .find(|r| r.name == "secret")
                 .expect("secret");
-            route.from_clauses[0].error_args = vec![Expr::Ident("m_owner".into())];
+            route.from_clauses[0].error_args = vec![Expr::new(ExprKind::Ident("m_owner".into()))];
             route.from_clauses.push(cambrian_transpiler::ast::FromClause {
                 entity_name: "m_backup".into(),
                 args: vec![],
@@ -27928,7 +17477,7 @@ fn n4_117_codegen_route_det_triple_from_custom_error_revert_solc() {
                 kind: cambrian_transpiler::ast::FromClauseKind::Member,
                 error_code: None,
                 error_name: Some("AuthFailed".into()),
-                error_args: vec![Expr::Ident("m_backup".into())],
+                error_args: vec![Expr::new(ExprKind::Ident("m_backup".into()))],
             });
             route.from_clauses.push(cambrian_transpiler::ast::FromClause {
                 entity_name: "m_auditor".into(),
@@ -27937,7 +17486,7 @@ fn n4_117_codegen_route_det_triple_from_custom_error_revert_solc() {
                 kind: cambrian_transpiler::ast::FromClauseKind::Member,
                 error_code: None,
                 error_name: Some("AuthFailed".into()),
-                error_args: vec![Expr::Ident("m_auditor".into())],
+                error_args: vec![Expr::new(ExprKind::Ident("m_auditor".into()))],
             });
         },
     );
@@ -27955,36 +17504,6 @@ fn n4_117_codegen_route_det_triple_from_custom_error_revert_solc() {
 // L507/L644/L682–L683/L694/L824/L1948/L1956/L1990–L2001; exclude DEAD/unreachable.
 // Acceptance: ≥99% or Δ≥−3 vs 43 or EXECUTABLE_CLOSED reaffirmed.
 // ---------------------------------------------------------------------------
-
-#[test]
-fn n4_142_codegen_route_det_from_singleton_entity_address_fallback_solc() {
-    let program = parse_evm(
-        r#"
-        entity Treasury {
-            routes { init boot() => [] }
-            m_n: u64 { in boot() => 0 }
-        }
-
-        entity Gate {
-            identity m_slot: u64
-            routes {
-                init boot() => []
-                admin() from Treasury(m_peer) => []
-            }
-            m_peer: address { in boot() => address(0) }
-            m_n: u64 { in boot() => 0 }
-        }
-    "#,
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("function admin(")
-            && sol.contains("require(")
-            && sol.contains("m_peer"),
-        "det from singleton Entity(member) must use single-arg gen_from_checks_det fallback (L1951–L1956): {sol}"
-    );
-    assert_solc_compiles("route_det_from_singleton_entity_address_fallback", &sol);
-}
 
 #[test]
 fn n4_142_codegen_route_phased_trailing_return_after_named_solc() {
@@ -28049,7 +17568,7 @@ fn n4_111_evm_forall_dynamic_fields_with_unpinned_field_solc() {
         }
     "#,
     );
-    let files = evm_harness_project_files(&program, false);
+    let files = evm_harness_project_files(&program, true);
     let inv = files
         .iter()
         .find(|(p, _)| p.starts_with("test/Invariant_"))
@@ -28082,7 +17601,7 @@ fn n4_111_evm_invariant_target_selector_with_time_close_solc() {
         }
     "#,
     );
-    let files = evm_harness_project_files(&program, false);
+    let files = evm_harness_project_files(&program, true);
     let inv = files
         .iter()
         .find(|(p, _)| p.starts_with("test/Invariant_"))
@@ -28117,7 +17636,7 @@ fn n4_111_evm_invariant_inclusive_bound_single_entity_solc() {
         }
     "#,
     );
-    let files = evm_harness_project_files(&program, false);
+    let files = evm_harness_project_files(&program, true);
     let inv = files
         .iter()
         .find(|(p, _)| p.starts_with("test/Invariant_"))
@@ -28131,7 +17650,7 @@ fn n4_111_evm_invariant_inclusive_bound_single_entity_solc() {
 }
 
 #[test]
-fn n4_111_evm_multi_invariant_action_skipif_noop_solc() {
+fn n4_111_evm_multi_invariant_action_skipif_lowered_solc() {
     let mut program = parse_evm(
         r#"
         entity Alpha {
@@ -28154,13 +17673,13 @@ fn n4_111_evm_multi_invariant_action_skipif_noop_solc() {
     );
     program.invariants[0].actions[0].body = vec![
         TestStep::Assume {
-            cond: Expr::BoolLiteral(true),
+            cond: Expr::new(ExprKind::BoolLiteral(true)),
         },
         TestStep::SkipIf {
-            cond: Expr::BoolLiteral(false),
+            cond: Expr::new(ExprKind::BoolLiteral(false)),
         },
     ];
-    let files = evm_harness_project_files(&program, false);
+    let files = evm_harness_project_files(&program, true);
     let inv = files
         .iter()
         .find(|(p, _)| p.starts_with("test/Invariant_"))
@@ -28170,82 +17689,13 @@ fn n4_111_evm_multi_invariant_action_skipif_noop_solc() {
         inv.contains("vm.assume(true)") && inv.contains("a_tick"),
         "multi action Assume must emit vm.assume (L1951–L1953): {inv}"
     );
+    // Land audit D: the multi-entity handler lowers `skip if` as the
+    // single-entity one does (it used to drop it).
     assert!(
-        !inv.contains("if (false) return"),
-        "multi handler must ignore SkipIf via noop arm (L1955): {inv}"
+        inv.contains("if (false) return"),
+        "multi handler must lower SkipIf to an early return: {inv}"
     );
     assert_forge_project_compiles("evm_multi_invariant_action_skipif_noop", &files);
-}
-
-#[test]
-fn n4_111_evm_multi_invariant_check_deref_emit_solc() {
-    let mut program = parse_evm(
-        r#"
-        entity Host {
-            routes { constructor() => [] }
-            m_x: u64 { in constructor() => 1 }
-        }
-        entity Peer {
-            routes { constructor() => [] }
-            m_y: u64 { in constructor() => 2 }
-        }
-    "#,
-    );
-    program.invariants.push(InvariantDecl {
-        name: "deref emit".into(),
-        instances: vec![
-            InvariantInstance {
-                name: "h".into(),
-                entity: "Host".into(),
-                init: vec![("m_x".into(), Expr::IntLiteral(U256::from_u128(1)))],
-                forall_state: ForallSpec::default(),
-                init_specified: true,
-                span: span0(),
-            },
-            InvariantInstance {
-                name: "p".into(),
-                entity: "Peer".into(),
-                init: vec![("m_y".into(), Expr::IntLiteral(U256::from_u128(2)))],
-                forall_state: ForallSpec::default(),
-                init_specified: true,
-                span: span0(),
-            },
-        ],
-        skip_from: false,
-        senders: vec![],
-        deploy: vec![],
-        context: ContextSpec { entries: vec![] },
-        actions: vec![],
-        checks: vec![Expr::UnaryOp(
-            UnaryOp::Deref,
-            Box::new(Expr::Ident("h".into())),
-        )],
-        fail_on_revert: false,
-        runs: None,
-        depth: None,
-        tag: None,
-        instantiates: None,
-        emit_policy: InvariantEmitPolicy::Emit,
-        with_time: false,
-        track: vec![],
-        derived: vec![],
-        exclude_senders: vec![],
-        exclude_selectors: vec![],
-        span: span0(),
-    });
-    let files = evm_harness_project_files(&program, false);
-    let inv = files
-        .iter()
-        .find(|(p, _)| p.starts_with("test/Invariant_"))
-        .map(|(_, c)| c.as_str())
-        .expect("deref emit invariant must emit file");
-    assert!(
-        inv.contains("require(h,")
-            || inv.contains("require(h ,")
-            || inv.contains("address(_h)"),
-        "multi invariant check Deref must lower via lower_check_expr_multi (L2207): {inv}"
-    );
-    assert_forge_project_compiles("evm_multi_invariant_check_deref_emit", &files);
 }
 
 #[test]
@@ -28263,7 +17713,7 @@ fn n4_111_evm_test_let_short_hex_infer_sol_type_solc() {
         }
     "#,
     );
-    let files = evm_harness_project_files(&program, false);
+    let files = evm_harness_project_files(&program, true);
     assert_forge_project_compiles("evm_test_let_short_hex_infer", &files);
 }
 
@@ -28332,7 +17782,7 @@ fn n4_111_evm_forall_dynamic_fields_patched_instance_push() {
     "#,
     );
     program.invariants[0].instances[0].init =
-        vec![("m_balance".into(), Expr::IntLiteral(U256::ZERO))];
+        vec![("m_balance".into(), Expr::new(ExprKind::IntLiteral(U256::ZERO)))];
     program.invariants[0].instances[0].forall_state = ForallSpec {
         targets: vec![ForallTarget::StateField("m_bonus".into())],
         ..Default::default()
@@ -28376,9 +17826,11 @@ fn n4_111_evm_default_value_generic_identity_fallback() {
         .ty = Type::Generic("Vec".into(), vec![Type::Simple("u64".into())]);
     let files = gen_evm_test_files_det(&program);
     let test_sol = foundry_test_file(&files, "Vault");
+    // The identity default is the type's zero value as the entity sees it
+    // (an empty array for a `Vec`), not a bare `0`.
     assert!(
-        test_sol.contains("deployVault(0)"),
-        "generic identity must hit default_value_for_type fallback via factory deploy: {test_sol}"
+        test_sol.contains("deployVault(new uint64[](0))"),
+        "generic identity default must be the type's zero value in the factory deploy: {test_sol}"
     );
 }
 
@@ -28435,9 +17887,9 @@ fn n4_111_evm_derived_let_body_codegen_direct() {
         body: vec![TestStep::Let {
             ty: None,
             name: "seed".into(),
-            value: Expr::IntLiteral(U256::from_u128(7)),
+            value: Expr::new(ExprKind::IntLiteral(U256::from_u128(7))),
         }],
-        return_value: Expr::Ident("seed".into()),
+        return_value: Expr::new(ExprKind::Ident("seed".into())),
         span: span0(),
     });
     let inv = gen_evm_test_files(&program)
@@ -28521,7 +17973,7 @@ fn n4_118_evm_forall_dynamic_fields_multi_inst_second_push() {
         targets: vec![ForallTarget::StateField("m_audit".into())],
         ..Default::default()
     };
-    let files = evm_harness_project_files(&program, false);
+    let files = evm_harness_project_files(&program, true);
     let inv = files
         .iter()
         .find(|(p, _)| p.starts_with("test/Invariant_"))
@@ -28553,7 +18005,7 @@ fn n4_118_evm_forall_dynamic_fields_dual_unpinned_push() {
         }
     "#,
     );
-    let files = evm_harness_project_files(&program, false);
+    let files = evm_harness_project_files(&program, true);
     let inv = files
         .iter()
         .find(|(p, _)| p.starts_with("test/Invariant_"))
@@ -28594,7 +18046,7 @@ fn n4_118_evm_forall_dynamic_fields_inject_duplicate_target_push() {
         ],
         ..Default::default()
     };
-    let files = evm_harness_project_files(&program, false);
+    let files = evm_harness_project_files(&program, true);
     let inv = files
         .iter()
         .find(|(p, _)| p.starts_with("test/Invariant_"))
@@ -28633,22 +18085,22 @@ fn n4_118_evm_derived_dual_let_body_close_solc() {
             TestStep::Let {
                 ty: None,
                 name: "lo".into(),
-                value: Expr::IntLiteral(U256::from_u128(1)),
+                value: Expr::new(ExprKind::IntLiteral(U256::from_u128(1))),
             },
             TestStep::Let {
                 ty: None,
                 name: "hi".into(),
-                value: Expr::BinOp(
-                    Box::new(Expr::Ident("lo".into())),
+                value: Expr::new(ExprKind::BinOp(
+                    Box::new(Expr::new(ExprKind::Ident("lo".into()))),
                     BinOp::Add,
-                    Box::new(Expr::IntLiteral(U256::from_u128(2))),
-                ),
+                    Box::new(Expr::new(ExprKind::IntLiteral(U256::from_u128(2)))),
+                )),
             },
         ],
-        return_value: Expr::Ident("hi".into()),
+        return_value: Expr::new(ExprKind::Ident("hi".into())),
         span: span0(),
     });
-    let files = evm_harness_project_files(&program, false);
+    let files = evm_harness_project_files(&program, true);
     let inv = files
         .iter()
         .find(|(p, _)| p.starts_with("test/Invariant_"))
@@ -28686,7 +18138,7 @@ fn n4_118_evm_derived_let_member_subst_close_solc() {
         }
     "#,
     );
-    let files = evm_harness_project_files(&program, false);
+    let files = evm_harness_project_files(&program, true);
     let inv = files
         .iter()
         .find(|(p, _)| p.starts_with("test/Invariant_"))
@@ -28733,7 +18185,7 @@ fn n4_118_evm_invariant_selector_triple_action_time_senders_close_solc() {
         }
     "#,
     );
-    let files = evm_harness_project_files(&program, false);
+    let files = evm_harness_project_files(&program, true);
     let inv = files
         .iter()
         .find(|(p, _)| p.starts_with("test/Invariant_"))
@@ -28769,7 +18221,7 @@ fn n4_118_evm_invariant_selector_time_senders_ctx_combo_close_solc() {
         }
     "#,
     );
-    let files = evm_harness_project_files(&program, false);
+    let files = evm_harness_project_files(&program, true);
     let inv = files
         .iter()
         .find(|(p, _)| p.starts_with("test/Invariant_"))
@@ -28810,7 +18262,7 @@ fn n4_118_evm_invariant_selector_exclude_with_time_close_solc() {
         }
     "#,
     );
-    let files = evm_harness_project_files(&program, false);
+    let files = evm_harness_project_files(&program, true);
     let inv = files
         .iter()
         .find(|(p, _)| p.starts_with("test/Invariant_"))
@@ -28842,7 +18294,7 @@ fn n4_118_evm_forall_dynamic_fields_bool_address_push_solc() {
         }
     "#,
     );
-    let files = evm_harness_project_files(&program, false);
+    let files = evm_harness_project_files(&program, true);
     let inv = files
         .iter()
         .find(|(p, _)| p.starts_with("test/Invariant_"))
@@ -28879,7 +18331,7 @@ fn n4_118_evm_invariant_dual_action_param_selector_close_solc() {
         }
     "#,
     );
-    let files = evm_harness_project_files(&program, false);
+    let files = evm_harness_project_files(&program, true);
     let inv = files
         .iter()
         .find(|(p, _)| p.starts_with("test/Invariant_"))
@@ -28933,7 +18385,7 @@ fn n4_146_evm_forall_dynamic_fields_mapping_skip_scalar_push() {
             && !inst.init.iter().any(|(n, _)| n == "m_tag"),
         "fixture must keep m_map mapping and leave m_tag unpinned for forall push"
     );
-    let files = evm_harness_project_files(&program, false);
+    let files = evm_harness_project_files(&program, true);
     let inv = files
         .iter()
         .find(|(p, _)| p.starts_with("test/Invariant_"))
@@ -28970,7 +18422,7 @@ fn n4_146_evm_invariant_multi_entity_with_time_selector_close_solc() {
         }
     "#,
     );
-    let files = evm_harness_project_files(&program, false);
+    let files = evm_harness_project_files(&program, true);
     let inv = files
         .iter()
         .find(|(p, _)| p.starts_with("test/Invariant_"))

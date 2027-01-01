@@ -1,0 +1,75 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+pure fn row(m: HashMap<address, HashMap<address, U256>>, owner: address) -> HashMap<address, U256> {
+    m[owner]
+}
+
+pure fn pick(m: HashMap<address, HashMap<address, U256>>, d: HashMap<address, U256>, owner: address, c: bool) -> HashMap<address, U256> {
+    if c { m[owner] } else { d }
+}
+
+pure fn held(m: HashMap<address, HashMap<address, U256>>, owner: address, spender: address) -> bool {
+    m.exists(owner) && m[owner].exists(spender)
+}
+
+pure fn amount(m: HashMap<address, HashMap<address, U256>>, owner: address, spender: address) -> U256 {
+    if held(m, owner, spender) { m[owner][spender] } else { 0 }
+}
+
+entity Allowances {
+    routes {
+        #[factory_only] constructor() => []
+        approve(spender: address, amount: U256) => []
+        setDefault(spender: address, amount: U256) => []
+        view mine(spender: address) -> U256 => [
+            return(row(m_allowances, msg::sender)[spender])
+        ]
+        view chosen(owner: address, spender: address, c: bool) -> U256 => [
+            return(pick(m_allowances, m_default, owner, c)[spender])
+        ]
+        view heldBy(owner: address, spender: address) -> bool => [
+            return(held(m_allowances, owner, spender))
+        ]
+        view amountOf(owner: address, spender: address) -> U256 => [
+            return(amount(m_allowances, owner, spender))
+        ]
+    }
+
+    m_allowances: HashMap<address, HashMap<address, U256>> {
+        in approve(spender, amount) => {
+            let sender = msg::sender;
+            let inner = if m_allowances.exists(sender) { m_allowances[sender] } else { {} };
+            m_allowances.update(sender, inner.update(spender, amount))
+        }
+    }
+
+    m_default: HashMap<address, U256> {
+        in setDefault(spender, amount) => m_default.update(spender, amount)
+    }
+}
+
+test "a map result reads the stored row" for Allowances {
+    call approve(0x0000000000000000000000000000000000000000000000000000000000000007, 42)
+    call mine(0x0000000000000000000000000000000000000000000000000000000000000007)
+    expect return == 42
+}
+
+test "a map result picked by a condition" for Allowances {
+    call approve(0x0000000000000000000000000000000000000000000000000000000000000007, 42)
+    call setDefault(0x0000000000000000000000000000000000000000000000000000000000000007, 5)
+    call chosen(msg::sender, 0x0000000000000000000000000000000000000000000000000000000000000007, false)
+    expect return == 5
+}
+
+test "a nested map parameter sees both existence levels" for Allowances {
+    call approve(0x0000000000000000000000000000000000000000000000000000000000000007, 42)
+    call heldBy(msg::sender, 0x0000000000000000000000000000000000000000000000000000000000000008)
+    expect return == false
+}
+
+test "a nested map parameter passes on to another pure fn" for Allowances {
+    call approve(0x0000000000000000000000000000000000000000000000000000000000000007, 42)
+    call amountOf(msg::sender, 0x0000000000000000000000000000000000000000000000000000000000000007)
+    expect return == 42
+}

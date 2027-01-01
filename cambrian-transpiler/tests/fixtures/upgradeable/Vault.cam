@@ -1,0 +1,61 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Attested upgrades (`evm.uups_entities`): VaultV2 has Vault's storage layout,
+// VaultWide appends a member and must be refused.
+
+error Unauthorized();
+event Generation(value: u64);
+
+entity Vault {
+    identity m_id: u64
+
+    routes {
+        #[factory_only] constructor(admin: address) => []
+        bump() => []
+        upgrade(target: address, codeHash: U256)
+            where msg::sender == m_admin : throw Unauthorized() => [
+                evm::upgradeTo(target, codeHash)
+            ]
+        view version() -> u64 => [ return(1) ]
+    }
+
+    m_admin: address { in constructor(admin) => admin }
+    m_count: u64 { in bump() => m_count + 1 }
+    m_generation: u64 { in constructor(_) => 0 }
+}
+
+entity VaultV2 {
+    identity m_id: u64
+
+    routes {
+        #[factory_only] constructor(admin: address) => []
+        bump() => []
+        upgrade(target: address, codeHash: U256)
+            where msg::sender == m_admin : throw Unauthorized() => [
+                evm::upgradeTo(target, codeHash)
+            ]
+        view version() -> u64 => [ return(2) ]
+    }
+
+    m_admin: address { in constructor(admin) => admin }
+    m_count: u64 { in bump() => m_count + 2 }
+    m_generation: u64 { in constructor(_) => 0 }
+}
+
+entity VaultWide {
+    identity m_id: u64
+
+    routes {
+        #[factory_only] constructor(admin: address) => []
+        upgrade(target: address, codeHash: U256)
+            where msg::sender == m_admin : throw Unauthorized() => [
+                evm::upgradeTo(target, codeHash)
+            ]
+    }
+
+    m_admin: address { in constructor(admin) => admin }
+    m_count: u64 { in constructor(_) => 0 }
+    m_generation: u64 { in constructor(_) => 0 }
+    m_extra: u64 { in constructor(_) => 0 }
+}

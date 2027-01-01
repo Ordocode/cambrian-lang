@@ -66,11 +66,14 @@ impl RuleBinding {
     }
 }
 
+pub use crate::analysis::LeanSettings;
+
 /// Shared context passed to every rule's `run` function.
 pub struct ValidateCtx<'a> {
     pub program: &'a Program,
     pub target: Option<Target>,
     pub deterministic: bool,
+    pub lean: LeanSettings,
 }
 
 impl<'a> ValidateCtx<'a> {
@@ -79,6 +82,7 @@ impl<'a> ValidateCtx<'a> {
             program,
             target: Some(target),
             deterministic,
+            lean: LeanSettings::default(),
         }
     }
 
@@ -87,6 +91,7 @@ impl<'a> ValidateCtx<'a> {
             program,
             target: None,
             deterministic: false,
+            lean: LeanSettings::default(),
         }
     }
 

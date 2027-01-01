@@ -1,0 +1,8 @@
+# Copyright (C) 2025-2026 The Cambrian Authors
+# SPDX-License-Identifier: GPL-3.0-only
+
+name: tip
+target: evm
+deterministic_addresses: true
+sources: [tip.cam]
+output_dir: out_tip

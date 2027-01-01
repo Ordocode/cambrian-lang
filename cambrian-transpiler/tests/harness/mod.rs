@@ -12,3 +12,4 @@
 pub mod evm_project;
 pub mod factory_oracle;
 pub mod nondet_legacy;
+pub mod tools;

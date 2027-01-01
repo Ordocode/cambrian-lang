@@ -8,6 +8,9 @@
 //!
 //! See `docs/AUDIT_PHASE_J.md` and `docs/AUDIT_EVM_LEAN.md` §6 Wave 5.
 
+#[path = "harness/tools.rs"]
+mod tools;
+use tools::has_forge;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,7 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use cambrian_transpiler::codegen::{EvmSolidityBackend, OutputBackend};
 use cambrian_transpiler::project::Project;
 use cambrian_transpiler::validate::{
-    self, check_evm_target_compat_with, validate_project_config, Diagnostic, Severity,
+    self, validate_project_config, Diagnostic, Severity,
 };
 
 const CAM_NAME: &str = "input.cam";
@@ -266,7 +269,11 @@ fn collect_evm_diagnostics(project: &Project) -> Vec<Diagnostic> {
     let mut diags = validate::validate(&project.merged);
     diags.extend(validate_project_config(&project.config));
     let det = project.config.resolved_deterministic_addresses();
-    diags.extend(check_evm_target_compat_with(&project.merged, det));
+    diags.extend(cambrian_transpiler::validate::check_target_compat(
+        &project.merged,
+        cambrian_transpiler::target::Target::Evm,
+        det,
+    ));
     diags
 }
 
@@ -339,14 +346,6 @@ fn save_repro(cell: &StmtCell, cam_src: &str, sol: &str, forge_output: &str) -> 
     );
     std::fs::write(dir.join("NOTE.md"), note).expect("write NOTE.md");
     dir
-}
-
-fn has_forge() -> bool {
-    Command::new("forge")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
 }
 
 struct CellRun {
@@ -499,17 +498,6 @@ fn audit_evm_stmt_rescue_rejected_e26() {
         diags.iter().any(|d| d.code == "E26"),
         "bouncer rescue/recover must be E26 on EVM: {diags:?}"
     );
-    let out_dir = unique_out_dir("T-EVM-ST-020");
-    std::fs::create_dir_all(&out_dir).unwrap();
-    transpile_evm(&project, &out_dir).expect("force-codegen bouncer");
-    let sol = read_transpiled_sol(&out_dir);
-    let _ = std::fs::remove_dir_all(&out_dir);
-    assert!(
-        sol.contains("E26"),
-        "force-codegen must comment rescue (E26), not try/catch"
-    );
-    assert!(
-        !sol.contains("try "),
-        "EVM must not lower rescue to try/catch: {sol}"
-    );
+    // P11b-6d: codegen has no legacy route printer to comment `rescue` out;
+    // E26 keeps it from ever reaching codegen.
 }

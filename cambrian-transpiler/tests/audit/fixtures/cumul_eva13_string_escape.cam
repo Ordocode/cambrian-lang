@@ -1,0 +1,11 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// PoC EVA-13: codegen inspect only — cam source uses ASCII quote in string (see NOTE).
+entity StrLit {
+    routes {
+        #[factory_only]
+        constructor() => []
+        echo() -> string => [ return("ab") ]
+    }
+}

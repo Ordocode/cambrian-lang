@@ -6,7 +6,7 @@
 //! Walks every expression in the program (entity routes, member
 //! transforms, where clauses, from clauses, route from-clauses, macros,
 //! tests, fuzz tests, invariants) and rewrites `recv.method(args)` to
-//! `method(recv, args)` whenever:
+//! `method(recv, args)` (`Lib::method(recv, args)` for `using Lib`) whenever:
 //!
 //!   1. A `using { ..., method, ... } for T;` (or `using LibName for T;`)
 //!      directive is in scope, and
@@ -17,6 +17,7 @@
 //! benefit uniformly. Codegen sees only the rewritten form, so neither
 //! the EVM nor the Acki Nacki backend needs to know about `using`.
 
+use crate::ast::ExprKind;
 use crate::ast::*;
 use crate::codegen::infer_expr_type;
 use std::collections::HashMap;
@@ -116,11 +117,8 @@ pub fn apply_using_rewrites(program: &mut Program) {
 #[derive(Debug, Clone)]
 struct UsingEntry {
     target_type: Type,
-    /// `None` → free-function form (codegen emits `name(recv, args)`).
-    /// `Some(lib)` → library form. Reserved for Phase 3 (codegen will
-    /// emit `Lib.name(recv, args)`); Library-2 still rewrites the AST
-    /// identically.
-    #[allow(dead_code)]
+    /// `None` → free-function form `name(recv, args)`; `Some(lib)` →
+    /// `Lib::name(recv, args)`, so two libraries may share a name.
     lib_name: Option<String>,
 }
 
@@ -270,6 +268,10 @@ fn rewrite_action(
                 rewrite_action(a, entity, route_params, by_method, pure_fn_returns);
             }
         }
+        RouteAction::OnRevert { action: inner, throw } => {
+            rewrite_action(inner, entity, route_params, by_method, pure_fn_returns);
+            rewrite_action(throw, entity, route_params, by_method, pure_fn_returns);
+        }
         RouteAction::Rescue { action: inner, .. } => {
             rewrite_action(inner, entity, route_params, by_method, pure_fn_returns);
         }
@@ -328,17 +330,20 @@ fn rewrite_expr(
     // Look at the (now-rewritten) expression: if it's a MethodCall with
     // a `using`-attached name and a type-compatible receiver, swap it
     // for a free FnCall.
-    if let Expr::MethodCall(recv, method, args) = expr {
+    if let ExprKind::MethodCall(recv, method, args) = &mut expr.kind {
         if let Some(entries) = by_method.get(method.as_str()) {
             // Infer the receiver's type; if we cannot, leave the
             // expression as a regular method call (no V57 fires here —
             // that's the validator's job).
             if let Some(recv_ty) = infer_receiver_type(recv, entity, route_params, pure_fn_returns) {
-                if let Some(_entry) = entries.iter().find(|e| using_target_matches(&e.target_type, &recv_ty)) {
+                if let Some(entry) = entries.iter().find(|e| using_target_matches(&e.target_type, &recv_ty)) {
                     let mut new_args = Vec::with_capacity(args.len() + 1);
                     new_args.push((**recv).clone());
                     new_args.extend(std::mem::take(args));
-                    *expr = Expr::FnCall(method.clone(), new_args);
+                    expr.kind = match &entry.lib_name {
+                        Some(lib) => ExprKind::EnumVariantWithData(lib.clone(), method.clone(), new_args),
+                        None => ExprKind::FnCall(method.clone(), new_args),
+                    };
                 }
             }
         }
@@ -354,17 +359,24 @@ fn infer_receiver_type(
     route_params: &[Param],
     pure_fn_returns: &HashMap<String, Type>,
 ) -> Option<Type> {
-    match expr {
-        Expr::FnCall(name, _args) => {
+    match &expr.kind {
+        ExprKind::FnCall(name, _args) => {
             if let Some(ty) = pure_fn_returns.get(name) {
                 return Some(ty.clone());
             }
         }
-        Expr::MethodCall(base, method, _args) => {
-            if let Expr::Ident(lib) = base.as_ref() {
+        ExprKind::MethodCall(base, method, _args) => {
+            if let ExprKind::Ident(lib) = &base.as_ref().kind {
                 if let Some(ty) = pure_fn_returns.get(&format!("{lib}.{method}")) {
                     return Some(ty.clone());
                 }
+            }
+        }
+        // An inner receiver already rewritten to `Lib::name(recv, ..)`
+        // (`value.echo().echo()` under `using Lib for T`).
+        ExprKind::EnumVariantWithData(lib, name, _args) => {
+            if let Some(ty) = pure_fn_returns.get(&format!("{lib}.{name}")) {
+                return Some(ty.clone());
             }
         }
         _ => {}
@@ -397,95 +409,95 @@ fn rewrite_children(
     by_method: &HashMap<String, Vec<UsingEntry>>,
     pfr: &HashMap<String, Type>,
 ) {
-    match expr {
-        Expr::BinOp(l, _, r) => {
+    match &mut expr.kind {
+        ExprKind::BinOp(l, _, r) => {
             rewrite_expr(l, entity, route_params, by_method, pfr);
             rewrite_expr(r, entity, route_params, by_method, pfr);
         }
-        Expr::UnaryOp(_, e) => rewrite_expr(e, entity, route_params, by_method, pfr),
-        Expr::FieldAccess(e, _) => rewrite_expr(e, entity, route_params, by_method, pfr),
-        Expr::Index(b, k) => {
+        ExprKind::UnaryOp(_, e) => rewrite_expr(e, entity, route_params, by_method, pfr),
+        ExprKind::FieldAccess(e, _) => rewrite_expr(e, entity, route_params, by_method, pfr),
+        ExprKind::Index(b, k) => {
             rewrite_expr(b, entity, route_params, by_method, pfr);
             rewrite_expr(k, entity, route_params, by_method, pfr);
         }
-        Expr::MethodCall(b, _, args) => {
+        ExprKind::MethodCall(b, _, args) => {
             rewrite_expr(b, entity, route_params, by_method, pfr);
             for a in args {
                 rewrite_expr(a, entity, route_params, by_method, pfr);
             }
         }
-        Expr::FnCall(_, args) => {
+        ExprKind::FnCall(_, args) => {
             for a in args {
                 rewrite_expr(a, entity, route_params, by_method, pfr);
             }
         }
-        Expr::NamespacedCall { args, .. } => {
+        ExprKind::NamespacedCall { args, .. } => {
             for a in args {
                 rewrite_expr(a, entity, route_params, by_method, pfr);
             }
         }
-        Expr::If(c, t, e) => {
+        ExprKind::If(c, t, e) => {
             rewrite_expr(c, entity, route_params, by_method, pfr);
             rewrite_expr(t, entity, route_params, by_method, pfr);
             if let Some(el) = e {
                 rewrite_expr(el, entity, route_params, by_method, pfr);
             }
         }
-        Expr::Let(_, v, b) => {
+        ExprKind::Let(_, v, b) => {
             rewrite_expr(v, entity, route_params, by_method, pfr);
             rewrite_expr(b, entity, route_params, by_method, pfr);
         }
-        Expr::Block(items) => {
+        ExprKind::Block(items) => {
             for it in items {
                 rewrite_expr(it, entity, route_params, by_method, pfr);
             }
         }
-        Expr::Match(subject, arms) => {
+        ExprKind::Match(subject, arms) => {
             rewrite_expr(subject, entity, route_params, by_method, pfr);
             for arm in arms {
                 rewrite_expr(&mut arm.body, entity, route_params, by_method, pfr);
             }
         }
-        Expr::Range(lo, hi) => {
+        ExprKind::Range(lo, hi) => {
             rewrite_expr(lo, entity, route_params, by_method, pfr);
             rewrite_expr(hi, entity, route_params, by_method, pfr);
         }
-        Expr::Tuple(elems) | Expr::ArrayLit(elems) => {
+        ExprKind::Tuple(elems) | ExprKind::ArrayLit(elems) => {
             for e in elems {
                 rewrite_expr(e, entity, route_params, by_method, pfr);
             }
         }
-        Expr::RecordConstruct(_, fields) => {
+        ExprKind::RecordConstruct(_, fields) => {
             for (_, v) in fields {
                 rewrite_expr(v, entity, route_params, by_method, pfr);
             }
         }
-        Expr::RecordUpdate(base, fields) => {
+        ExprKind::RecordUpdate(base, fields) => {
             rewrite_expr(base, entity, route_params, by_method, pfr);
             for (_, v) in fields {
                 rewrite_expr(v, entity, route_params, by_method, pfr);
             }
         }
-        Expr::For(_, iter, body) => {
+        ExprKind::For(_, iter, body) => {
             rewrite_expr(iter, entity, route_params, by_method, pfr);
             rewrite_expr(body, entity, route_params, by_method, pfr);
         }
-        Expr::Closure(_, body) => {
+        ExprKind::Closure(_, body) => {
             rewrite_expr(body, entity, route_params, by_method, pfr);
         }
-        Expr::Cast(e, _) => rewrite_expr(e, entity, route_params, by_method, pfr),
-        Expr::Some(e) => rewrite_expr(e, entity, route_params, by_method, pfr),
-        Expr::EnumVariantWithData(_, _, args) => {
+        ExprKind::Cast(e, _) => rewrite_expr(e, entity, route_params, by_method, pfr),
+        ExprKind::Some(e) => rewrite_expr(e, entity, route_params, by_method, pfr),
+        ExprKind::EnumVariantWithData(_, _, args) => {
             for a in args {
                 rewrite_expr(a, entity, route_params, by_method, pfr);
             }
         }
-        Expr::MacroRef(_, args) => {
+        ExprKind::MacroRef(_, args) => {
             for a in args {
                 rewrite_expr(a, entity, route_params, by_method, pfr);
             }
         }
-        Expr::AddressOf { args, with_params, .. } => {
+        ExprKind::AddressOf { args, with_params, .. } => {
             for a in args {
                 rewrite_expr(a, entity, route_params, by_method, pfr);
             }
@@ -493,7 +505,7 @@ fn rewrite_children(
                 rewrite_expr(v, entity, route_params, by_method, pfr);
             }
         }
-        Expr::Encode { value, .. } => {
+        ExprKind::Encode { value, .. } => {
             rewrite_expr(value, entity, route_params, by_method, pfr);
         }
         // Leaves — nothing to rewrite.

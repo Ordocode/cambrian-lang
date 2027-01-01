@@ -1,0 +1,14 @@
+# Copyright (C) 2025-2026 The Cambrian Authors
+# SPDX-License-Identifier: GPL-3.0-only
+
+name: lean_host
+target: lean
+output_dir: lean/
+lean:
+  external_calls:
+    raw_transfers: unreachable
+    routes:
+      Token.transfer: havoc_others
+      Pool._: havoc_all
+sources:
+  - Host.cam

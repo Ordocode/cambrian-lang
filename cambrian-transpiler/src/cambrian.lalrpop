@@ -6,7 +6,7 @@ use crate::ast::*;
 grammar;
 
 extern {
-    type Error = &'static str;
+    type Error = crate::ast::ParseActionError;
 }
 
 match {
@@ -22,9 +22,9 @@ match {
     "true", "false", "some", "none", "array", "for", "init", "accept",
     "where", "throw", "return", "with", "onBounce", "identity", "deploy",
     "rescue", "recover", "private", "call", "var",
-    "test", "expect", "effects", "skip", "registry",
+    "test", "expect", "panic", "effects", "skip", "registry",
     "fuzz", "property", "assume", "bound",
-    "invariant", "action", "check", "senders", "ctx",
+    "invariant", "action", "check", "senders", "ctx", "construct",
     "track", "derived", "exclude", "selectors", "advanceTime",
     "address_of", "cam_encode",
     "extern", "route",
@@ -36,9 +36,12 @@ match {
     "&&", "||",
     "==", "!=", "<=", ">=",
     "<<", ">>",
+    // One token, so `x as Address<I>` (C37, C49) is not read as `(x as Address) < I`.
+    "Address<",
     "msg::",
     "sys::",
     "trace::",
+    "platform::",
     "+", "-", "*", "/", "%",
     "+%", "-%", "*%",
     "&", "|",
@@ -54,6 +57,8 @@ match {
     r"[0-9][0-9_]*" => IntLit,
     r#"b"[^"]*""# => BytesLit,
     r#""[^"]*""# => StrLit,
+    // `on revert` is one token, so `on` and `revert` stay ordinary identifiers.
+    r"on[ \t\r\n]+revert" => OnRevert,
     r"[a-zA-Z_][a-zA-Z0-9_]*" => Ident,
 }
 
@@ -603,6 +608,7 @@ InvariantExcludeBlock: InvariantBodyItem = {
 // enforces uniqueness for init and senders. (For the system form,
 // `init <inst> { ... }` clauses replace the flat `init { ... }`.)
 InvariantBodyItem: InvariantBodyItem = {
+    "construct" "(" <args:Comma<ExprOr>> ")" => InvariantBodyItem::Construct(args),
     InvariantInitBlockSingle => { let (pins, forall) = <>; InvariantBodyItem::Init(pins, forall) },
     InvariantInitInstance => { let (i, pins, forall) = <>; InvariantBodyItem::InitInstance(i, pins, forall) },
     InvariantDeployBlock => InvariantBodyItem::Deploy(<>),
@@ -681,24 +687,19 @@ TestFieldPath: FieldPath = {
 PathTail: PathSegment = {
     "." <name:IdentStr> => PathSegment::Field(name),
     "." <idx:IntLitVal> =>? Ok(PathSegment::TupleIndex(crate::ast::int_literal_to_usize(idx)?)),
-    "[" <name:IdentStr> "]" => PathSegment::Index(Expr::Ident(name)),
-    "[" <v:IntLitVal> "]" => PathSegment::Index(Expr::IntLiteral(v)),
-    "[" <h:HexLitVal> "]" => PathSegment::Index(Expr::IntLiteral(h)),
-    "[" <s:StrValue> "]" => PathSegment::Index(Expr::StringLiteral(s)),
+    "[" <lo:@L> <name:IdentStr> <hi:@R> "]" => PathSegment::Index(Expr::at(ExprKind::Ident(name), Span::new(lo, hi))),
+    "[" <lo:@L> <v:IntLitVal> <hi:@R> "]" => PathSegment::Index(Expr::at(ExprKind::IntLiteral(v), Span::new(lo, hi))),
+    "[" <lo:@L> <h:HexLitVal> <hi:@R> "]" => PathSegment::Index(Expr::at(ExprKind::IntLiteral(h), Span::new(lo, hi))),
+    "[" <lo:@L> <s:StrValue> <hi:@R> "]" => PathSegment::Index(Expr::at(ExprKind::StringLiteral(s), Span::new(lo, hi))),
 };
 
 TestFieldValue: Expr = {
     ExprOr,
-    "{" <entries:Comma<TestMapEntry>> "}" => {
-        let pairs: Vec<(String, Expr)> = entries.into_iter().map(|(k, v)| {
-            let key_str = match k {
-                Expr::Ident(s) => s,
-                Expr::IntLiteral(n) => n.to_display_decimal(),
-                other => format!("{:?}", other),
-            };
-            (key_str, v)
-        }).collect();
-        Expr::RecordConstruct("__HashMap".to_string(), pairs)
+    <lo:@L> "{" <entries:Comma<TestMapEntry>> "}" <hi:@R> =>? {
+        let pairs = entries.into_iter()
+            .map(|(k, v)| Ok((crate::ast::encode_test_map_key(k)?, v)))
+            .collect::<Result<Vec<(String, Expr)>, crate::ast::ParseActionError>>()?;
+        Ok(Expr::at(ExprKind::RecordConstruct("__HashMap".to_string(), pairs), Span::new(lo, hi)))
     },
 };
 
@@ -733,130 +734,132 @@ ExpectOrSuffix: Expr = {
 };
 
 ExpectPredOr: Expr = {
-    <l:ExpectPredOr> "||" <r:ExpectPredAnd> => Expr::BinOp(Box::new(l), BinOp::Or, Box::new(r)),
+    <lo:@L> <l:ExpectPredOr> "||" <r:ExpectPredAnd> <hi:@R> => Expr::at(ExprKind::BinOp(Box::new(l), BinOp::Or, Box::new(r)), Span::new(lo, hi)),
     ExpectPredAnd,
 };
 
 ExpectPredAnd: Expr = {
-    <l:ExpectPredAnd> "&&" <r:ExpectPredBitOr> => Expr::BinOp(Box::new(l), BinOp::And, Box::new(r)),
+    <lo:@L> <l:ExpectPredAnd> "&&" <r:ExpectPredBitOr> <hi:@R> => Expr::at(ExprKind::BinOp(Box::new(l), BinOp::And, Box::new(r)), Span::new(lo, hi)),
     ExpectPredBitOr,
 };
 
 ExpectPredBitOr: Expr = {
-    <l:ExpectPredBitOr> "|" <r:ExpectPredBitXor> => Expr::BinOp(Box::new(l), BinOp::BitOr, Box::new(r)),
+    <lo:@L> <l:ExpectPredBitOr> "|" <r:ExpectPredBitXor> <hi:@R> => Expr::at(ExprKind::BinOp(Box::new(l), BinOp::BitOr, Box::new(r)), Span::new(lo, hi)),
     ExpectPredBitXor,
 };
 
 ExpectPredBitXor: Expr = {
-    <l:ExpectPredBitXor> "^" <r:ExpectPredBitAnd> => Expr::BinOp(Box::new(l), BinOp::BitXor, Box::new(r)),
+    <lo:@L> <l:ExpectPredBitXor> "^" <r:ExpectPredBitAnd> <hi:@R> => Expr::at(ExprKind::BinOp(Box::new(l), BinOp::BitXor, Box::new(r)), Span::new(lo, hi)),
     ExpectPredBitAnd,
 };
 
 ExpectPredBitAnd: Expr = {
-    <l:ExpectPredBitAnd> "&" <r:ExpectPredEq> => Expr::BinOp(Box::new(l), BinOp::BitAnd, Box::new(r)),
+    <lo:@L> <l:ExpectPredBitAnd> "&" <r:ExpectPredEq> <hi:@R> => Expr::at(ExprKind::BinOp(Box::new(l), BinOp::BitAnd, Box::new(r)), Span::new(lo, hi)),
     ExpectPredEq,
 };
 
 ExpectPredEq: Expr = {
-    <l:ExpectPredEq> "==" <r:ExpectPredCmp> => Expr::BinOp(Box::new(l), BinOp::Eq, Box::new(r)),
-    <l:ExpectPredEq> "!=" <r:ExpectPredCmp> => Expr::BinOp(Box::new(l), BinOp::Ne, Box::new(r)),
+    <lo:@L> <l:ExpectPredEq> "==" <r:ExpectPredCmp> <hi:@R> => Expr::at(ExprKind::BinOp(Box::new(l), BinOp::Eq, Box::new(r)), Span::new(lo, hi)),
+    <lo:@L> <l:ExpectPredEq> "!=" <r:ExpectPredCmp> <hi:@R> => Expr::at(ExprKind::BinOp(Box::new(l), BinOp::Ne, Box::new(r)), Span::new(lo, hi)),
     ExpectPredCmp,
 };
 
 ExpectPredCmp: Expr = {
-    <l:ExpectPredCmp> "<" <r:ExpectPredShift> => Expr::BinOp(Box::new(l), BinOp::Lt, Box::new(r)),
-    <l:ExpectPredCmp> ">" <r:ExpectPredShift> => Expr::BinOp(Box::new(l), BinOp::Gt, Box::new(r)),
-    <l:ExpectPredCmp> "<=" <r:ExpectPredShift> => Expr::BinOp(Box::new(l), BinOp::Le, Box::new(r)),
-    <l:ExpectPredCmp> ">=" <r:ExpectPredShift> => Expr::BinOp(Box::new(l), BinOp::Ge, Box::new(r)),
+    <lo:@L> <l:ExpectPredCmp> "<" <r:ExpectPredShift> <hi:@R> => Expr::at(ExprKind::BinOp(Box::new(l), BinOp::Lt, Box::new(r)), Span::new(lo, hi)),
+    <lo:@L> <l:ExpectPredCmp> ">" <r:ExpectPredShift> <hi:@R> => Expr::at(ExprKind::BinOp(Box::new(l), BinOp::Gt, Box::new(r)), Span::new(lo, hi)),
+    <lo:@L> <l:ExpectPredCmp> "<=" <r:ExpectPredShift> <hi:@R> => Expr::at(ExprKind::BinOp(Box::new(l), BinOp::Le, Box::new(r)), Span::new(lo, hi)),
+    <lo:@L> <l:ExpectPredCmp> ">=" <r:ExpectPredShift> <hi:@R> => Expr::at(ExprKind::BinOp(Box::new(l), BinOp::Ge, Box::new(r)), Span::new(lo, hi)),
     ExpectPredShift,
 };
 
 ExpectPredShift: Expr = {
-    <l:ExpectPredShift> "<<" <r:ExpectPredAdd> => Expr::BinOp(Box::new(l), BinOp::Shl, Box::new(r)),
-    <l:ExpectPredShift> ">>" <r:ExpectPredAdd> => Expr::BinOp(Box::new(l), BinOp::Shr, Box::new(r)),
+    <lo:@L> <l:ExpectPredShift> "<<" <r:ExpectPredAdd> <hi:@R> => Expr::at(ExprKind::BinOp(Box::new(l), BinOp::Shl, Box::new(r)), Span::new(lo, hi)),
+    <lo:@L> <l:ExpectPredShift> ">>" <r:ExpectPredAdd> <hi:@R> => Expr::at(ExprKind::BinOp(Box::new(l), BinOp::Shr, Box::new(r)), Span::new(lo, hi)),
     ExpectPredAdd,
 };
 
 ExpectPredAdd: Expr = {
-    <l:ExpectPredAdd> "+" <r:ExpectPredMul> => Expr::BinOp(Box::new(l), BinOp::Add, Box::new(r)),
-    <l:ExpectPredAdd> "-" <r:ExpectPredMul> => Expr::BinOp(Box::new(l), BinOp::Sub, Box::new(r)),
-    <l:ExpectPredAdd> "+%" <r:ExpectPredMul> => Expr::BinOp(Box::new(l), BinOp::WrappingAdd, Box::new(r)),
-    <l:ExpectPredAdd> "-%" <r:ExpectPredMul> => Expr::BinOp(Box::new(l), BinOp::WrappingSub, Box::new(r)),
+    <lo:@L> <l:ExpectPredAdd> "+" <r:ExpectPredMul> <hi:@R> => Expr::at(ExprKind::BinOp(Box::new(l), BinOp::Add, Box::new(r)), Span::new(lo, hi)),
+    <lo:@L> <l:ExpectPredAdd> "-" <r:ExpectPredMul> <hi:@R> => Expr::at(ExprKind::BinOp(Box::new(l), BinOp::Sub, Box::new(r)), Span::new(lo, hi)),
+    <lo:@L> <l:ExpectPredAdd> "+%" <r:ExpectPredMul> <hi:@R> => Expr::at(ExprKind::BinOp(Box::new(l), BinOp::WrappingAdd, Box::new(r)), Span::new(lo, hi)),
+    <lo:@L> <l:ExpectPredAdd> "-%" <r:ExpectPredMul> <hi:@R> => Expr::at(ExprKind::BinOp(Box::new(l), BinOp::WrappingSub, Box::new(r)), Span::new(lo, hi)),
     ExpectPredMul,
 };
 
 ExpectPredMul: Expr = {
-    <l:ExpectPredMul> "*" <r:ExpectPredCast> => Expr::BinOp(Box::new(l), BinOp::Mul, Box::new(r)),
-    <l:ExpectPredMul> "/" <r:ExpectPredCast> => Expr::BinOp(Box::new(l), BinOp::Div, Box::new(r)),
-    <l:ExpectPredMul> "%" <r:ExpectPredCast> => Expr::BinOp(Box::new(l), BinOp::Mod, Box::new(r)),
-    <l:ExpectPredMul> "*%" <r:ExpectPredCast> => Expr::BinOp(Box::new(l), BinOp::WrappingMul, Box::new(r)),
+    <lo:@L> <l:ExpectPredMul> "*" <r:ExpectPredCast> <hi:@R> => Expr::at(ExprKind::BinOp(Box::new(l), BinOp::Mul, Box::new(r)), Span::new(lo, hi)),
+    <lo:@L> <l:ExpectPredMul> "/" <r:ExpectPredCast> <hi:@R> => Expr::at(ExprKind::BinOp(Box::new(l), BinOp::Div, Box::new(r)), Span::new(lo, hi)),
+    <lo:@L> <l:ExpectPredMul> "%" <r:ExpectPredCast> <hi:@R> => Expr::at(ExprKind::BinOp(Box::new(l), BinOp::Mod, Box::new(r)), Span::new(lo, hi)),
+    <lo:@L> <l:ExpectPredMul> "*%" <r:ExpectPredCast> <hi:@R> => Expr::at(ExprKind::BinOp(Box::new(l), BinOp::WrappingMul, Box::new(r)), Span::new(lo, hi)),
     ExpectPredCast,
 };
 
 ExpectPredCast: Expr = {
-    <e:ExpectPredCast> "as" <t:SimpleType> => Expr::Cast(Box::new(e), t),
+    <lo:@L> <e:ExpectPredCast> "as" <t:SimpleType> <hi:@R> => Expr::at(ExprKind::Cast(Box::new(e), t), Span::new(lo, hi)),
+    <lo:@L> <e:ExpectPredCast> "as" "Address<" <params:Comma<Type>> ">" <hi:@R> => Expr::at(ExprKind::Cast(Box::new(e), normalize_type(&Type::Generic("Address".to_string(), params))), Span::new(lo, hi)),
     ExpectPredUnary,
 };
 
 ExpectPredUnary: Expr = {
-    "!" <e:ExpectPredUnary> => Expr::UnaryOp(UnaryOp::Not, Box::new(e)),
-    "*" <e:ExpectPredUnary> => Expr::UnaryOp(UnaryOp::Deref, Box::new(e)),
-    "-" <e:ExpectPredUnary> => Expr::UnaryOp(UnaryOp::Neg, Box::new(e)),
+    <lo:@L> "!" <e:ExpectPredUnary> <hi:@R> => Expr::at(ExprKind::UnaryOp(UnaryOp::Not, Box::new(e)), Span::new(lo, hi)),
+    <lo:@L> "*" <e:ExpectPredUnary> <hi:@R> => Expr::at(ExprKind::UnaryOp(UnaryOp::Deref, Box::new(e)), Span::new(lo, hi)),
+    <lo:@L> "-" <e:ExpectPredUnary> <hi:@R> => Expr::at(ExprKind::UnaryOp(UnaryOp::Neg, Box::new(e)), Span::new(lo, hi)),
     ExpectPredPostfix,
 };
 
 ExpectPredPostfix: Expr = {
-    <e:ExpectPredPostfix> "." <name:IdentStr> <args:DotCallArgs?> => {
-        match args {
-            Some(a) => Expr::MethodCall(Box::new(e), name, a),
-            None => Expr::FieldAccess(Box::new(e), name),
-        }
+    <lo:@L> <e:ExpectPredPostfix> "." <name:IdentStr> <args:DotCallArgs?> <hi:@R> => {
+        let kind = match args {
+            Some(a) => ExprKind::MethodCall(Box::new(e), name, a),
+            None => ExprKind::FieldAccess(Box::new(e), name),
+        };
+        Expr::at(kind, Span::new(lo, hi))
     },
-    <e:ExpectPredPostfix> "." <idx:IntLitVal> =>
-        Expr::FieldAccess(Box::new(e), idx.to_string()),
-    <e:ExpectPredPostfix> "[" <idx:Expr> "]" =>
-        Expr::Index(Box::new(e), Box::new(idx)),
+    <lo:@L> <e:ExpectPredPostfix> "." <idx:IntLitVal> <hi:@R> =>
+        Expr::at(ExprKind::FieldAccess(Box::new(e), idx.to_string()), Span::new(lo, hi)),
+    <lo:@L> <e:ExpectPredPostfix> "[" <idx:Expr> "]" <hi:@R> =>
+        Expr::at(ExprKind::Index(Box::new(e), Box::new(idx)), Span::new(lo, hi)),
     ExpectPredPrimary,
 };
 
 ExpectPredPrimary: Expr = {
-    <v:IntLitVal> => Expr::IntLiteral(v),
-    <v:HexLitVal> => Expr::IntLiteral(v),
-    <v:BinLitVal> => Expr::IntLiteral(v),
-    <s:StrValue> => Expr::StringLiteral(s),
-    <b:BytesLitVal> => Expr::BytesLiteral(b),
-    "true" => Expr::BoolLiteral(true),
-    "false" => Expr::BoolLiteral(false),
-    "array" "(" <elems:CommaExprs> ")" => Expr::ArrayLit(elems),
-    "^" <name:IdentStr> => Expr::TemporalRef(name),
-    "@" <name:IdentStr> "(" <args:CommaExprs> ")" => Expr::MacroRef(name, args),
-    "msg::" <field:IdentStr> => Expr::MsgField(field),
-    "sys::" <field:IdentStr> => Expr::SysField(field),
-    "trace::" <name:IdentStr> "(" <route:IdentStr> ")" =>
-        Expr::TraceCall { name, route },
-    "trace::" <field:IdentStr> => Expr::TraceField(field),
-    "{" "}" => Expr::EmptyCollection,
-    "some" "(" <e:Expr> ")" => Expr::Some(Box::new(e)),
-    "none" => Expr::None,
-    <ns:IdentStr> "::" <sub:IdentStr> "::" <fn_name:IdentStr> "(" <args:CommaExprs> ")" =>
-        Expr::NamespacedCall { namespace: format!("{}::{}", ns, sub), name: fn_name, args, type_params: vec![] },
-    <ns:IdentStr> "::" <name:IdentStr> "::" "<" <tps:Comma<Type>> ">" "(" <args:CommaExprs> ")" =>
-        Expr::NamespacedCall { namespace: ns, name, args, type_params: tps },
-    <enum_name:IdentStr> "::" <variant:IdentStr> "(" <args:CommaExprs> ")" =>
-        Expr::EnumVariantWithData(enum_name, variant, args),
-    <enum_name:IdentStr> "::" <variant:IdentStr> => Expr::EnumVariant(enum_name, variant),
-    <name:IdentStr> "(" <args:CommaExprs> ")" => Expr::FnCall(name, args),
-    "(" <first:ExpectPredOr> "," <rest:Comma<ExpectPredOr>> ")" => {
+    <lo:@L> <v:IntLitVal> <hi:@R> => Expr::at(ExprKind::IntLiteral(v), Span::new(lo, hi)),
+    <lo:@L> <v:HexLitVal> <hi:@R> => Expr::at(ExprKind::IntLiteral(v), Span::new(lo, hi)),
+    <lo:@L> <v:BinLitVal> <hi:@R> => Expr::at(ExprKind::IntLiteral(v), Span::new(lo, hi)),
+    <lo:@L> <s:StrValue> <hi:@R> => Expr::at(ExprKind::StringLiteral(s), Span::new(lo, hi)),
+    <lo:@L> <b:BytesLitVal> <hi:@R> => Expr::at(ExprKind::BytesLiteral(b), Span::new(lo, hi)),
+    <lo:@L> "true" <hi:@R> => Expr::at(ExprKind::BoolLiteral(true), Span::new(lo, hi)),
+    <lo:@L> "false" <hi:@R> => Expr::at(ExprKind::BoolLiteral(false), Span::new(lo, hi)),
+    <lo:@L> "array" "(" <elems:CommaExprs> ")" <hi:@R> => Expr::at(ExprKind::ArrayLit(elems), Span::new(lo, hi)),
+    <lo:@L> "^" <name:IdentStr> <hi:@R> => Expr::at(ExprKind::TemporalRef(name), Span::new(lo, hi)),
+    <lo:@L> "@" <name:IdentStr> "(" <args:CommaExprs> ")" <hi:@R> => Expr::at(ExprKind::MacroRef(name, args), Span::new(lo, hi)),
+    <lo:@L> "msg::" <field:IdentStr> <hi:@R> => Expr::at(ExprKind::MsgField(field), Span::new(lo, hi)),
+    <lo:@L> "sys::" <field:IdentStr> <hi:@R> => Expr::at(ExprKind::SysField(field), Span::new(lo, hi)),
+    <lo:@L> "trace::" <name:IdentStr> "(" <route:IdentStr> ")" <hi:@R> =>
+        Expr::at(ExprKind::TraceCall { name, route }, Span::new(lo, hi)),
+    <lo:@L> "trace::" <field:IdentStr> <hi:@R> => Expr::at(ExprKind::TraceField(field), Span::new(lo, hi)),
+    <lo:@L> "{" "}" <hi:@R> => Expr::at(ExprKind::EmptyCollection, Span::new(lo, hi)),
+    <lo:@L> "some" "(" <e:Expr> ")" <hi:@R> => Expr::at(ExprKind::Some(Box::new(e)), Span::new(lo, hi)),
+    <lo:@L> "none" <hi:@R> => Expr::at(ExprKind::None, Span::new(lo, hi)),
+    <lo:@L> <ns:IdentStr> "::" <sub:IdentStr> "::" <fn_name:IdentStr> "(" <args:CommaExprs> ")" <hi:@R> =>
+        Expr::at(ExprKind::NamespacedCall { namespace: format!("{}::{}", ns, sub), name: fn_name, args, type_params: vec![] }, Span::new(lo, hi)),
+    <lo:@L> <ns:IdentStr> "::" <name:IdentStr> "::" "<" <tps:Comma<Type>> ">" "(" <args:CommaExprs> ")" <hi:@R> =>
+        Expr::at(ExprKind::NamespacedCall { namespace: ns, name, args, type_params: tps }, Span::new(lo, hi)),
+    <lo:@L> <enum_name:IdentStr> "::" <variant:IdentStr> "(" <args:CommaExprs> ")" <hi:@R> =>
+        Expr::at(ExprKind::EnumVariantWithData(enum_name, variant, args), Span::new(lo, hi)),
+    <lo:@L> <enum_name:IdentStr> "::" <variant:IdentStr> <hi:@R> => Expr::at(ExprKind::EnumVariant(enum_name, variant), Span::new(lo, hi)),
+    <lo:@L> <name:IdentStr> "(" <args:CommaExprs> ")" <hi:@R> => Expr::at(ExprKind::FnCall(name, args), Span::new(lo, hi)),
+    <lo:@L> "(" <first:ExpectPredOr> "," <rest:Comma<ExpectPredOr>> ")" <hi:@R> => {
         let mut v = vec![first];
         v.extend(rest);
-        Expr::Tuple(v)
+        Expr::at(ExprKind::Tuple(v), Span::new(lo, hi))
     },
     "(" <e:ExpectPredOr> ")" => e,
-    "address_of" <entity:IdentStr> "(" <args:CommaExprs> ")" =>
-        Expr::AddressOf { entity_name: entity, args, with_params: vec![] },
-    "cam_encode" "<" <ty:Type> ">" "(" <val:ExprOr> ")" =>
-        Expr::Encode { target_type: ty, value: Box::new(val) },
-    <name:IdentStr> => Expr::Ident(name),
+    <lo:@L> "address_of" <entity:IdentStr> "(" <args:CommaExprs> ")" <hi:@R> =>
+        Expr::at(ExprKind::AddressOf { entity_name: entity, args, with_params: vec![] }, Span::new(lo, hi)),
+    <lo:@L> "cam_encode" "<" <ty:Type> ">" "(" <val:ExprOr> ")" <hi:@R> =>
+        Expr::at(ExprKind::Encode { target_type: ty, value: Box::new(val) }, Span::new(lo, hi)),
+    <lo:@L> <name:IdentStr> <hi:@R> => Expr::at(ExprKind::Ident(name), Span::new(lo, hi)),
 };
 
 TestStep: TestStep = {
@@ -864,9 +867,9 @@ TestStep: TestStep = {
         TestStep::SetContext { namespace: ns, fields },
 
     "registry" <entity:IdentStr> "{" <fields:Comma<TestFieldAssign>> "}" => {
-        let mut code_hash = Expr::IntLiteral(cambrian_core::U256::ZERO);
-        let mut code_depth = Expr::IntLiteral(cambrian_core::U256::ZERO);
-        let mut wasm_hash = Expr::IntLiteral(cambrian_core::U256::ZERO);
+        let mut code_hash = Expr::new(ExprKind::IntLiteral(cambrian_core::U256::ZERO));
+        let mut code_depth = Expr::new(ExprKind::IntLiteral(cambrian_core::U256::ZERO));
+        let mut wasm_hash = Expr::new(ExprKind::IntLiteral(cambrian_core::U256::ZERO));
         for (name, val) in fields {
             match name.as_str() {
                 "code_hash" => code_hash = val,
@@ -878,7 +881,7 @@ TestStep: TestStep = {
         TestStep::SetRegistry { entity_name: entity, code_hash, code_depth, wasm_hash }
     },
 
-    "let" <name:IdentStr> <decl_ty:TypedLetDeclTy?> "=" <value:ExprOr> =>
+    "let" <name:IdentStr> <decl_ty:TypedLetDeclTy?> "=" <value:ValueExprOr> =>
         TestStep::Let { name, ty: decl_ty, value },
 
     "call" <route:IdentStr> "(" <args:CommaExprs> ")" =>
@@ -898,8 +901,17 @@ TestStep: TestStep = {
     "expect" <_kw:IdentStr> "{" <fields:Comma<TestExpectFieldAssign>> "}" =>
         TestStep::ExpectState { fields },
 
+    "expect" "throw" "platform::" <name:IdentStr> =>
+        TestStep::ExpectThrow { target: crate::ast::ExpectThrowRef::Platform(name) },
+
+    "expect" "throw" <name:IdentStr> "(" <args:CommaExprs> ")" =>
+        TestStep::ExpectThrow { target: crate::ast::ExpectThrowRef::Custom { name, args } },
+
+    "expect" "panic" <code:ExprOr> =>
+        TestStep::ExpectThrow { target: crate::ast::ExpectThrowRef::Panic(code) },
+
     "expect" "throw" <code:IntLitVal> =>?
-        Ok(TestStep::ExpectThrow { code: crate::ast::int_literal_to_u32(code)? }),
+        Ok(TestStep::ExpectThrow { target: crate::ast::ExpectThrowRef::Numeric(crate::ast::int_literal_to_u32(code)?) }),
 
     "expect" "emit" <event:IdentStr> "(" <args:CommaExprs> ")" =>
         TestStep::ExpectEmit { event_name: event, args },
@@ -913,14 +925,14 @@ TestStep: TestStep = {
     "expect" "return" "." <path:TestFieldPath> "==" <value:ExprOr> =>
         TestStep::ExpectReturnLens { path, value },
 
-    "expect" "return" "[" <idx:IntLitVal> "]" <tail:PathTail*> "==" <value:ExprOr> => {
-        let mut path = vec![PathSegment::Index(Expr::IntLiteral(idx))];
+    "expect" "return" "[" <ilo:@L> <idx:IntLitVal> <ihi:@R> "]" <tail:PathTail*> "==" <value:ExprOr> => {
+        let mut path = vec![PathSegment::Index(Expr::at(ExprKind::IntLiteral(idx), Span::new(ilo, ihi)))];
         path.extend(tail);
         TestStep::ExpectReturnLens { path, value }
     },
 
-    "expect" "return" "[" <key:IdentStr> "]" <tail:PathTail*> "==" <value:ExprOr> => {
-        let mut path = vec![PathSegment::Index(Expr::Ident(key))];
+    "expect" "return" "[" <ilo:@L> <key:IdentStr> <ihi:@R> "]" <tail:PathTail*> "==" <value:ExprOr> => {
+        let mut path = vec![PathSegment::Index(Expr::at(ExprKind::Ident(key), Span::new(ilo, ihi)))];
         path.extend(tail);
         TestStep::ExpectReturnLens { path, value }
     },
@@ -940,14 +952,14 @@ TestStep: TestStep = {
     "expect" "return" "." <path:TestFieldPath> <op:ExpectRelOp> <rhs:ExpectPredShift> <ands:ExpectAndSuffix*> <ors:ExpectOrSuffix*> =>
         expect_pred_rel(expr_from_field_path(expect_result_expr(), &path), op, rhs, ands, ors),
 
-    "expect" "return" "[" <idx:IntLitVal> "]" <tail:PathTail*> <op:ExpectRelOp> <rhs:ExpectPredShift> <ands:ExpectAndSuffix*> <ors:ExpectOrSuffix*> => {
-        let mut path = vec![PathSegment::Index(Expr::IntLiteral(idx))];
+    "expect" "return" "[" <ilo:@L> <idx:IntLitVal> <ihi:@R> "]" <tail:PathTail*> <op:ExpectRelOp> <rhs:ExpectPredShift> <ands:ExpectAndSuffix*> <ors:ExpectOrSuffix*> => {
+        let mut path = vec![PathSegment::Index(Expr::at(ExprKind::IntLiteral(idx), Span::new(ilo, ihi)))];
         path.extend(tail);
         expect_pred_rel(expr_from_field_path(expect_result_expr(), &path), op, rhs, ands, ors)
     },
 
-    "expect" "return" "[" <key:IdentStr> "]" <tail:PathTail*> <op:ExpectRelOp> <rhs:ExpectPredShift> <ands:ExpectAndSuffix*> <ors:ExpectOrSuffix*> => {
-        let mut path = vec![PathSegment::Index(Expr::Ident(key))];
+    "expect" "return" "[" <ilo:@L> <key:IdentStr> <ihi:@R> "]" <tail:PathTail*> <op:ExpectRelOp> <rhs:ExpectPredShift> <ands:ExpectAndSuffix*> <ors:ExpectOrSuffix*> => {
+        let mut path = vec![PathSegment::Index(Expr::at(ExprKind::Ident(key), Span::new(ilo, ihi)))];
         path.extend(tail);
         expect_pred_rel(expr_from_field_path(expect_result_expr(), &path), op, rhs, ands, ors)
     },
@@ -1002,6 +1014,8 @@ TestEffectDecl: TestEffect = {
         TestEffect::Send { message: Some(name), args, dest, send_options: None },
     "~>" <dest:ExprOr> =>
         TestEffect::Send { message: None, args: vec![], dest, send_options: None },
+    "deploy" <entity:IdentStr> "(" <args:CommaExprs> ")" =>
+        TestEffect::Deploy { entity, args, send_options: None },
     <name:IdentStr> "(" <args:CommaExprs> ")" =>
         TestEffect::PlatformEffect { name, args },
 };
@@ -1044,7 +1058,7 @@ TypeAliasDecl: TypeAlias = {
 // ===========================================================================
 
 ConstDecl: Const = {
-    <l:@L> "const" <name:IdentStr> ":" <ty:Type> "=" <value:ExprOr> <r:@R> => Const { name, ty, value, span: Span::new(l, r) },
+    <l:@L> "const" <name:IdentStr> ":" <ty:Type> "=" <value:ValueExprOr> <r:@R> => Const { name, ty, value, span: Span::new(l, r) },
 };
 
 // ===========================================================================
@@ -1281,7 +1295,7 @@ SingleFromClause: FromClause = {
 
 SdkParamsLit: Expr = {
     RecordLit,
-    "{" <fields:Comma<RecordFieldInit>> "}" => Expr::RecordConstruct(String::new(), fields),
+    <lo:@L> "{" <fields:Comma<RecordFieldInit>> "}" <hi:@R> => Expr::at(ExprKind::RecordConstruct(String::new(), fields), Span::new(lo, hi)),
 };
 
 WhereClauses: Vec<WhereClause> = {
@@ -1368,21 +1382,21 @@ RouteAction: RouteAction = {
         pattern: pat,
         value: val,
     },
-    "let" <pat:Pattern> "=" "if" <cond:ExprOr> "{" <then_body:BlockBody> "}"
-    <else_body:("else" "{" <BlockBody> "}")?> ";" => RouteAction::Let {
+    "let" <pat:Pattern> "=" <lo:@L> "if" <cond:ExprOr> "{" <then_body:BlockBody> "}"
+    <else_body:("else" "{" <BlockBody> "}")?> <hi:@R> ";" => RouteAction::Let {
         pattern: pat,
-        value: Expr::If(Box::new(cond), Box::new(then_body), else_body.map(|e| Box::new(e))),
+        value: Expr::at(ExprKind::If(Box::new(cond), Box::new(then_body), else_body.map(|e| Box::new(e))), Span::new(lo, hi)),
     },
-    "let" <pat:Pattern> "=" "match" <subject:ExprOr> "{" <arms:MatchArmList> "}" ";" => RouteAction::Let {
+    "let" <pat:Pattern> "=" <lo:@L> "match" <subject:ExprOr> "{" <arms:MatchArmList> "}" <hi:@R> ";" => RouteAction::Let {
         pattern: pat,
-        value: Expr::Match(Box::new(subject), arms),
+        value: Expr::at(ExprKind::Match(Box::new(subject), arms), Span::new(lo, hi)),
     },
     "let" <pat:Pattern> "=" "{" <val:BlockBody> "}" ";" => RouteAction::Let {
         pattern: pat,
         value: val,
     },
-    "var" <name:IdentStr> "=" <message:IdentStr> "(" <args:CommaExprs> ")" "~>" <dest:Expr> <opts:("with" <SendOptionsExpr>)?> ";"
-        => RouteAction::VarCall { name, message, args, dest, send_options: opts },
+    "var" <name:IdentStr> "=" <message:IdentStr> "(" <args:CommaExprs> ")" "~>" <dest:Expr> <opts:("with" <SendOptionsExpr>)?> <rm:(OnRevert <ThrowAction>)?> ";"
+        => crate::ast::RouteAction::with_on_revert(RouteAction::VarCall { name, message, args, dest, send_options: opts }, rm),
     "return" "(" <vals:CommaExprs> ")" => RouteAction::Return { values: vals },
     "if" <cond:Expr> "=>" "[" <then_acts:RouteActionList> "]"
     <else_acts:("else" "[" <RouteActionList> "]")?> => RouteAction::Conditional {
@@ -1395,12 +1409,12 @@ RouteAction: RouteAction = {
         iter,
         body,
     },
-    <message:IdentStr> "(" <args:CommaExprs> ")" "~>" <dest:Expr> <opts:("with" <SendOptionsExpr>)?> => RouteAction::Send {
+    <message:IdentStr> "(" <args:CommaExprs> ")" "~>" <dest:Expr> <opts:("with" <SendOptionsExpr>)?> <rm:(OnRevert <ThrowAction>)?> => crate::ast::RouteAction::with_on_revert(RouteAction::Send {
         message: Some(message),
         args,
         dest,
         send_options: opts,
-    },
+    }, rm),
     "~>" <dest:Expr> <opts:("with" <SendOptionsExpr>)?> => RouteAction::Send {
         message: None,
         args: vec![],
@@ -1435,6 +1449,18 @@ RouteAction: RouteAction = {
         tag,
         action: Box::new(action),
     },
+    ThrowAction,
+    "emit" <name:IdentStr> "(" <args:CommaExprs> ")" ";" => RouteAction::Emit {
+        event_name: name,
+        args,
+    },
+    "call" <name:IdentStr> "(" <args:CommaExprs> ")" => RouteAction::CallRoute {
+        name,
+        args,
+    },
+};
+
+ThrowAction: RouteAction = {
     "throw" <code:IntLitVal> =>? Ok(RouteAction::Throw {
         error_code: crate::ast::int_literal_to_u32(code)?,
     }),
@@ -1445,14 +1471,6 @@ RouteAction: RouteAction = {
     "throw" <name:IdentStr> => RouteAction::ThrowCustom {
         name,
         args: vec![],
-    },
-    "emit" <name:IdentStr> "(" <args:CommaExprs> ")" ";" => RouteAction::Emit {
-        event_name: name,
-        args,
-    },
-    "call" <name:IdentStr> "(" <args:CommaExprs> ")" => RouteAction::CallRoute {
-        name,
-        args,
     },
 };
 
@@ -1508,12 +1526,12 @@ MemberDecl: Member = {
 };
 
 PhasedTransformItem: (String, Expr, usize, usize) = {
-    <l:@L> <tag:IdentStr> ":" <body:ExprOr> <r:@R> => (tag.to_string(), body, l, r),
+    <l:@L> <tag:IdentStr> ":" <body:ValueExprOr> <r:@R> => (tag.to_string(), body, l, r),
     <l:@L> <tag:IdentStr> ":" "{" <body:BlockBody> "}" <r:@R> => (tag.to_string(), body, l, r),
 };
 
 MemberTransformDecl: Vec<MemberTransform> = {
-    <l:@L> "in" <route:IdentStr> "(" <params:CommaPatterns> ")" "=>" <body:ExprOr> <r:@R> => vec![MemberTransform {
+    <l:@L> "in" <route:IdentStr> "(" <params:CommaPatterns> ")" "=>" <body:ValueExprOr> <r:@R> => vec![MemberTransform {
         route_name: route,
         params,
         body,
@@ -1554,6 +1572,13 @@ SimpleType: Type = {
 
 GenericType: Type = {
     <name:IdentStr> "<" <params:Comma<Type>> ">" => Type::Generic(name, params),
+    "Address<" <params:Comma<Type>> ">" => Type::Generic("Address".to_string(), params),
+    // `Vec<Address<T>>`, `HashMap<K, Address<T>>`: the closing `>>` is one token.
+    <outer:IdentStr> "<" <init:(<Type> ",")*> "Address<" <inner_params:Comma<Type>> ">>" => {
+        let mut params = init;
+        params.push(Type::Generic("Address".to_string(), inner_params));
+        Type::Generic(outer, params)
+    },
     // Nested generics: HashMap<K, HashMap<K2, V2>> where >> is one token
     <outer:IdentStr> "<" <init:(<Type> ",")*> <inner:IdentStr> "<" <inner_params:Comma<Type>> ">>" => {
         let inner_type = Type::Generic(inner, inner_params);
@@ -1576,130 +1601,142 @@ TupleType: Type = {
 
 pub Expr: Expr = {
     ExprClosure,
-    ExprRange,
+    ExprRangeWith<RecordPrimary>,
 };
 
-ExprRange: Expr = {
-    <l:ExprOr> ".." <r:ExprOr> => Expr::Range(Box::new(l), Box::new(r)),
-    ExprOr,
+// A control head followed by `{` cannot consume an exterior record literal.
+// Delimited subexpressions still use Expr, so `if test(R { x: 1 }) { ... }`
+// and `match (R { x: 1 }) { ... }` are unambiguous.
+ExprRange: Expr = ExprRangeWith<ExprPrimary>;
+ExprOr: Expr = ExprOrWith<ExprPrimary>;
+ValueExprOr: Expr = ExprOrWith<RecordPrimary>;
+
+ExprRangeWith<Primary>: Expr = {
+    <lo:@L> <l:ExprOrWith<Primary>> ".." <r:ExprOrWith<Primary>> <hi:@R> => Expr::at(ExprKind::Range(Box::new(l), Box::new(r)), Span::new(lo, hi)),
+    ExprOrWith<Primary>,
 };
 
 ExprClosure: Expr = {
-    "|" <params:CommaPatterns> "|" <body:ExprOr> =>
-        Expr::Closure(params, Box::new(body)),
-    "|" <params:CommaPatterns> "|" <r:RecordLit> =>
-        Expr::Closure(params, Box::new(r)),
-    "|" <params:CommaPatterns> "|" "if" <cond:ExprOr> "{" <then_body:BlockBody> "}"
-    <else_body:("else" "{" <BlockBody> "}")?> =>
-        Expr::Closure(params, Box::new(
-            Expr::If(Box::new(cond), Box::new(then_body), else_body.map(|e| Box::new(e)))
-        )),
-    "|" <params:CommaPatterns> "|" "{" <body:BlockBody> "}" =>
-        Expr::Closure(params, Box::new(body)),
+    <lo:@L> "|" <params:CommaPatterns> "|" <body:ValueExprOr> <hi:@R> =>
+        Expr::at(ExprKind::Closure(params, Box::new(body)), Span::new(lo, hi)),
+    <lo:@L> "|" <params:CommaPatterns> "|" <ilo:@L> "if" <cond:ExprOr> "{" <then_body:BlockBody> "}"
+    <else_body:("else" "{" <BlockBody> "}")?> <hi:@R> =>
+        Expr::at(ExprKind::Closure(params, Box::new(Expr::at(
+            ExprKind::If(Box::new(cond), Box::new(then_body), else_body.map(|e| Box::new(e))),
+            Span::new(ilo, hi),
+        ))), Span::new(lo, hi)),
+    <lo:@L> "|" <params:CommaPatterns> "|" "{" <body:BlockBody> "}" <hi:@R> =>
+        Expr::at(ExprKind::Closure(params, Box::new(body)), Span::new(lo, hi)),
 };
 
 // Record construct/update: Name { field: val }
-// Parsed ONLY in specific unambiguous positions (let values, closure bodies,
-// block final expressions) — NOT in general ExprPrimary, to avoid LALR(1)
-// conflict with if-condition + brace.
+// Construction/update selection is unchanged; context only controls whether
+// the opening brace may be consumed at this expression level.
 RecordLit: Expr = {
-    <name:IdentStr> "{" <fields:Comma<RecordFieldInit>> "}" => {
-        if name.chars().next().map(|c| c.is_uppercase()).unwrap_or(false) {
-            Expr::RecordConstruct(name, fields)
+    <lo:@L> <name:IdentStr> <nhi:@R> "{" <fields:Comma<RecordFieldInit>> "}" <hi:@R> => {
+        let kind = if name.chars().next().map(|c| c.is_uppercase()).unwrap_or(false) {
+            ExprKind::RecordConstruct(name, fields)
         } else {
-            Expr::RecordUpdate(Box::new(Expr::Ident(name)), fields)
-        }
+            let base = Expr::at(ExprKind::Ident(name), Span::new(lo, nhi));
+            ExprKind::RecordUpdate(Box::new(base), fields)
+        };
+        Expr::at(kind, Span::new(lo, hi))
     },
 };
 
-ExprOr: Expr = {
-    <l:ExprOr> "||" <r:ExprAnd> => Expr::BinOp(Box::new(l), BinOp::Or, Box::new(r)),
-    ExprAnd,
+RecordPrimary: Expr = { RecordLit, ExprPrimary };
+
+ExprOrWith<Primary>: Expr = {
+    <lo:@L> <l:ExprOrWith<Primary>> "||" <r:ExprAndWith<Primary>> <hi:@R> => Expr::at(ExprKind::BinOp(Box::new(l), BinOp::Or, Box::new(r)), Span::new(lo, hi)),
+    ExprAndWith<Primary>,
 };
 
-ExprAnd: Expr = {
-    <l:ExprAnd> "&&" <r:ExprBitOr> => Expr::BinOp(Box::new(l), BinOp::And, Box::new(r)),
-    ExprBitOr,
+ExprAndWith<Primary>: Expr = {
+    <lo:@L> <l:ExprAndWith<Primary>> "&&" <r:ExprBitOrWith<Primary>> <hi:@R> => Expr::at(ExprKind::BinOp(Box::new(l), BinOp::And, Box::new(r)), Span::new(lo, hi)),
+    ExprBitOrWith<Primary>,
 };
 
-ExprBitOr: Expr = {
-    <l:ExprBitOr> "|" <r:ExprBitXor> => Expr::BinOp(Box::new(l), BinOp::BitOr, Box::new(r)),
-    ExprBitXor,
+ExprBitOrWith<Primary>: Expr = {
+    <lo:@L> <l:ExprBitOrWith<Primary>> "|" <r:ExprBitXorWith<Primary>> <hi:@R> => Expr::at(ExprKind::BinOp(Box::new(l), BinOp::BitOr, Box::new(r)), Span::new(lo, hi)),
+    ExprBitXorWith<Primary>,
 };
 
-ExprBitXor: Expr = {
-    <l:ExprBitXor> "^" <r:ExprBitAnd> => Expr::BinOp(Box::new(l), BinOp::BitXor, Box::new(r)),
-    ExprBitAnd,
+ExprBitXorWith<Primary>: Expr = {
+    <lo:@L> <l:ExprBitXorWith<Primary>> "^" <r:ExprBitAndWith<Primary>> <hi:@R> => Expr::at(ExprKind::BinOp(Box::new(l), BinOp::BitXor, Box::new(r)), Span::new(lo, hi)),
+    ExprBitAndWith<Primary>,
 };
 
-ExprBitAnd: Expr = {
-    <l:ExprBitAnd> "&" <r:ExprEq> => Expr::BinOp(Box::new(l), BinOp::BitAnd, Box::new(r)),
-    ExprEq,
+ExprBitAndWith<Primary>: Expr = {
+    <lo:@L> <l:ExprBitAndWith<Primary>> "&" <r:ExprEqWith<Primary>> <hi:@R> => Expr::at(ExprKind::BinOp(Box::new(l), BinOp::BitAnd, Box::new(r)), Span::new(lo, hi)),
+    ExprEqWith<Primary>,
 };
 
-ExprEq: Expr = {
-    <l:ExprEq> "==" <r:ExprCmp> => Expr::BinOp(Box::new(l), BinOp::Eq, Box::new(r)),
-    <l:ExprEq> "!=" <r:ExprCmp> => Expr::BinOp(Box::new(l), BinOp::Ne, Box::new(r)),
-    ExprCmp,
+ExprEqWith<Primary>: Expr = {
+    <lo:@L> <l:ExprEqWith<Primary>> "==" <r:ExprCmpWith<Primary>> <hi:@R> => Expr::at(ExprKind::BinOp(Box::new(l), BinOp::Eq, Box::new(r)), Span::new(lo, hi)),
+    <lo:@L> <l:ExprEqWith<Primary>> "!=" <r:ExprCmpWith<Primary>> <hi:@R> => Expr::at(ExprKind::BinOp(Box::new(l), BinOp::Ne, Box::new(r)), Span::new(lo, hi)),
+    ExprCmpWith<Primary>,
 };
 
-ExprCmp: Expr = {
-    <l:ExprCmp> "<" <r:ExprShift> => Expr::BinOp(Box::new(l), BinOp::Lt, Box::new(r)),
-    <l:ExprCmp> ">" <r:ExprShift> => Expr::BinOp(Box::new(l), BinOp::Gt, Box::new(r)),
-    <l:ExprCmp> "<=" <r:ExprShift> => Expr::BinOp(Box::new(l), BinOp::Le, Box::new(r)),
-    <l:ExprCmp> ">=" <r:ExprShift> => Expr::BinOp(Box::new(l), BinOp::Ge, Box::new(r)),
-    ExprShift,
+ExprCmpWith<Primary>: Expr = {
+    <lo:@L> <l:ExprCmpWith<Primary>> "<" <r:ExprShiftWith<Primary>> <hi:@R> => Expr::at(ExprKind::BinOp(Box::new(l), BinOp::Lt, Box::new(r)), Span::new(lo, hi)),
+    <lo:@L> <l:ExprCmpWith<Primary>> ">" <r:ExprShiftWith<Primary>> <hi:@R> => Expr::at(ExprKind::BinOp(Box::new(l), BinOp::Gt, Box::new(r)), Span::new(lo, hi)),
+    <lo:@L> <l:ExprCmpWith<Primary>> "<=" <r:ExprShiftWith<Primary>> <hi:@R> => Expr::at(ExprKind::BinOp(Box::new(l), BinOp::Le, Box::new(r)), Span::new(lo, hi)),
+    <lo:@L> <l:ExprCmpWith<Primary>> ">=" <r:ExprShiftWith<Primary>> <hi:@R> => Expr::at(ExprKind::BinOp(Box::new(l), BinOp::Ge, Box::new(r)), Span::new(lo, hi)),
+    ExprShiftWith<Primary>,
 };
 
-ExprShift: Expr = {
-    <l:ExprShift> "<<" <r:ExprAdd> => Expr::BinOp(Box::new(l), BinOp::Shl, Box::new(r)),
-    <l:ExprShift> ">>" <r:ExprAdd> => Expr::BinOp(Box::new(l), BinOp::Shr, Box::new(r)),
-    ExprAdd,
+ExprShiftWith<Primary>: Expr = {
+    <lo:@L> <l:ExprShiftWith<Primary>> "<<" <r:ExprAddWith<Primary>> <hi:@R> => Expr::at(ExprKind::BinOp(Box::new(l), BinOp::Shl, Box::new(r)), Span::new(lo, hi)),
+    <lo:@L> <l:ExprShiftWith<Primary>> ">>" <r:ExprAddWith<Primary>> <hi:@R> => Expr::at(ExprKind::BinOp(Box::new(l), BinOp::Shr, Box::new(r)), Span::new(lo, hi)),
+    ExprAddWith<Primary>,
 };
 
-ExprAdd: Expr = {
-    <l:ExprAdd> "+" <r:ExprMul> => Expr::BinOp(Box::new(l), BinOp::Add, Box::new(r)),
-    <l:ExprAdd> "-" <r:ExprMul> => Expr::BinOp(Box::new(l), BinOp::Sub, Box::new(r)),
-    <l:ExprAdd> "+%" <r:ExprMul> => Expr::BinOp(Box::new(l), BinOp::WrappingAdd, Box::new(r)),
-    <l:ExprAdd> "-%" <r:ExprMul> => Expr::BinOp(Box::new(l), BinOp::WrappingSub, Box::new(r)),
-    ExprMul,
+ExprAddWith<Primary>: Expr = {
+    <lo:@L> <l:ExprAddWith<Primary>> "+" <r:ExprMulWith<Primary>> <hi:@R> => Expr::at(ExprKind::BinOp(Box::new(l), BinOp::Add, Box::new(r)), Span::new(lo, hi)),
+    <lo:@L> <l:ExprAddWith<Primary>> "-" <r:ExprMulWith<Primary>> <hi:@R> => Expr::at(ExprKind::BinOp(Box::new(l), BinOp::Sub, Box::new(r)), Span::new(lo, hi)),
+    <lo:@L> <l:ExprAddWith<Primary>> "+%" <r:ExprMulWith<Primary>> <hi:@R> => Expr::at(ExprKind::BinOp(Box::new(l), BinOp::WrappingAdd, Box::new(r)), Span::new(lo, hi)),
+    <lo:@L> <l:ExprAddWith<Primary>> "-%" <r:ExprMulWith<Primary>> <hi:@R> => Expr::at(ExprKind::BinOp(Box::new(l), BinOp::WrappingSub, Box::new(r)), Span::new(lo, hi)),
+    ExprMulWith<Primary>,
 };
 
-ExprMul: Expr = {
-    <l:ExprMul> "*" <r:ExprCast> => Expr::BinOp(Box::new(l), BinOp::Mul, Box::new(r)),
-    <l:ExprMul> "/" <r:ExprCast> => Expr::BinOp(Box::new(l), BinOp::Div, Box::new(r)),
-    <l:ExprMul> "%" <r:ExprCast> => Expr::BinOp(Box::new(l), BinOp::Mod, Box::new(r)),
-    <l:ExprMul> "*%" <r:ExprCast> => Expr::BinOp(Box::new(l), BinOp::WrappingMul, Box::new(r)),
-    ExprCast,
+ExprMulWith<Primary>: Expr = {
+    <lo:@L> <l:ExprMulWith<Primary>> "*" <r:ExprCastWith<Primary>> <hi:@R> => Expr::at(ExprKind::BinOp(Box::new(l), BinOp::Mul, Box::new(r)), Span::new(lo, hi)),
+    <lo:@L> <l:ExprMulWith<Primary>> "/" <r:ExprCastWith<Primary>> <hi:@R> => Expr::at(ExprKind::BinOp(Box::new(l), BinOp::Div, Box::new(r)), Span::new(lo, hi)),
+    <lo:@L> <l:ExprMulWith<Primary>> "%" <r:ExprCastWith<Primary>> <hi:@R> => Expr::at(ExprKind::BinOp(Box::new(l), BinOp::Mod, Box::new(r)), Span::new(lo, hi)),
+    <lo:@L> <l:ExprMulWith<Primary>> "*%" <r:ExprCastWith<Primary>> <hi:@R> => Expr::at(ExprKind::BinOp(Box::new(l), BinOp::WrappingMul, Box::new(r)), Span::new(lo, hi)),
+    ExprCastWith<Primary>,
 };
 
-ExprCast: Expr = {
-    <e:ExprCast> "as" <t:SimpleType> => Expr::Cast(Box::new(e), t),
-    ExprUnary,
+ExprCastWith<Primary>: Expr = {
+    <lo:@L> <e:ExprCastWith<Primary>> "as" <t:SimpleType> <hi:@R> => Expr::at(ExprKind::Cast(Box::new(e), t), Span::new(lo, hi)),
+    // C37 / C49: the checked cast to an `extern entity` interface address.
+    <lo:@L> <e:ExprCastWith<Primary>> "as" "Address<" <params:Comma<Type>> ">" <hi:@R> => Expr::at(ExprKind::Cast(Box::new(e), normalize_type(&Type::Generic("Address".to_string(), params))), Span::new(lo, hi)),
+    ExprUnaryWith<Primary>,
 };
 
-ExprUnary: Expr = {
-    "!" <e:ExprUnary> => Expr::UnaryOp(UnaryOp::Not, Box::new(e)),
-    "*" <e:ExprUnary> => Expr::UnaryOp(UnaryOp::Deref, Box::new(e)),
-    "-" <e:ExprUnary> => Expr::UnaryOp(UnaryOp::Neg, Box::new(e)),
-    ExprPostfix,
+ExprUnaryWith<Primary>: Expr = {
+    <lo:@L> "!" <e:ExprUnaryWith<Primary>> <hi:@R> => Expr::at(ExprKind::UnaryOp(UnaryOp::Not, Box::new(e)), Span::new(lo, hi)),
+    <lo:@L> "*" <e:ExprUnaryWith<Primary>> <hi:@R> => Expr::at(ExprKind::UnaryOp(UnaryOp::Deref, Box::new(e)), Span::new(lo, hi)),
+    <lo:@L> "-" <e:ExprUnaryWith<Primary>> <hi:@R> => Expr::at(ExprKind::UnaryOp(UnaryOp::Neg, Box::new(e)), Span::new(lo, hi)),
+    ExprPostfixWith<Primary>,
 };
 
-ExprPostfix: Expr = {
+ExprPostfixWith<Primary>: Expr = {
     // Dot-access with optional args: expr.name or expr.name(args)
-    <e:ExprPostfix> "." <name:IdentStr> <args:DotCallArgs?> => {
-        match args {
-            Some(a) => Expr::MethodCall(Box::new(e), name, a),
-            None => Expr::FieldAccess(Box::new(e), name),
-        }
+    <lo:@L> <e:ExprPostfixWith<Primary>> "." <name:IdentStr> <args:DotCallArgs?> <hi:@R> => {
+        let kind = match args {
+            Some(a) => ExprKind::MethodCall(Box::new(e), name, a),
+            None => ExprKind::FieldAccess(Box::new(e), name),
+        };
+        Expr::at(kind, Span::new(lo, hi))
     },
     // Tuple field access: expr.0, expr.1
-    <e:ExprPostfix> "." <idx:IntLitVal> =>
-        Expr::FieldAccess(Box::new(e), idx.to_string()),
+    <lo:@L> <e:ExprPostfixWith<Primary>> "." <idx:IntLitVal> <hi:@R> =>
+        Expr::at(ExprKind::FieldAccess(Box::new(e), idx.to_string()), Span::new(lo, hi)),
     // Index access: expr[idx]
-    <e:ExprPostfix> "[" <idx:Expr> "]" =>
-        Expr::Index(Box::new(e), Box::new(idx)),
-    ExprPrimary,
+    <lo:@L> <e:ExprPostfixWith<Primary>> "[" <idx:Expr> "]" <hi:@R> =>
+        Expr::at(ExprKind::Index(Box::new(e), Box::new(idx)), Span::new(lo, hi)),
+    Primary,
 };
 
 DotCallArgs: Vec<Expr> = {
@@ -1707,66 +1744,66 @@ DotCallArgs: Vec<Expr> = {
 };
 
 ExprPrimary: Expr = {
-    <v:IntLitVal> => Expr::IntLiteral(v),
-    <v:HexLitVal> => Expr::IntLiteral(v),
-    <v:BinLitVal> => Expr::IntLiteral(v),
-    <s:StrValue> => Expr::StringLiteral(s),
-    <b:BytesLitVal> => Expr::BytesLiteral(b),
-    "true" => Expr::BoolLiteral(true),
-    "false" => Expr::BoolLiteral(false),
+    <lo:@L> <v:IntLitVal> <hi:@R> => Expr::at(ExprKind::IntLiteral(v), Span::new(lo, hi)),
+    <lo:@L> <v:HexLitVal> <hi:@R> => Expr::at(ExprKind::IntLiteral(v), Span::new(lo, hi)),
+    <lo:@L> <v:BinLitVal> <hi:@R> => Expr::at(ExprKind::IntLiteral(v), Span::new(lo, hi)),
+    <lo:@L> <s:StrValue> <hi:@R> => Expr::at(ExprKind::StringLiteral(s), Span::new(lo, hi)),
+    <lo:@L> <b:BytesLitVal> <hi:@R> => Expr::at(ExprKind::BytesLiteral(b), Span::new(lo, hi)),
+    <lo:@L> "true" <hi:@R> => Expr::at(ExprKind::BoolLiteral(true), Span::new(lo, hi)),
+    <lo:@L> "false" <hi:@R> => Expr::at(ExprKind::BoolLiteral(false), Span::new(lo, hi)),
 
     // Array literal as function-like: array(1, 2, 3)
-    "array" "(" <elems:CommaExprs> ")" => Expr::ArrayLit(elems),
+    <lo:@L> "array" "(" <elems:CommaExprs> ")" <hi:@R> => Expr::at(ExprKind::ArrayLit(elems), Span::new(lo, hi)),
 
     // Temporal ref: ^name
-    "^" <name:IdentStr> => Expr::TemporalRef(name),
+    <lo:@L> "^" <name:IdentStr> <hi:@R> => Expr::at(ExprKind::TemporalRef(name), Span::new(lo, hi)),
 
     // Macro ref: @name(args)
-    "@" <name:IdentStr> "(" <args:CommaExprs> ")" => Expr::MacroRef(name, args),
+    <lo:@L> "@" <name:IdentStr> "(" <args:CommaExprs> ")" <hi:@R> => Expr::at(ExprKind::MacroRef(name, args), Span::new(lo, hi)),
 
     // msg::field
-    "msg::" <field:IdentStr> => Expr::MsgField(field),
+    <lo:@L> "msg::" <field:IdentStr> <hi:@R> => Expr::at(ExprKind::MsgField(field), Span::new(lo, hi)),
 
     // sys::field
-    "sys::" <field:IdentStr> => Expr::SysField(field),
+    <lo:@L> "sys::" <field:IdentStr> <hi:@R> => Expr::at(ExprKind::SysField(field), Span::new(lo, hi)),
 
     // trace::call(route) — `trace::count(deposit)`, `trace::lastWas(withdraw)`
-    "trace::" <name:IdentStr> "(" <route:IdentStr> ")" =>
-        Expr::TraceCall { name, route },
+    <lo:@L> "trace::" <name:IdentStr> "(" <route:IdentStr> ")" <hi:@R> =>
+        Expr::at(ExprKind::TraceCall { name, route }, Span::new(lo, hi)),
 
     // trace::field — `trace::length`
-    "trace::" <field:IdentStr> => Expr::TraceField(field),
+    <lo:@L> "trace::" <field:IdentStr> <hi:@R> => Expr::at(ExprKind::TraceField(field), Span::new(lo, hi)),
 
     // Empty collection: {}
-    "{" "}" => Expr::EmptyCollection,
+    <lo:@L> "{" "}" <hi:@R> => Expr::at(ExprKind::EmptyCollection, Span::new(lo, hi)),
 
     // some(expr) / none
-    "some" "(" <e:Expr> ")" => Expr::Some(Box::new(e)),
-    "none" => Expr::None,
+    <lo:@L> "some" "(" <e:Expr> ")" <hi:@R> => Expr::at(ExprKind::Some(Box::new(e)), Span::new(lo, hi)),
+    <lo:@L> "none" <hi:@R> => Expr::at(ExprKind::None, Span::new(lo, hi)),
 
     // std::module::fn(args) — standard library (see docs/STDLIB.md)
-    <ns:IdentStr> "::" <sub:IdentStr> "::" <fn_name:IdentStr> "(" <args:CommaExprs> ")" =>
-        Expr::NamespacedCall { namespace: format!("{}::{}", ns, sub), name: fn_name, args, type_params: vec![] },
+    <lo:@L> <ns:IdentStr> "::" <sub:IdentStr> "::" <fn_name:IdentStr> "(" <args:CommaExprs> ")" <hi:@R> =>
+        Expr::at(ExprKind::NamespacedCall { namespace: format!("{}::{}", ns, sub), name: fn_name, args, type_params: vec![] }, Span::new(lo, hi)),
 
     // SDK namespaced call with type params (turbofish): gosh::decode::<String, address>(cell)
-    <ns:IdentStr> "::" <name:IdentStr> "::" "<" <tps:Comma<Type>> ">" "(" <args:CommaExprs> ")" =>
-        Expr::NamespacedCall { namespace: ns, name, args, type_params: tps },
+    <lo:@L> <ns:IdentStr> "::" <name:IdentStr> "::" "<" <tps:Comma<Type>> ">" "(" <args:CommaExprs> ")" <hi:@R> =>
+        Expr::at(ExprKind::NamespacedCall { namespace: ns, name, args, type_params: tps }, Span::new(lo, hi)),
 
     // Enum variant with data OR SDK namespaced call: Name::Ident(args)
-    <enum_name:IdentStr> "::" <variant:IdentStr> "(" <args:CommaExprs> ")" =>
-        Expr::EnumVariantWithData(enum_name, variant, args),
+    <lo:@L> <enum_name:IdentStr> "::" <variant:IdentStr> "(" <args:CommaExprs> ")" <hi:@R> =>
+        Expr::at(ExprKind::EnumVariantWithData(enum_name, variant, args), Span::new(lo, hi)),
 
     // Enum variant (unit) OR SDK namespaced prop: EnumName::Variant or gosh::code
-    <enum_name:IdentStr> "::" <variant:IdentStr> => Expr::EnumVariant(enum_name, variant),
+    <lo:@L> <enum_name:IdentStr> "::" <variant:IdentStr> <hi:@R> => Expr::at(ExprKind::EnumVariant(enum_name, variant), Span::new(lo, hi)),
 
     // Function call: ident(args)
-    <name:IdentStr> "(" <args:CommaExprs> ")" => Expr::FnCall(name, args),
+    <lo:@L> <name:IdentStr> "(" <args:CommaExprs> ")" <hi:@R> => Expr::at(ExprKind::FnCall(name, args), Span::new(lo, hi)),
 
     // Tuple: (expr, expr, ...)
-    "(" <first:Expr> "," <rest:Comma<Expr>> ")" => {
+    <lo:@L> "(" <first:Expr> "," <rest:Comma<Expr>> ")" <hi:@R> => {
         let mut v = vec![first];
         v.extend(rest);
-        Expr::Tuple(v)
+        Expr::at(ExprKind::Tuple(v), Span::new(lo, hi))
     },
 
     // Parenthesized: (expr)
@@ -1774,15 +1811,15 @@ ExprPrimary: Expr = {
 
     // Test-only: address_of Entity(identity_args...)
     // Uses _ctx.pubkey for address computation. Set via `msg { pubkey: pk }` before.
-    "address_of" <entity:IdentStr> "(" <args:CommaExprs> ")" =>
-        Expr::AddressOf { entity_name: entity, args, with_params: vec![] },
+    <lo:@L> "address_of" <entity:IdentStr> "(" <args:CommaExprs> ")" <hi:@R> =>
+        Expr::at(ExprKind::AddressOf { entity_name: entity, args, with_params: vec![] }, Span::new(lo, hi)),
 
     // Test-only: cam_encode<Type>(value) — serialize value into CamData
-    "cam_encode" "<" <ty:Type> ">" "(" <val:ExprOr> ")" =>
-        Expr::Encode { target_type: ty, value: Box::new(val) },
+    <lo:@L> "cam_encode" "<" <ty:Type> ">" "(" <val:ExprOr> ")" <hi:@R> =>
+        Expr::at(ExprKind::Encode { target_type: ty, value: Box::new(val) }, Span::new(lo, hi)),
 
     // Identifier (plain)
-    <name:IdentStr> => Expr::Ident(name),
+    <lo:@L> <name:IdentStr> <hi:@R> => Expr::at(ExprKind::Ident(name), Span::new(lo, hi)),
 };
 
 RecordFieldInit: (String, Expr) = {
@@ -1791,7 +1828,7 @@ RecordFieldInit: (String, Expr) = {
 
 SendOptionsExpr: Expr = {
     RecordLit,
-    "{" <fields:Comma<RecordFieldInit>> "}" => Expr::RecordConstruct(String::new(), fields),
+    <lo:@L> "{" <fields:Comma<RecordFieldInit>> "}" <hi:@R> => Expr::at(ExprKind::RecordConstruct(String::new(), fields), Span::new(lo, hi)),
     ExprOr,
 };
 
@@ -1803,19 +1840,18 @@ SendOptionsExpr: Expr = {
 // not in the general Expr chain. This keeps `{` out of Expr's follow set.
 pub BlockBody: Expr = {
     <e:Expr> => e,
-    RecordLit,
     "if" <cond:ExprOr> "{" <then_body:BlockBody> "}"
-    <else_body:("else" "{" <BlockBody> "}")?> =>
-        Expr::If(Box::new(cond), Box::new(then_body), else_body.map(|e| Box::new(e))),
-    "match" <subject:ExprOr> "{" <arms:MatchArmList> "}" =>
-        Expr::Match(Box::new(subject), arms),
-    "for" <pat:Pattern> "in" <iter:ExprRange> "{" <body:BlockBody> "}" =>
-        Expr::For(pat, Box::new(iter), Box::new(body)),
+    <lo:@L> <else_body:("else" "{" <BlockBody> "}")?> <hi:@R> =>
+        Expr::at(ExprKind::If(Box::new(cond), Box::new(then_body), else_body.map(|e| Box::new(e))), Span::new(lo, hi)),
+    <lo:@L> "match" <subject:ExprOr> "{" <arms:MatchArmList> "}" <hi:@R> =>
+        Expr::at(ExprKind::Match(Box::new(subject), arms), Span::new(lo, hi)),
+    <lo:@L> "for" <pat:Pattern> "in" <iter:ExprRange> "{" <body:BlockBody> "}" <hi:@R> =>
+        Expr::at(ExprKind::For(pat, Box::new(iter), Box::new(body)), Span::new(lo, hi)),
     "{" <inner:BlockBody> "}" => inner,
-    <stmts:LetStmt+> <final_expr:BlockFinalExpr> => {
+    <stmts:LetStmt+> <final_expr:BlockFinalExpr> <hi:@R> => {
         let mut result = final_expr;
-        for (pat, val) in stmts.into_iter().rev() {
-            result = Expr::Let(pat, Box::new(val), Box::new(result));
+        for (lo, pat, val) in stmts.into_iter().rev() {
+            result = Expr::at(ExprKind::Let(pat, Box::new(val), Box::new(result)), Span::new(lo, hi));
         }
         result
     },
@@ -1824,14 +1860,13 @@ pub BlockBody: Expr = {
 // Final expression in a block (after let-bindings) — can be Expr, if, or record
 BlockFinalExpr: Expr = {
     <e:Expr> => e,
-    RecordLit,
     "if" <cond:ExprOr> "{" <then_body:BlockBody> "}"
-    <else_body:("else" "{" <BlockBody> "}")?> =>
-        Expr::If(Box::new(cond), Box::new(then_body), else_body.map(|e| Box::new(e))),
-    "match" <subject:ExprOr> "{" <arms:MatchArmList> "}" =>
-        Expr::Match(Box::new(subject), arms),
-    "for" <pat:Pattern> "in" <iter:ExprRange> "{" <body:BlockBody> "}" =>
-        Expr::For(pat, Box::new(iter), Box::new(body)),
+    <lo:@L> <else_body:("else" "{" <BlockBody> "}")?> <hi:@R> =>
+        Expr::at(ExprKind::If(Box::new(cond), Box::new(then_body), else_body.map(|e| Box::new(e))), Span::new(lo, hi)),
+    <lo:@L> "match" <subject:ExprOr> "{" <arms:MatchArmList> "}" <hi:@R> =>
+        Expr::at(ExprKind::Match(Box::new(subject), arms), Span::new(lo, hi)),
+    <lo:@L> "for" <pat:Pattern> "in" <iter:ExprRange> "{" <body:BlockBody> "}" <hi:@R> =>
+        Expr::at(ExprKind::For(pat, Box::new(iter), Box::new(body)), Span::new(lo, hi)),
     "{" <inner:BlockBody> "}" => inner,
 };
 
@@ -1857,15 +1892,14 @@ MatchPatternDecl: MatchPattern = {
     <name:IdentStr> => MatchPattern::Ident(name),
 };
 
-LetStmt: (Pattern, Expr) = {
-    "let" <pat:Pattern> "=" <val:Expr> ";" => (pat, val),
-    "let" <pat:Pattern> "=" <val:RecordLit> ";" => (pat, val),
-    "let" <pat:Pattern> "=" "if" <cond:ExprOr> "{" <then_body:BlockBody> "}"
-    <else_body:("else" "{" <BlockBody> "}")?> ";" =>
-        (pat, Expr::If(Box::new(cond), Box::new(then_body), else_body.map(|e| Box::new(e)))),
-    "let" <pat:Pattern> "=" "match" <subject:ExprOr> "{" <arms:MatchArmList> "}" ";" =>
-        (pat, Expr::Match(Box::new(subject), arms)),
-    "let" <pat:Pattern> "=" "{" <val:BlockBody> "}" ";" => (pat, val),
+LetStmt: (usize, Pattern, Expr) = {
+    <l:@L> "let" <pat:Pattern> "=" <val:Expr> ";" => (l, pat, val),
+    <l:@L> "let" <pat:Pattern> "=" <lo:@L> "if" <cond:ExprOr> "{" <then_body:BlockBody> "}"
+    <else_body:("else" "{" <BlockBody> "}")?> <hi:@R> ";" =>
+        (l, pat, Expr::at(ExprKind::If(Box::new(cond), Box::new(then_body), else_body.map(|e| Box::new(e))), Span::new(lo, hi))),
+    <l:@L> "let" <pat:Pattern> "=" <lo:@L> "match" <subject:ExprOr> "{" <arms:MatchArmList> "}" <hi:@R> ";" =>
+        (l, pat, Expr::at(ExprKind::Match(Box::new(subject), arms), Span::new(lo, hi))),
+    <l:@L> "let" <pat:Pattern> "=" "{" <val:BlockBody> "}" ";" => (l, pat, val),
 };
 
 // ===========================================================================

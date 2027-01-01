@@ -3,6 +3,9 @@
 
 //! P1 — invariant `deploy { }` harness parity (Lean scoped bootstrap + EVM factory/prank).
 
+#[path = "harness/tools.rs"]
+mod tools;
+use tools::{has_forge, has_lake};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
@@ -10,14 +13,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use cambrian_transpiler::codegen::{EvmSolidityBackend, LeanBackend, OutputBackend};
 use cambrian_transpiler::project::Project;
-#[cfg(feature = "revm")]
-use cambrian_transpiler::{
-    codegen::{
-        cargo_fuzz_codegen::generate_revm_fuzz_targets,
-        evm_revm_test_codegen::generate_revm_tests,
-    },
-    project::{CoverageFuzzConfig, FuzzConfig, InvariantConfig, RevmTestConfig},
-};
 
 const DEPLOY_HEX: &str =
     "0x0000000000000000000000000000000000000000000000000000000000000d01";
@@ -50,14 +45,6 @@ fn unique_out(tag: &str) -> PathBuf {
         std::process::id(),
         n
     ))
-}
-
-fn has_forge() -> bool {
-    Command::new("forge")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
 }
 
 fn load_evm_files() -> HashMap<String, String> {
@@ -174,86 +161,117 @@ fn forge_invariant_supply_cap_runs_green() {
     assert!(forge.status.success(), "forge invariant must pass:\n{log}");
 }
 
-#[cfg(feature = "revm")]
-fn load_revm_invariant_rs() -> String {
-    let yaml = fixture_dir().join("project.evm.yaml");
+// ── Init pins after the constructor ────────────────────────────────────────
+//
+// Foundry's `setUp` deploys through the factory, then `vm.store`s the
+// `init { … }` pins: the constructor runs on fresh storage and a pin wins over
+// what it wrote. Lean does the same off the predictable profile.
+
+fn pins_fixture_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/invariant_pins_after_ctor")
+}
+
+fn gen_pins_fixture(yaml: &str) -> HashMap<String, String> {
+    let yaml = pins_fixture_dir().join(yaml);
     let project = Project::load(&yaml).unwrap_or_else(|e| panic!("load: {e}"));
-    let files = generate_revm_tests(
-        &project.merged,
-        "mint_token",
-        true,
-        &RevmTestConfig {
-            enabled: true,
-            ..Default::default()
-        },
-        &FuzzConfig::default(),
-        &InvariantConfig::default(),
-    );
-    files
-        .into_iter()
-        .find(|(p, _)| p == "revm-tests/tests/mint_token.rs")
-        .map(|(_, c)| c)
-        .expect("revm-tests/tests/mint_token.rs")
+    if yaml.ends_with("project.lean.yaml") {
+        LeanBackend::default().gen_project(&project).into_iter().collect()
+    } else {
+        EvmSolidityBackend { deterministic_addresses: true }.gen_project(&project).into_iter().collect()
+    }
 }
 
-#[cfg(feature = "revm")]
+fn write_files(out_dir: &std::path::Path, files: &HashMap<String, String>) {
+    let _ = std::fs::remove_dir_all(out_dir);
+    for (rel, contents) in files {
+        let path = out_dir.join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("mkdir");
+        }
+        std::fs::write(path, contents).expect("write");
+    }
+}
+
+/// The invariant's statement at `trace = []`, i.e. the world `setUp` leaves.
+/// Before the fix the constructor ran over the pins and `m_cap` was 7 here.
+const PINS_AT_EMPTY_TRACE: &str = r#"import Lean
+import Cambrian.Generated.PinOverSpec
+open Lean Meta Elab Term in
+elab "at_empty_trace% " n:ident : term => do
+  let ci ← getConstInfo (← realizeGlobalConstNoOverload n)
+  let .forallE _ ty body _ := ci.type | throwError "not a ∀"
+  return body.instantiate1 (mkApp (mkConst ``List.nil [levelZero]) ty.appArg!)
+open PinOver.Spec.Invariants.pin_wins_over_the_constructor in
+example : at_empty_trace% pin_wins_over_the_constructor := by
+  intros
+  simp_all [runTrace, cambrian_route_simp, cambrian_member_simp, cambrian_pre_simp, cambrian_except_simp, Cambrian.Generated.World.pinOver, Cambrian.Generated.World.withPinOver, cambrian_bitvec_simp]
+"#;
+
 #[test]
-fn revm_proptest_uses_deploy_factory_and_initialize_sender() {
-    let rs = load_revm_invariant_rs();
-    let deploy_addr = "address!(\"0x0000000000000000000000000000000000000d01\")";
+fn lean_init_pins_are_written_after_the_constructor() {
+    let files = gen_pins_fixture("project.lean.yaml");
+    let spec = files
+        .iter()
+        .find(|(p, _)| p.ends_with("PinOverSpec.lean"))
+        .map(|(_, c)| c.as_str())
+        .expect("PinOverSpec.lean");
+    let start = spec.find("theorem pin_wins_over_the_constructor").expect("theorem");
+    let thm = &spec[start..];
     assert!(
-        rs.contains("let ctor: Bytes = (") && rs.contains(deploy_addr),
-        "det factory must be deploy address:\n{rs}"
+        thm.contains("Cambrian.Generated.World.withPinOver Cambrian.Generated.World.default inst PinOver.State.default\n"),
+        "the constructor must run on fresh state:\n{thm}"
     );
+    let ctor = thm.find("PinOver.Routes.constructor w inst").expect("constructor bootstrap");
+    let pins = thm
+        .find("let w := Cambrian.Generated.World.withPinOver w inst ({ (Cambrian.Generated.World.pinOver w inst) with m_cap := 5, m_seed := 3 })")
+        .unwrap_or_else(|| panic!("pins written over the constructed world:\n{thm}"));
+    let run = thm.find("runTrace w inst ctx trace").expect("runTrace");
+    assert!(ctor < pins && pins < run, "order must be constructor, pins, trace:\n{thm}");
+
+    if std::env::var("CAMBRIAN_TEST_LEAN_BUILD").is_err() || !has_lake() {
+        return;
+    }
+    let out_dir = unique_out("pins-lean");
+    write_files(&out_dir, &files);
+    let build = Command::new("lake").arg("build").current_dir(&out_dir).output().expect("lake build");
     assert!(
-        rs.contains(&format!("t.set_sender({deploy_addr})")),
-        "initialize must run as deploy sender:\n{rs}"
+        build.status.success(),
+        "lake build:\n{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
     );
-    assert!(
-        rs.contains(&format!("initializeCall {{ mint_to: {deploy_addr} }}")),
-        "ctor address arg must come from deploy:\n{rs}"
-    );
-    assert!(
-        rs.contains("_senders")
-            && rs.contains("address!(\"0x0000000000000000000000000000000000000a01\")")
-            && rs.contains("address!(\"0x0000000000000000000000000000000000000a02\")"),
-        "revm trace pool must list senders only:\n{rs}"
-    );
+    std::fs::write(out_dir.join("PinsCheck.lean"), PINS_AT_EMPTY_TRACE).expect("check file");
+    let check = Command::new("lake")
+        .args(["env", "lean", "PinsCheck.lean"])
+        .current_dir(&out_dir)
+        .output()
+        .expect("lake env lean");
+    let log = format!("{}{}", String::from_utf8_lossy(&check.stdout), String::from_utf8_lossy(&check.stderr));
+    let _ = std::fs::remove_dir_all(&out_dir);
+    assert!(check.status.success() && !log.contains("error"), "the pin must win at the empty trace:\n{log}");
 }
 
-#[cfg(feature = "revm")]
-fn load_cargo_fuzz_target_rs() -> String {
-    let yaml = fixture_dir().join("project.evm.yaml");
-    let project = Project::load(&yaml).unwrap_or_else(|e| panic!("load: {e}"));
-    let files = generate_revm_fuzz_targets(
-        &project.merged,
-        "mint_token",
-        &CoverageFuzzConfig {
-            enabled: true,
-            ..Default::default()
-        },
-        &InvariantConfig::default(),
-        true,
-    );
-    files
-        .into_iter()
-        .find(|(p, _)| p.contains("fuzz_targets"))
-        .map(|(_, c)| c)
-        .expect("cargo-fuzz target")
-}
-
-#[cfg(feature = "revm")]
 #[test]
-fn cargo_fuzz_revm_uses_deploy_setup_not_early_return() {
-    let rs = load_cargo_fuzz_target_rs();
-    let deploy_addr = "address!(\"0x0000000000000000000000000000000000000d01\")";
-    assert!(
-        !rs.contains("EVM-only (PL-F-INV-04 P1c); Acki Nacki fuzz skipped"),
-        "revm cargo-fuzz must not punt explicit deploy:\n{rs}"
+fn forge_init_pins_win_over_the_constructor() {
+    if !has_forge() {
+        eprintln!("skip forge_init_pins_win_over_the_constructor (forge not on PATH)");
+        return;
+    }
+    let out_dir = unique_out("pins-forge");
+    write_files(&out_dir, &gen_pins_fixture("project.evm.yaml"));
+    std::fs::write(out_dir.join("foundry.toml"), FOUNDRY_TOML).expect("foundry.toml");
+    cambrian_transpiler::codegen::evm_test_codegen::install_forge_std(&out_dir)
+        .unwrap_or_else(|e| panic!("forge-std: {e}"));
+    let forge = Command::new("forge")
+        .args(["test", "--match-contract", "Invariant_PinOver", "-vv", "--root"])
+        .arg(&out_dir)
+        .output()
+        .expect("forge test");
+    let log = format!(
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&forge.stdout),
+        String::from_utf8_lossy(&forge.stderr)
     );
-    assert!(
-        rs.contains(&format!("t.set_sender({deploy_addr})"))
-            && rs.contains(&format!("initializeCall {{ mint_to: {deploy_addr} }}")),
-        "cargo-fuzz must mirror revm deploy setup:\n{rs}"
-    );
+    let _ = std::fs::remove_dir_all(&out_dir);
+    assert!(forge.status.success() && log.contains("[PASS]"), "forge invariant must pass:\n{log}");
 }

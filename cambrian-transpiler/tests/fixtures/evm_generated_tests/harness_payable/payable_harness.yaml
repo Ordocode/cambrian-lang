@@ -1,0 +1,8 @@
+# Copyright (C) 2025-2026 The Cambrian Authors
+# SPDX-License-Identifier: GPL-3.0-only
+
+name: payable_harness
+target: evm
+deterministic_addresses: true
+sources: [payable_harness.cam]
+output_dir: out_payable_harness

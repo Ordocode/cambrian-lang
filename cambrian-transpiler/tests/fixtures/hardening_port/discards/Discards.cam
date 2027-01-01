@@ -1,0 +1,68 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// A discarded value still evaluates: a failure in it reverts the route.
+entity Discards {
+    routes {
+        #[factory_only] constructor() => []
+        plain(denominator: U256, value: U256) => []
+        projected(denominator: U256, value: U256) => []
+        borrowed(denominator: U256, value: U256) => []
+        scalarBorrowed(denominator: U256, value: U256) => []
+        view read() -> U256 => [return(m_values[7])]
+    }
+    m_values: HashMap<U256, U256> {
+        in constructor() => HashMap::new()
+        in plain(denominator, value) => {
+            let _ = 1 / denominator;
+            m_values.insert(7, value)
+        }
+        in projected(denominator, value) => {
+            let _ = (1 / denominator, value as u8).0;
+            m_values.insert(7, value)
+        }
+        in borrowed(denominator, value) => {
+            let _hidden = (m_values, 1 / denominator);
+            m_values.insert(7, value)
+        }
+    }
+    m_scalar: U256 = 0 {
+        in scalarBorrowed(denominator, value) => {
+            let _hidden = (m_values, 1 / denominator);
+            value
+        }
+    }
+}
+
+test "discarded division reverts" for Discards {
+    call plain(1, 5)
+    call read()
+    expect return 5
+    call plain(0, 6)
+    expect panic 18
+    call read()
+    expect return 5
+}
+
+test "other tuple components still evaluate" for Discards {
+    call projected(1, 9)
+    call read()
+    expect return 9
+    call projected(0, 9)
+    expect panic 18
+    call projected(1, 256)
+    expect panic 17
+}
+
+test "a discarded tuple holding a map" for Discards {
+    call borrowed(1, 5)
+    call read()
+    expect return 5
+    call borrowed(0, 6)
+    expect panic 18
+    call scalarBorrowed(2, 9)
+    expect state { m_scalar: 9 }
+    call scalarBorrowed(0, 10)
+    expect panic 18
+    expect state { m_scalar: 9 }
+}

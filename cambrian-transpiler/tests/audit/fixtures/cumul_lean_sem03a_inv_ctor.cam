@@ -1,0 +1,21 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// PoC LEAN-SEM-03a: invariant ctor bootstrap on fail-mode init route must
+// propagate `.error` via outer `okImplies`, not `exceptGetD`.
+
+entity FailCtor {
+    routes {
+        #[factory_only]
+        constructor() where (false) : throw 1 => []
+    }
+    m_v: U256 { in constructor() => 0 }
+    m_supply: U256 { in constructor() => 100 }
+}
+
+invariant "INV-FAIL-CTOR" for FailCtor {
+    init { m_v: 0 }
+    deploy { 0x0000000000000000000000000000000000000001 }
+    action constructor() { }
+    check m_supply == 100
+}

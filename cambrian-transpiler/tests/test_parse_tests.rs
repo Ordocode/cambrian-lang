@@ -68,7 +68,12 @@ fn parse_test_expect_throw() {
         }
     "#);
     let t = &p.tests[0];
-    assert!(matches!(&t.body[1], TestStep::ExpectThrow { code: 100 }));
+    assert!(matches!(
+        &t.body[1],
+        TestStep::ExpectThrow {
+            target: ExpectThrowRef::Numeric(100)
+        }
+    ));
 }
 
 #[test]
@@ -176,7 +181,7 @@ fn parse_test_with_let() {
     match &t.body[0] {
         TestStep::Let { name, ty: None, value } => {
             assert_eq!(name, "bob");
-            assert!(matches!(value, Expr::IntLiteral(_)));
+            assert!(matches!(value, Expr { kind: ExprKind::IntLiteral(_), .. }));
         }
         other => panic!("expected Let, got {:?}", other),
     }
@@ -309,11 +314,41 @@ fn parse_test_with_hashmap_init() {
     assert_eq!(t.init_state.len(), 1);
     assert_eq!(t.init_state[0].0, "m_balances");
     match &t.init_state[0].1 {
-        Expr::RecordConstruct(name, fields) => {
+        Expr { kind: ExprKind::RecordConstruct(name, fields), .. } => {
             assert_eq!(name, "__HashMap");
             assert_eq!(fields.len(), 2);
         }
         other => panic!("expected HashMap literal, got {:?}", other),
+    }
+}
+
+#[test]
+fn test_map_keys_are_identifiers_or_integer_literals() {
+    let src = |key: &str| format!(r#"
+        entity Book {{
+            routes {{ put(k: u64) => [] }}
+            m_map: HashMap<u64, u64> {{ in put(k) => m_map }}
+        }}
+        test "keys" for Book with {{ m_map: {{ {key} => 1 }} }} {{ call put(1) }}
+    "#);
+    for (key, stored) in [("alice", "alice"), ("7", "7"), ("0x10", "16"), ("0b11", "3")] {
+        let p = parse(&src(key));
+        let ExprKind::RecordConstruct(_, fields) = &p.tests[0].init_state[0].1.kind else {
+            panic!("expected HashMap literal for key {key}");
+        };
+        assert_eq!(fields[0].0, stored, "key {key}");
+        assert_eq!(cambrian_transpiler::ast::encode_test_map_key(
+            cambrian_transpiler::ast::decode_test_map_key(stored)), Ok(stored.to_string()));
+    }
+    for key in ["0x91 + 0", "a.b", "f(1)", "-1", "\"k\"", "(1, 2)"] {
+        let source = src(key);
+        let err = ProgramParser::new().parse(&source).expect_err(key);
+        let lalrpop_util::ParseError::User { error } = err else {
+            panic!("key {key}: expected the map-key action error, got {err}");
+        };
+        assert_eq!(error.message, cambrian_transpiler::ast::TEST_MAP_KEY_UNSUPPORTED);
+        let (start, end) = error.span.expect("located");
+        assert_eq!(&source[start..end], key);
     }
 }
 
@@ -393,7 +428,7 @@ fn parse_expect_state_indexed_field_path() {
             let (path, _val) = &fields[0];
             assert_eq!(path.len(), 2);
             assert!(matches!(&path[0], PathSegment::Field(n) if n == "m_balances"));
-            assert!(matches!(&path[1], PathSegment::Index(Expr::Ident(n)) if n == "alice"));
+            assert!(matches!(&path[1], PathSegment::Index(Expr { kind: ExprKind::Ident(n), .. }) if n == "alice"));
         }
         _ => unreachable!(),
     }
@@ -419,7 +454,7 @@ fn parse_expect_state_deep_path() {
             let (path, _) = &fields[0];
             assert_eq!(path.len(), 3);
             assert!(matches!(&path[0], PathSegment::Field(n) if n == "m_pools"));
-            assert!(matches!(&path[1], PathSegment::Index(Expr::IntLiteral(v)) if *v == U256::from_u128(0)));
+            assert!(matches!(&path[1], PathSegment::Index(Expr { kind: ExprKind::IntLiteral(v), .. }) if *v == U256::from_u128(0)));
             assert!(matches!(&path[2], PathSegment::Field(n) if n == "reserve_a"));
         }
         _ => unreachable!(),
@@ -469,8 +504,8 @@ fn parse_expect_return_tuple() {
     match &t.body[1] {
         TestStep::ExpectReturnTuple { values } => {
             assert_eq!(values.len(), 2);
-            assert!(matches!(&values[0], Expr::IntLiteral(v) if *v == U256::from_u128(10)));
-            assert!(matches!(&values[1], Expr::IntLiteral(v) if *v == U256::from_u128(20)));
+            assert!(matches!(&values[0], Expr { kind: ExprKind::IntLiteral(v), .. } if *v == U256::from_u128(10)));
+            assert!(matches!(&values[1], Expr { kind: ExprKind::IntLiteral(v), .. } if *v == U256::from_u128(20)));
         }
         other => panic!("expected ExpectReturnTuple, got {:?}", other),
     }
@@ -495,7 +530,7 @@ fn parse_expect_return_lens() {
         TestStep::ExpectReturnLens { path, value } => {
             assert_eq!(path.len(), 1);
             assert!(matches!(&path[0], PathSegment::TupleIndex(0)));
-            assert!(matches!(value, Expr::IntLiteral(v) if *v == U256::from_u128(10)));
+            assert!(matches!(value, Expr { kind: ExprKind::IntLiteral(v), .. } if *v == U256::from_u128(10)));
         }
         other => panic!("expected ExpectReturnLens, got {:?}", other),
     }
@@ -520,7 +555,7 @@ fn parse_expect_return_lens_deep() {
             assert_eq!(path.len(), 2);
             assert!(matches!(&path[0], PathSegment::Field(n) if n == "pool"));
             assert!(matches!(&path[1], PathSegment::Field(n) if n == "reserve_a"));
-            assert!(matches!(value, Expr::IntLiteral(v) if *v == U256::from_u128(1000)));
+            assert!(matches!(value, Expr { kind: ExprKind::IntLiteral(v), .. } if *v == U256::from_u128(1000)));
         }
         other => panic!("expected ExpectReturnLens, got {:?}", other),
     }
@@ -569,7 +604,7 @@ fn parse_expect_return_scalar_still_works() {
         }
     "#);
     let t = &p.tests[0];
-    assert!(matches!(&t.body[1], TestStep::ExpectReturn { value: Expr::IntLiteral(v) } if *v == U256::from_u128(42)));
+    assert!(matches!(&t.body[1], TestStep::ExpectReturn { value: Expr { kind: ExprKind::IntLiteral(v), .. } } if *v == U256::from_u128(42)));
 }
 
 // ===== Phase 8: E2E codegen tests =====
@@ -600,11 +635,11 @@ fn parse_escrow_v2_with_tests() {
             // m_state: State::Created
             let (path0, val0) = &fields[0];
             assert!(matches!(&path0[0], PathSegment::Field(n) if n == "m_state"));
-            assert!(matches!(val0, Expr::EnumVariant(e, v) if e == "State" && v == "Created"));
+            assert!(matches!(val0, Expr { kind: ExprKind::EnumVariant(e, v), .. } if e == "State" && v == "Created"));
             // m_resolution: none
             let (path1, val1) = &fields[1];
             assert!(matches!(&path1[0], PathSegment::Field(n) if n == "m_resolution"));
-            assert!(matches!(val1, Expr::None));
+            assert!(matches!(val1, Expr { kind: ExprKind::None, .. }));
         }
         _ => unreachable!(),
     }
@@ -620,7 +655,7 @@ fn parse_escrow_v2_with_tests() {
         TestStep::ExpectReturnLens { path, value } => {
             assert_eq!(path.len(), 1);
             assert!(matches!(&path[0], PathSegment::TupleIndex(0)));
-            assert!(matches!(value, Expr::IntLiteral(v) if *v == U256::from_u128(0)));
+            assert!(matches!(value, Expr { kind: ExprKind::IntLiteral(v), .. } if *v == U256::from_u128(0)));
         }
         _ => unreachable!(),
     }
@@ -646,7 +681,7 @@ fn parse_expect_return_len() {
         TestStep::ExpectReturnLens { path, value } => {
             assert_eq!(path.len(), 1);
             assert!(matches!(&path[0], PathSegment::Field(n) if n == "len"));
-            assert!(matches!(value, Expr::IntLiteral(v) if *v == U256::from_u128(3)));
+            assert!(matches!(value, Expr { kind: ExprKind::IntLiteral(v), .. } if *v == U256::from_u128(3)));
         }
         other => panic!("expected ExpectReturnLens, got {:?}", other),
     }
@@ -669,8 +704,8 @@ fn parse_expect_return_index() {
     match &t.body[1] {
         TestStep::ExpectReturnLens { path, value } => {
             assert_eq!(path.len(), 1);
-            assert!(matches!(&path[0], PathSegment::Index(Expr::IntLiteral(v)) if *v == U256::from_u128(0)));
-            assert!(matches!(value, Expr::IntLiteral(v) if *v == U256::from_u128(42)));
+            assert!(matches!(&path[0], PathSegment::Index(Expr { kind: ExprKind::IntLiteral(v), .. }) if *v == U256::from_u128(0)));
+            assert!(matches!(value, Expr { kind: ExprKind::IntLiteral(v), .. } if *v == U256::from_u128(42)));
         }
         other => panic!("expected ExpectReturnLens, got {:?}", other),
     }
@@ -693,9 +728,9 @@ fn parse_expect_return_index_deep() {
     match &t.body[1] {
         TestStep::ExpectReturnLens { path, value } => {
             assert_eq!(path.len(), 2);
-            assert!(matches!(&path[0], PathSegment::Index(Expr::IntLiteral(v)) if *v == U256::from_u128(0)));
+            assert!(matches!(&path[0], PathSegment::Index(Expr { kind: ExprKind::IntLiteral(v), .. }) if *v == U256::from_u128(0)));
             assert!(matches!(&path[1], PathSegment::Field(n) if n == "name"));
-            assert!(matches!(value, Expr::IntLiteral(v) if *v == U256::from_u128(42)));
+            assert!(matches!(value, Expr { kind: ExprKind::IntLiteral(v), .. } if *v == U256::from_u128(42)));
         }
         other => panic!("expected ExpectReturnLens, got {:?}", other),
     }
@@ -723,7 +758,7 @@ fn parse_expect_return_index_ident() {
     match &ret_lens[0] {
         TestStep::ExpectReturnLens { path, .. } => {
             assert_eq!(path.len(), 1);
-            assert!(matches!(&path[0], PathSegment::Index(Expr::Ident(n)) if n == "idx"));
+            assert!(matches!(&path[0], PathSegment::Index(Expr { kind: ExprKind::Ident(n), .. }) if n == "idx"));
         }
         _ => unreachable!(),
     }
@@ -1363,11 +1398,11 @@ fn multi_entity_unknown_entity_suppresses_action_i9() {
 }
 
 fn is_int(expr: &Expr, n: u128) -> bool {
-    matches!(expr, Expr::IntLiteral(v) if *v == U256::from_u128(n))
+    matches!(expr, Expr { kind: ExprKind::IntLiteral(v), .. } if *v == U256::from_u128(n))
 }
 
 fn is_result(expr: &Expr) -> bool {
-    matches!(expr, Expr::Ident(name) if name == "result")
+    matches!(expr, Expr { kind: ExprKind::Ident(name), .. } if name == "result")
 }
 
 #[test]
@@ -1388,7 +1423,7 @@ fn parse_expect_return_relop_is_predicate() {
     let body = &p.tests[0].body;
     match &body[1] {
         TestStep::ExpectPred { cond } => match cond {
-            Expr::BinOp(l, BinOp::Ne, r) => {
+            Expr { kind: ExprKind::BinOp(l, BinOp::Ne, r), .. } => {
                 assert!(is_result(l));
                 assert!(is_int(r, 0));
             }
@@ -1398,7 +1433,7 @@ fn parse_expect_return_relop_is_predicate() {
     }
     match &body[2] {
         TestStep::ExpectPred { cond } => match cond {
-            Expr::BinOp(l, BinOp::Gt, r) => {
+            Expr { kind: ExprKind::BinOp(l, BinOp::Gt, r), .. } => {
                 assert!(is_result(l));
                 assert!(is_int(r, 1));
             }
@@ -1408,8 +1443,8 @@ fn parse_expect_return_relop_is_predicate() {
     }
     match &body[3] {
         TestStep::ExpectPred { cond } => match cond {
-            Expr::BinOp(l, BinOp::Gt, r) => {
-                assert!(matches!(l.as_ref(), Expr::FieldAccess(base, field) if is_result(base) && field == "0"));
+            Expr { kind: ExprKind::BinOp(l, BinOp::Gt, r), .. } => {
+                assert!(matches!(l.as_ref(), Expr { kind: ExprKind::FieldAccess(base, field), .. } if is_result(base) && field == "0"));
                 assert!(is_int(r, 1));
             }
             other => panic!("expected lens predicate, got {other:?}"),
@@ -1418,12 +1453,12 @@ fn parse_expect_return_relop_is_predicate() {
     }
     match &body[4] {
         TestStep::ExpectPred { cond } => match cond {
-            Expr::BinOp(l, BinOp::Or, r) => {
-                assert!(matches!(r.as_ref(), Expr::Ident(name) if name == "flag"));
+            Expr { kind: ExprKind::BinOp(l, BinOp::Or, r), .. } => {
+                assert!(matches!(r.as_ref(), Expr { kind: ExprKind::Ident(name), .. } if name == "flag"));
                 match l.as_ref() {
-                    Expr::BinOp(cmp, BinOp::And, ge) => {
-                        assert!(matches!(cmp.as_ref(), Expr::BinOp(lhs, BinOp::Gt, rhs) if is_result(lhs) && is_int(rhs, 0)));
-                        assert!(matches!(ge.as_ref(), Expr::BinOp(lhs, BinOp::Ge, rhs) if matches!(lhs.as_ref(), Expr::Ident(n) if n == "m_count") && is_int(rhs, 1)));
+                    Expr { kind: ExprKind::BinOp(cmp, BinOp::And, ge), .. } => {
+                        assert!(matches!(cmp.as_ref(), Expr { kind: ExprKind::BinOp(lhs, BinOp::Gt, rhs), .. } if is_result(lhs) && is_int(rhs, 0)));
+                        assert!(matches!(ge.as_ref(), Expr { kind: ExprKind::BinOp(lhs, BinOp::Ge, rhs), .. } if matches!(lhs.as_ref(), Expr { kind: ExprKind::Ident(n), .. } if n == "m_count") && is_int(rhs, 1)));
                     }
                     other => panic!("expected && under ||, got {other:?}"),
                 }
@@ -1449,11 +1484,11 @@ fn parse_expect_member_arithmetic_predicate() {
     "#);
     match &p.tests[0].body[1] {
         TestStep::ExpectPred { cond } => match cond {
-            Expr::BinOp(l, BinOp::Eq, r) => {
-                assert!(matches!(l.as_ref(), Expr::BinOp(a, BinOp::Add, b)
-                    if matches!(a.as_ref(), Expr::Ident(n) if n == "m_spent")
-                    && matches!(b.as_ref(), Expr::Ident(n) if n == "m_count")));
-                assert!(matches!(r.as_ref(), Expr::Ident(n) if n == "start"));
+            Expr { kind: ExprKind::BinOp(l, BinOp::Eq, r), .. } => {
+                assert!(matches!(l.as_ref(), Expr { kind: ExprKind::BinOp(a, BinOp::Add, b), .. }
+                    if matches!(a.as_ref(), Expr { kind: ExprKind::Ident(n), .. } if n == "m_spent")
+                    && matches!(b.as_ref(), Expr { kind: ExprKind::Ident(n), .. } if n == "m_count")));
+                assert!(matches!(r.as_ref(), Expr { kind: ExprKind::Ident(n), .. } if n == "start"));
             }
             other => panic!("expected equality predicate, got {other:?}"),
         },
@@ -1499,5 +1534,40 @@ fn assert_codegen_ok(p: &cambrian_transpiler::ast::Program, crate_name: &str) {
         let fn_name = format!("test_{}", fn_name);
         assert!(code.contains(&fn_name),
             "generated code must contain fn '{}' for test '{}' in {}", fn_name, test.name, crate_name);
+    }
+}
+
+#[test]
+fn parse_typed_revert_assertions() {
+    let p = parse(r#"
+        error TooBig(limit: u64);
+        entity Counter {
+            routes { increment(amount: u64) => [] }
+            m_count: u64 { in increment(amount) => m_count + amount }
+        }
+
+        test "typed" for Counter {
+            call increment(0)
+            expect throw TooBig(10)
+            call increment(1)
+            expect panic 0x11
+        }
+    "#);
+    let body = &p.tests[0].body;
+    assert!(matches!(&body[1], TestStep::ExpectThrow { target: ExpectThrowRef::Custom { name, args } }
+        if name == "TooBig" && args.len() == 1));
+    assert!(matches!(&body[3], TestStep::ExpectThrow { target: ExpectThrowRef::Panic(code) }
+        if code.kind == ExprKind::IntLiteral(U256::from(0x11u64))));
+}
+
+#[test]
+fn panic_is_a_reserved_word() {
+    for src in [
+        "entity P { routes { panic() => [] } }",
+        "entity P { routes { go(panic: u64) => [] } }",
+        "record R { panic: u64 }",
+        "entity P { routes { go() => [ let panic = 1; ] } }",
+    ] {
+        assert!(ProgramParser::new().parse(src).is_err(), "{src}");
     }
 }

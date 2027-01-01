@@ -1,0 +1,9 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// EVM-only U5 harness smoke (foreign entity const in property assume).
+// Full catalog lands in Phase 4 (U5-partial); not part of Lean catalog.
+
+property "PROP-SP-EVM foreign const assume smoke" (amount: U256) for Spender {
+    assume amount <= Token.INITIAL_SUPPLY
+}

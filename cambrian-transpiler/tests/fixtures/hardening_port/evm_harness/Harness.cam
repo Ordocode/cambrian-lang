@@ -1,0 +1,104 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Foundry harness and route defects found by hardening's tests (S13).
+
+// A fuzz `bound` reading members runs after the pins that set them; a pin
+// reading the bounded parameter runs after the bound.
+entity Bootstrap {
+    routes {
+        #[factory_only] constructor() => []
+        put(n: u64) => []
+    }
+    m_low: u64 = 0 {}
+    m_high: u64 = 0 {}
+    m_seed: u64 = 0 {}
+    m_last: u64 { in constructor() => 0 in put(n) => n }
+}
+
+property "bound after independent pins" (n: u64) for Bootstrap with { m_low: 2, m_high: 5, m_seed: n } {
+    call put(n)
+    expect state { m_last: n, m_seed: n, m_low: 2, m_high: 5 }
+    expect m_last >= 2 && m_last <= 5
+    fuzz { n in m_low..=m_high }
+}
+
+// A `String`-keyed map pin is written at Solidity's packed-key slot.
+entity StringKeys {
+    routes {
+        #[factory_only] constructor() => []
+        view get(k: String) -> u64 => [ return(values[k]) ]
+    }
+    values: HashMap<String, u64> { in constructor() => {} }
+}
+
+test "string key pin" for StringKeys with { values: { key => 1 } } {
+    let key: String = "key"
+    call get("key")
+    expect return 1
+    call get("other")
+    expect return 0
+}
+
+// `expect return.<field> == array(..)` on a `Vec<u64>` field.
+entity VecResult {
+    record Result { values: Vec<u64> }
+    routes {
+        #[factory_only] constructor() => []
+        view read() -> Result => [ return(Result { values: array(256, 1) }) ]
+    }
+}
+
+test "vec u64 lens" for VecResult {
+    call read()
+    expect return.values == array(256, 1)
+}
+
+// `address_of Peer(^m_a)` reads the new `m_a`: the transform of `m_a` is
+// ordered first.
+entity Peer {
+    identity id: u64
+    routes { #[factory_only] constructor() => [] }
+}
+
+entity TemporalAddress {
+    routes {
+        #[factory_only] constructor() => []
+        set(x: u64) => []
+        view fresh() -> bool => [ return(m_z == address_of Peer(m_a)) ]
+    }
+    m_a: u64 { in constructor() => 0 in set(x) => x }
+    m_z: address { in constructor() => address_of Peer(0) in set(x) => address_of Peer(^m_a) }
+}
+
+test "address of the new member value" for TemporalAddress {
+    call set(37)
+    call fresh()
+    expect return true
+    call set(91)
+    call fresh()
+    expect return true
+}
+
+// `from A | B(..)`: the operands of `B` are evaluated only when `A` rejects
+// the sender (`1 / d` with `d = 0` would panic).
+entity Authority {
+    identity first: U256
+    identity second: U256
+    routes { #[factory_only] constructor() => [] }
+}
+
+entity LazyFrom {
+    routes {
+        #[factory_only] constructor() => []
+        alternative(d: U256) from m_owner : throw 701 | Authority(1 / d, 2) : throw 701 => []
+    }
+    m_owner: address {}
+    m_calls: u64 { in constructor() => 0 in alternative(_) => m_calls + 1 }
+}
+
+test "owner skips the second alternative" for LazyFrom with { m_owner: 0xA11CE } {
+    msg { sender: 0xA11CE }
+    call alternative(0)
+    expect state { m_calls: 1 }
+}

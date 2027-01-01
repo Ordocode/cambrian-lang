@@ -3,7 +3,7 @@
 
 // Trace-aware invariant fixture: exercises `trace::length`,
 // `trace::count(route)` and `trace::lastWas(route)` in `assume`/`check`
-// across the Lean and dynamic (Foundry / revm / Acki) backends.
+// across the Lean and dynamic (Foundry / Acki) backends.
 invariant "trace bounded counter" for Counter {
     init { m_count: 0 }
 

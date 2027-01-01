@@ -27,7 +27,7 @@ invariant "reset zeroes count" for Counter
 
 // Forall demo: the starting count is universally quantified (`m_count: *`).
 // The Lean theorem proves the bound holds from ANY initial count, while the
-// dynamic (Foundry/revm) backends seed `m_count` with a fuzzer-random value.
+// dynamic (Foundry) backend seeds `m_count` with a fuzzer-random value.
 invariant "count bounded from any start" for Counter {
     init { m_count: * }
 
@@ -43,7 +43,7 @@ invariant "count bounded from any start" for Counter {
 // universally quantified via a dedicated `ctx { ... }` record (separate from
 // the entity-state `init`). On Lean the message sender is `∀`-bound; on the
 // dynamic backends `sys::now` seeds a random initial timestamp and
-// `msg::sender` is fuzzed (per call on Foundry, per case on revm).
+// `msg::sender` is fuzzed (per call on Foundry).
 invariant "count bounded from any time" for Counter {
     init { m_count: 0 }
     ctx { sys::now: *, msg::sender: * }

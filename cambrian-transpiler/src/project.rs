@@ -71,9 +71,15 @@ pub fn config_key_warnings(yaml: &str) -> Vec<String> {
     };
     let mut out = Vec::new();
     unknown(&top, struct_fields::<ProjectConfig>(), "", &mut out);
-    let blocks: [(&str, &[&str]); 7] = [
+    if top.contains_key("revm_tests") {
+        out.retain(|w| w != "unknown key `revm_tests` (ignored)");
+        out.push(
+            "`revm_tests` is ignored: the revm test harness was removed; the Foundry harness runs the generated tests"
+                .to_string(),
+        );
+    }
+    let blocks: [(&str, &[&str]); 6] = [
         ("foundry", struct_fields::<FoundryConfig>()),
-        ("revm_tests", struct_fields::<RevmTestConfig>()),
         ("ackinacki", struct_fields::<AckiNackiTestConfig>()),
         ("fuzz", struct_fields::<FuzzConfig>()),
         ("invariant", struct_fields::<InvariantConfig>()),
@@ -83,6 +89,9 @@ pub fn config_key_warnings(yaml: &str) -> Vec<String> {
     for (name, known) in blocks {
         if let Some(m) = block(name) {
             unknown(m, known, &format!("{name}."), &mut out);
+            if let Some(serde_yml::Value::Mapping(ext)) = m.get("external_calls").filter(|_| name == "lean") {
+                unknown(ext, struct_fields::<ExternalCallsConfig>(), "lean.external_calls.", &mut out);
+            }
             if let Some(serde_yml::Value::Mapping(cov)) = m.get("coverage") {
                 unknown(
                     cov,
@@ -135,33 +144,6 @@ pub struct ProfileTuning {
     pub invariant_runs: Option<u32>,
     pub invariant_depth: Option<u32>,
     pub fail_on_revert: Option<bool>,
-}
-
-/// Configuration for the revm-based Rust test backend.
-/// When enabled, generates a `revm-tests/` Rust crate alongside the
-/// existing Foundry test pipeline. Both backends can be used together.
-#[derive(Debug, Deserialize, Default)]
-pub struct RevmTestConfig {
-    #[serde(default)]
-    pub enabled: bool,
-    /// Optional: also generate proptest fuzz harnesses (future).
-    #[serde(default)]
-    pub proptest: bool,
-    /// Path to the `solc` binary used by the generated `build.rs`.
-    /// Defaults to `solc` (looked up on PATH).
-    #[serde(default)]
-    pub solc_path: Option<String>,
-    /// Solc version string passed to the generated crate (informational).
-    #[serde(default)]
-    pub solc_version: Option<String>,
-    /// EVM version target for solc (defaults to `prague`).
-    #[serde(default)]
-    pub evm_version: Option<String>,
-    /// When set and `enabled`, emit a sibling `revm-tests/fuzz/` cargo-fuzz
-    /// sub-crate that reuses the same Action enum / dispatcher as the
-    /// proptest harness but is driven by libFuzzer / AFL coverage feedback.
-    #[serde(default)]
-    pub coverage: Option<CoverageFuzzConfig>,
 }
 
 /// Configuration for the Acki Nacki host-Rust test backend. The crate itself
@@ -322,8 +304,6 @@ pub struct ProjectConfig {
     #[serde(default)]
     pub foundry: Option<FoundryConfig>,
     #[serde(default)]
-    pub revm_tests: Option<RevmTestConfig>,
-    #[serde(default)]
     pub ackinacki: Option<AckiNackiTestConfig>,
     #[serde(default)]
     pub fuzz: Option<FuzzConfig>,
@@ -351,16 +331,98 @@ pub struct ProjectConfig {
 #[derive(Debug, Deserialize, Default, Clone)]
 pub struct EvmConfig {
     /// When `false`, entity constructors are emitted without `payable` and
-    /// deterministic factory CREATE2 deploys use `value: 0`. Default (absent)
+    /// factory entrypoints reject value and CREATE2 omits the value option. Default (absent)
     /// is `true` — preserves legacy deploy-with-value behaviour. Designer/agent
     /// policy only; the transpiler does not infer this from program shape.
     #[serde(default)]
     pub allow_constructor_payable: Option<bool>,
+    /// Entities deployed behind an ERC-1967 proxy with the attested upgrade
+    /// policy (`evm::upgradeTo`). See LANGUAGE.md "Upgradeable entities (EVM)".
+    #[serde(default)]
+    pub uups_entities: Vec<String>,
+    /// Entities deployed behind an ERC-1967 proxy with the ERC-1822 upgrade
+    /// policy (`evm::upgradeToAndCall`).
+    #[serde(default)]
+    pub erc1822_entities: Vec<String>,
+    /// Member values written by an upgradeable entity's implementation
+    /// constructor only (never in proxy storage).
+    #[serde(default)]
+    pub implementation_initial_state: Vec<ImplementationInitialValue>,
+}
+
+/// One `evm.implementation_initial_state` entry.
+#[derive(Debug, Deserialize, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ImplementationInitialValue {
+    pub entity: String,
+    pub member: String,
+    pub value: u64,
+    /// An event with one parameter of the member's type, emitted with the value.
+    #[serde(default)]
+    pub emit: Option<String>,
+}
+
+/// How an upgradeable entity changes its implementation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpgradePolicy {
+    /// `evm::upgradeTo(target, expectedCodeHash)`: codehash, UUID and storage-layout checks.
+    Attested,
+    /// `evm::upgradeToAndCall(target, data)`: the ERC-1822 / OpenZeppelin UUPS upgrade.
+    Erc1822,
+}
+
+impl UpgradePolicy {
+    /// The function the factory calls once on a new proxy (the authored constructor body).
+    pub fn bootstrap_name(self) -> &'static str {
+        match self {
+            UpgradePolicy::Attested => "initialize",
+            UpgradePolicy::Erc1822 => "__cam_bootstrap",
+        }
+    }
+
+    /// The upgrade action this policy admits.
+    pub fn action(self) -> &'static str {
+        match self {
+            UpgradePolicy::Attested => "upgradeTo",
+            UpgradePolicy::Erc1822 => "upgradeToAndCall",
+        }
+    }
+}
+
+/// The upgradeable entities of a project, read from `evm:`. Empty outside
+/// project mode and when no entity opts in; codegen then emits no proxy.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct UpgradePlan {
+    pub policies: std::collections::BTreeMap<String, UpgradePolicy>,
+    pub initial_state: Vec<ImplementationInitialValue>,
+}
+
+impl UpgradePlan {
+    pub fn policy(&self, entity: &str) -> Option<UpgradePolicy> {
+        self.policies.get(entity).copied()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.policies.is_empty()
+    }
 }
 
 impl EvmConfig {
     pub fn allow_constructor_payable(&self) -> bool {
         self.allow_constructor_payable.unwrap_or(true)
+    }
+
+    /// The plan codegen reads. A name listed twice keeps its first policy;
+    /// validation (F9) refuses such a configuration before codegen.
+    pub fn upgrade_plan(&self) -> UpgradePlan {
+        let mut policies = std::collections::BTreeMap::new();
+        for e in &self.uups_entities {
+            policies.entry(e.clone()).or_insert(UpgradePolicy::Attested);
+        }
+        for e in &self.erc1822_entities {
+            policies.entry(e.clone()).or_insert(UpgradePolicy::Erc1822);
+        }
+        UpgradePlan { policies, initial_state: self.implementation_initial_state.clone() }
     }
 }
 
@@ -368,9 +430,11 @@ impl EvmConfig {
 #[derive(Debug, Deserialize, Default, Clone)]
 pub struct LeanConfig {
     /// Numeric lowering mode:
-    /// - absent / `"overflow-wrap"` — `BitVec n`, wrapping `+`/`-`/`*` (default)
+    /// - `"nat"` — Lean `Nat`, overflow ignored (proof-friendly); the default
+    ///   outside the predictable profile
+    /// - `"overflow-wrap"` — `BitVec n`, wrapping `+`/`-`/`*`; the default in the
+    ///   predictable profile
     /// - `"overflow-panic"` — `BitVec n`, checked `+`/`-`/`*` → `RouteResult` fail
-    /// - `"nat"` — Lean `Nat`, overflow ignored (proof-friendly)
     ///
     /// Any other string is rejected at project-config validation (`F2`).
     #[serde(default)]
@@ -428,6 +492,31 @@ pub struct LeanConfig {
     /// code `F2`) — never silently falls back to a default.
     #[serde(default)]
     pub emission_profile: Option<String>,
+    /// Summaries of calls outside the program (P9-3, C32): how the Lean host
+    /// may behave for an extern route, an `Address<E>` call of unknown identity
+    /// or a raw transfer to an unknown address. Checked by F8.
+    #[serde(default)]
+    pub external_calls: Option<ExternalCallsConfig>,
+    /// SHA-256 model for packed `evm::sha256` (P12b, C36): `"opaque"` (the
+    /// default, an abstract host over the exact bytes) or `"concrete"` (the
+    /// computable FIPS 180-4 `Cambrian.SHA256.digest`). One key per hash
+    /// algorithm, so others can gain a concrete model the same way. Checked
+    /// by F2.
+    #[serde(default)]
+    pub sha256: Option<String>,
+}
+
+/// `lean.external_calls`: `default`, `raw_transfers` and per-route `routes`
+/// (`Entity.route` / `Entity._`), each one of `havoc_all`, `havoc_others`,
+/// `nondet`, `unreachable` (design §6.5).
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct ExternalCallsConfig {
+    #[serde(default)]
+    pub default: Option<String>,
+    #[serde(default)]
+    pub raw_transfers: Option<String>,
+    #[serde(default)]
+    pub routes: std::collections::BTreeMap<String, String>,
 }
 
 impl ProjectConfig {
@@ -710,7 +799,6 @@ impl Project {
             imports: Vec::new(),
             deterministic_addresses: None,
             foundry: None,
-            revm_tests: None,
             ackinacki: None,
             fuzz: None,
             invariant: None,

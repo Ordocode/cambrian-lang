@@ -1,6 +1,7 @@
 // Copyright (C) 2025-2026 The Cambrian Authors
 // SPDX-License-Identifier: GPL-3.0-only
 
+use crate::ast::ExprKind;
 use crate::ast::*;
 
 pub fn pretty_print(program: &Program) -> String {
@@ -273,6 +274,15 @@ fn pp_route_action(out: &mut String, action: &RouteAction, depth: usize) {
             };
             out.push_str(&format!("{}deploy {}{}{}\n", indent(depth), entity, args_str, opts_str));
         }
+        RouteAction::OnRevert { action, throw } => {
+            let mut send = String::new();
+            pp_route_action(&mut send, action, depth);
+            let mut on = String::new();
+            pp_route_action(&mut on, throw, 0);
+            let send = send.trim_end();
+            let (body, semi) = match send.strip_suffix(';') { Some(b) => (b, ";"), None => (send, "") };
+            out.push_str(&format!("{} on revert {}{}\n", body, on.trim(), semi));
+        }
         RouteAction::Rescue { tag, action } => {
             out.push_str(&format!("{}rescue {}: ", indent(depth), tag));
             let mut inner = String::new();
@@ -324,7 +334,7 @@ fn pp_route_action(out: &mut String, action: &RouteAction, depth: usize) {
 }
 
 fn needs_block_wrap(expr: &Expr) -> bool {
-    matches!(expr, Expr::Let(..) | Expr::If(..) | Expr::Match(..) | Expr::For(..))
+    matches!(&expr.kind, ExprKind::Let(..) | ExprKind::If(..) | ExprKind::Match(..) | ExprKind::For(..))
 }
 
 fn pp_member(out: &mut String, member: &Member, depth: usize) {
@@ -348,6 +358,19 @@ fn pp_member(out: &mut String, member: &Member, depth: usize) {
     out.push_str(&format!("{}}}\n", indent(depth)));
 }
 
+pub fn fmt_binop(op: &BinOp) -> &'static str {
+    match op {
+        BinOp::Add => "+", BinOp::Sub => "-", BinOp::Mul => "*",
+        BinOp::Div => "/", BinOp::Mod => "%",
+        BinOp::WrappingAdd => "+%", BinOp::WrappingSub => "-%", BinOp::WrappingMul => "*%",
+        BinOp::BitAnd => "&", BinOp::BitOr => "|", BinOp::BitXor => "^",
+        BinOp::Shl => "<<", BinOp::Shr => ">>",
+        BinOp::Eq => "==", BinOp::Ne => "!=",
+        BinOp::Lt => "<", BinOp::Le => "<=", BinOp::Gt => ">", BinOp::Ge => ">=",
+        BinOp::And => "&&", BinOp::Or => "||",
+    }
+}
+
 pub fn fmt_type(ty: &Type) -> String {
     match ty {
         Type::Simple(name) => name.clone(),
@@ -364,56 +387,46 @@ pub fn fmt_type(ty: &Type) -> String {
 }
 
 pub fn fmt_expr(expr: &Expr) -> String {
-    match expr {
-        Expr::IntLiteral(v) => {
+    match &expr.kind {
+        ExprKind::IntLiteral(v) => {
             if !v.fits_u128() {
                 format!("0x{}", crate::ast::u256_hex_digits(v))
             } else {
                 v.to_display_decimal()
             }
         }
-        Expr::StringLiteral(s) => format!("\"{}\"", s),
-        Expr::BytesLiteral(bytes) => {
+        ExprKind::StringLiteral(s) => format!("\"{}\"", s),
+        ExprKind::BytesLiteral(bytes) => {
             format!("b\"{}\"", String::from_utf8_lossy(bytes))
         }
-        Expr::BoolLiteral(b) => b.to_string(),
-        Expr::ArrayLit(elems) => {
+        ExprKind::BoolLiteral(b) => b.to_string(),
+        ExprKind::ArrayLit(elems) => {
             let es: Vec<String> = elems.iter().map(fmt_expr).collect();
             format!("array({})", es.join(", "))
         }
-        Expr::EmptyCollection => "{}".to_string(),
-        Expr::Ident(name) => name.clone(),
-        Expr::TemporalRef(name) => format!("^{}", name),
-        Expr::MacroRef(name, args) => {
+        ExprKind::EmptyCollection => "{}".to_string(),
+        ExprKind::Ident(name) => name.clone(),
+        ExprKind::TemporalRef(name) => format!("^{}", name),
+        ExprKind::MacroRef(name, args) => {
             let a: Vec<String> = args.iter().map(fmt_expr).collect();
             format!("@{}({})", name, a.join(", "))
         }
-        Expr::MsgField(field) => format!("msg::{}", field),
-        Expr::SysField(field) => format!("sys::{}", field),
-        Expr::TraceField(field) => format!("trace::{}", field),
-        Expr::TraceCall { name, route } => format!("trace::{}({})", name, route),
-        Expr::BinOp(lhs, op, rhs) => {
-            let op_str = match op {
-                BinOp::Add => "+", BinOp::Sub => "-", BinOp::Mul => "*",
-                BinOp::Div => "/", BinOp::Mod => "%",
-                BinOp::WrappingAdd => "+%", BinOp::WrappingSub => "-%", BinOp::WrappingMul => "*%",
-                BinOp::BitAnd => "&", BinOp::BitOr => "|", BinOp::BitXor => "^",
-                BinOp::Shl => "<<", BinOp::Shr => ">>",
-                BinOp::Eq => "==", BinOp::Ne => "!=",
-                BinOp::Lt => "<", BinOp::Le => "<=", BinOp::Gt => ">", BinOp::Ge => ">=",
-                BinOp::And => "&&", BinOp::Or => "||",
-            };
-            format!("({} {} {})", fmt_expr(lhs), op_str, fmt_expr(rhs))
+        ExprKind::MsgField(field) => format!("msg::{}", field),
+        ExprKind::SysField(field) => format!("sys::{}", field),
+        ExprKind::TraceField(field) => format!("trace::{}", field),
+        ExprKind::TraceCall { name, route } => format!("trace::{}({})", name, route),
+        ExprKind::BinOp(lhs, op, rhs) => {
+            format!("({} {} {})", fmt_expr(lhs), fmt_binop(op), fmt_expr(rhs))
         }
-        Expr::UnaryOp(op, inner) => {
+        ExprKind::UnaryOp(op, inner) => {
             let op_str = match op {
                 UnaryOp::Not => "!", UnaryOp::Neg => "-", UnaryOp::Deref => "*",
             };
             format!("{}{}", op_str, fmt_expr(inner))
         }
-        Expr::FieldAccess(base, field) => format!("{}.{}", fmt_expr(base), field),
-        Expr::Index(base, idx) => format!("{}[{}]", fmt_expr(base), fmt_expr(idx)),
-        Expr::MethodCall(base, method, args) => {
+        ExprKind::FieldAccess(base, field) => format!("{}.{}", fmt_expr(base), field),
+        ExprKind::Index(base, idx) => format!("{}[{}]", fmt_expr(base), fmt_expr(idx)),
+        ExprKind::MethodCall(base, method, args) => {
             let a: Vec<String> = args.iter().map(fmt_expr).collect();
             if a.is_empty() {
                 format!("{}.{}()", fmt_expr(base), method)
@@ -421,63 +434,63 @@ pub fn fmt_expr(expr: &Expr) -> String {
                 format!("{}.{}({})", fmt_expr(base), method, a.join(", "))
             }
         }
-        Expr::FnCall(name, args) => {
+        ExprKind::FnCall(name, args) => {
             let a: Vec<String> = args.iter().map(fmt_expr).collect();
             format!("{}({})", name, a.join(", "))
         }
-        Expr::If(cond, then_br, else_br) => {
+        ExprKind::If(cond, then_br, else_br) => {
             if let Some(e) = else_br {
                 format!("if {} {{ {} }} else {{ {} }}", fmt_expr(cond), fmt_expr(then_br), fmt_expr(e))
             } else {
                 format!("if {} {{ {} }}", fmt_expr(cond), fmt_expr(then_br))
             }
         }
-        Expr::Let(pat, val, body) => {
+        ExprKind::Let(pat, val, body) => {
             format!("let {} = {}; {}", fmt_pattern(pat), fmt_expr(val), fmt_expr(body))
         }
-        Expr::Block(exprs) => {
+        ExprKind::Block(exprs) => {
             let es: Vec<String> = exprs.iter().map(fmt_expr).collect();
             format!("{{ {} }}", es.join("; "))
         }
-        Expr::RecordConstruct(name, fields) => {
+        ExprKind::RecordConstruct(name, fields) => {
             let fs: Vec<String> = fields.iter()
                 .map(|(n, v)| format!("{}: {}", n, fmt_expr(v)))
                 .collect();
             format!("{} {{ {} }}", name, fs.join(", "))
         }
-        Expr::RecordUpdate(base, fields) => {
+        ExprKind::RecordUpdate(base, fields) => {
             let fs: Vec<String> = fields.iter()
                 .map(|(n, v)| format!("{}: {}", n, fmt_expr(v)))
                 .collect();
             format!("{} {{ {} }}", fmt_expr(base), fs.join(", "))
         }
-        Expr::Closure(params, body) => {
+        ExprKind::Closure(params, body) => {
             let ps: Vec<String> = params.iter().map(fmt_pattern).collect();
             format!("|{}| {}", ps.join(", "), fmt_expr(body))
         }
-        Expr::Cast(inner, ty) => format!("{} as {}", fmt_expr(inner), fmt_type(ty)),
-        Expr::Tuple(elems) => {
+        ExprKind::Cast(inner, ty) => format!("{} as {}", fmt_expr(inner), fmt_type(ty)),
+        ExprKind::Tuple(elems) => {
             let es: Vec<String> = elems.iter().map(fmt_expr).collect();
             format!("({})", es.join(", "))
         }
-        Expr::Match(subject, arms) => {
+        ExprKind::Match(subject, arms) => {
             let a: Vec<String> = arms.iter()
                 .map(|arm| format!("{} => {}", fmt_match_pattern(&arm.pattern), fmt_expr(&arm.body)))
                 .collect();
             format!("match {} {{ {} }}", fmt_expr(subject), a.join(", "))
         }
-        Expr::EnumVariant(enum_name, variant) => format!("{}::{}", enum_name, variant),
-        Expr::EnumVariantWithData(enum_name, variant, args) => {
+        ExprKind::EnumVariant(enum_name, variant) => format!("{}::{}", enum_name, variant),
+        ExprKind::EnumVariantWithData(enum_name, variant, args) => {
             let a: Vec<String> = args.iter().map(fmt_expr).collect();
             format!("{}::{}({})", enum_name, variant, a.join(", "))
         }
-        Expr::Some(inner) => format!("some({})", fmt_expr(inner)),
-        Expr::None => "none".to_string(),
-        Expr::Range(start, end) => format!("{}..{}", fmt_expr(start), fmt_expr(end)),
-        Expr::For(pat, iter, body) => {
+        ExprKind::Some(inner) => format!("some({})", fmt_expr(inner)),
+        ExprKind::None => "none".to_string(),
+        ExprKind::Range(start, end) => format!("{}..{}", fmt_expr(start), fmt_expr(end)),
+        ExprKind::For(pat, iter, body) => {
             format!("for {} in {} {{ {} }}", fmt_pattern(pat), fmt_expr(iter), fmt_expr(body))
         }
-        Expr::NamespacedCall { namespace, name, args, type_params } => {
+        ExprKind::NamespacedCall { namespace, name, args, type_params } => {
             let a: Vec<String> = args.iter().map(fmt_expr).collect();
             if type_params.is_empty() {
                 format!("{}::{}({})", namespace, name, a.join(", "))
@@ -486,7 +499,7 @@ pub fn fmt_expr(expr: &Expr) -> String {
                 format!("{}::{}::<{}>({})", namespace, name, tp.join(", "), a.join(", "))
             }
         }
-        Expr::AddressOf { entity_name, args, with_params } => {
+        ExprKind::AddressOf { entity_name, args, with_params } => {
             let a: Vec<String> = args.iter().map(fmt_expr).collect();
             if with_params.is_empty() {
                 format!("address_of {}({})", entity_name, a.join(", "))
@@ -497,7 +510,7 @@ pub fn fmt_expr(expr: &Expr) -> String {
                 format!("address_of {}({}) with {{ {} }}", entity_name, a.join(", "), wp.join(", "))
             }
         }
-        Expr::Encode { target_type, value } => {
+        ExprKind::Encode { target_type, value } => {
             format!("cam_encode<{}>({})", fmt_type(target_type), fmt_expr(value))
         }
     }
@@ -671,6 +684,10 @@ fn pp_invariant(out: &mut String, inv: &InvariantDecl) {
             }
         }
     }
+    for args in &inv.constructions {
+        let rendered: Vec<_> = args.iter().map(fmt_expr).collect();
+        out.push_str(&format!("  construct({})\n", rendered.join(", ")));
+    }
     if let Some(s) = fmt_ctx_spec(&inv.context) {
         out.push_str(&format!("  ctx {{ {} }}\n", s));
     }
@@ -776,9 +793,21 @@ fn pp_test_step(out: &mut String, step: &TestStep) {
             out.push_str(&fs.join(", "));
             out.push_str(" }\n");
         }
-        TestStep::ExpectThrow { code } => {
-            out.push_str(&format!("  expect throw {}\n", code));
-        }
+        TestStep::ExpectThrow { target } => match target {
+            ExpectThrowRef::Numeric(code) => {
+                out.push_str(&format!("  expect throw {}\n", code));
+            }
+            ExpectThrowRef::Platform(name) => {
+                out.push_str(&format!("  expect throw platform::{}\n", name));
+            }
+            ExpectThrowRef::Custom { name, args } => {
+                let vs: Vec<String> = args.iter().map(fmt_expr).collect();
+                out.push_str(&format!("  expect throw {}({})\n", name, vs.join(", ")));
+            }
+            ExpectThrowRef::Panic(code) => {
+                out.push_str(&format!("  expect panic {}\n", fmt_expr(code)));
+            }
+        },
         TestStep::ExpectEmit { event_name, args } => {
             let vs: Vec<String> = args.iter().map(fmt_expr).collect();
             out.push_str(&format!("  expect emit {}({})\n", event_name, vs.join(", ")));
@@ -862,8 +891,9 @@ fn fmt_test_effect(eff: &TestEffect) -> String {
             }
             s
         }
-        TestEffect::Deploy { entity, send_options } => {
-            let mut s = format!("deploy {}", entity);
+        TestEffect::Deploy { entity, args, send_options } => {
+            let args: Vec<String> = args.iter().map(fmt_expr).collect();
+            let mut s = format!("deploy {}({})", entity, args.join(", "));
             if let Some(opts) = send_options {
                 s.push_str(&format!(" with {}", fmt_expr(opts)));
             }

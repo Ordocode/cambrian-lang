@@ -10,7 +10,7 @@ entity Ping {
         init create() => []
 
         bumped(n: u64) -> u64 => [
-            return(m_count + n)
+            return(^m_count + n)
         ]
 
         kick(n: u64) => [

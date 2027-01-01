@@ -1,0 +1,30 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+pure fn boundedCeiling(limit: u64) -> u64 {
+    let result = std::math::min(limit, 11 as u64);
+    result
+}
+
+entity ComputedBoundHost {
+    identity tag: u64
+    routes {
+        #[factory_only] constructor()
+            where tag >= 1 && tag < 10 : throw 1 => []
+        view current() -> u64 => [ return(tag) ]
+    }
+}
+
+property "computed bounds"(n: u64) for ComputedBoundHost
+with { tag: n } {
+    call current()
+    expect return n
+    fuzz { n in std::math::max(1 as u64, 0 as u64)..std::math::min(10 as u64, 11 as u64) }
+}
+
+property "dependent bounds"(limit: u64, n: u64) for ComputedBoundHost
+with { tag: n } {
+    call current()
+    expect return n
+    fuzz { limit in 10..=10, n in 1..boundedCeiling(limit) }
+}

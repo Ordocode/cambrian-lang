@@ -266,12 +266,12 @@ fn emit_nonfatal(diagnostics: &[Diagnostic], format: DiagFormat) {
     print_diagnostics_default(diagnostics, format);
 }
 
-/// E27 — refuse to report success when codegen replaced an expression it could
-/// not lower with the literal `0`.
+/// E27 — refuse to emit when codegen replaced an expression it could not
+/// lower with the literal `0`.
 ///
-/// Called after the files are written: the artifact is the evidence a fix needs,
-/// and the non-zero exit is what keeps it from being treated as a build. Without
-/// this the CLI exited 0 on a `pure fn` whose whole body had become `return 0;`.
+/// Called before any file is written, so a refused program leaves no output
+/// that could be mistaken for a build. Without this the CLI exited 0 on a
+/// `pure fn` whose whole body had become `return 0;`.
 fn reject_unlowered_values(files: &[(String, String)]) {
     let found = cambrian_transpiler::codegen::find_unlowered_values(files);
     if !found.is_empty() {
@@ -283,19 +283,23 @@ fn reject_unlowered_values(files: &[(String, String)]) {
     }
 }
 
+fn write_output_file(path: &Path, contents: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap_or_else(|e| {
+            eprintln!("Error creating {}: {}", parent.display(), e);
+            process::exit(1);
+        });
+    }
+    fs::write(path, contents).unwrap_or_else(|e| {
+        eprintln!("Error writing {}: {}", path.display(), e);
+        process::exit(1);
+    });
+}
+
 fn emit_project_files(files: &[(String, String)], output_dir: &Path, quiet: bool) {
     for (rel_path, contents) in files {
         let path = output_dir.join(rel_path);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).unwrap_or_else(|e| {
-                eprintln!("Error creating {}: {}", parent.display(), e);
-                process::exit(1);
-            });
-        }
-        fs::write(&path, contents).unwrap_or_else(|e| {
-            eprintln!("Error writing {}: {}", path.display(), e);
-            process::exit(1);
-        });
+        write_output_file(&path, contents);
         if !quiet {
             println!("  wrote {}", path.display());
         }
@@ -373,6 +377,7 @@ fn run_project(yaml_path: &str, cli: &Cli) {
     let mut diagnostics = project.link_diags.clone();
     diagnostics.extend(validate::validate(&project.merged));
     diagnostics.extend(validate::validate_project_config(&project.config));
+    diagnostics.extend(validate::validate_external_calls(&project.config, &project.merged));
     // B7 (CAMBRIAN_R3_SPEC §7): predictable-profile name validator. The
     // `predictable` flag gates the zone/collision rules; the `__cbr_`
     // prefix reservation is unconditional. Legacy projects only ever see
@@ -388,7 +393,10 @@ fn run_project(yaml_path: &str, cli: &Cli) {
     }
 
     let det = project.config.resolved_deterministic_addresses();
-    let mut compat = validate::check_target_compat(&project.merged, target, det);
+    let lean = validate::LeanSettings::from_config(&project.config);
+    let mut compat = validate::check_target_compat_with(&project.merged, target, det, lean);
+    compat.extend(validate::validate_upgrades(Some(&project.config), &project.merged, target));
+    compat.extend(validate::validate_evm_names(Some(&project.config), &project.merged, target));
     for d in &mut compat {
         d.phase = Phase::Target;
     }
@@ -417,6 +425,7 @@ fn run_project(yaml_path: &str, cli: &Cli) {
 
     let files = backend.gen_project(&project);
     let quiet = cli.diagnostic_format == DiagFormat::Json;
+    reject_unlowered_values(&files);
     emit_project_files(&files, &output_dir, quiet);
     if target == Target::Evm {
         cambrian_transpiler::manifest::write_evm_manifest(&output_dir, &files).unwrap_or_else(
@@ -430,7 +439,6 @@ fn run_project(yaml_path: &str, cli: &Cli) {
             },
         );
     }
-    reject_unlowered_values(&files);
 
     if !quiet {
         let entity_count = project.merged.entities.len();
@@ -641,6 +649,8 @@ fn run_single_file(cli: &Cli) {
     // The EVM backend always emits the CREATE2 factory, so validate the
     // same deployment model as a project with `deterministic_addresses: true`.
     let mut compat = validate::check_target_compat(&program, target, target == Target::Evm);
+    compat.extend(validate::validate_upgrades(None, &program, target));
+    compat.extend(validate::validate_evm_names(None, &program, target));
     for d in &mut compat {
         d.phase = Phase::Target;
         if matches!(d.code, "V62" | "V63") && d.severity == validate::Severity::Error {
@@ -788,64 +798,38 @@ fn emit(
 
     let file_name = backend.file_name_for_entity(entity_name);
     let output_file = output_dir.join(&file_name);
+    let extra_files = backend.extra_files(program, entity_name);
+    let source_map_json = source_map_builder.map(|smb| smb.to_json());
+    let test_files = backend.gen_test_files(program, entity_name);
+    let mut checked = vec![(file_name.clone(), code.clone())];
+    checked.extend(extra_files.iter().cloned());
+    checked.extend(test_files.iter().cloned());
+    reject_unlowered_values(&checked);
+
     let mut emitted_files: Vec<(String, String)> = Vec::new();
+    write_output_file(&output_file, &code);
+    emitted_files.push((file_name.clone(), code));
 
-    if let Some(parent) = output_file.parent() {
-        fs::create_dir_all(parent).unwrap_or_else(|e| {
-            eprintln!("Error creating {}: {}", parent.display(), e);
-            process::exit(1);
-        });
-    }
-
-    fs::write(&output_file, &code).unwrap_or_else(|e| {
-        eprintln!("Error writing {}: {}", output_file.display(), e);
-        process::exit(1);
-    });
-    emitted_files.push((file_name.clone(), code.clone()));
-    reject_unlowered_values(&[(file_name.clone(), code.clone())]);
-
-    for (rel_path, contents) in backend.extra_files(program, entity_name) {
+    for (rel_path, contents) in extra_files {
         let path = output_dir.join(&rel_path);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).unwrap_or_else(|e| {
-                eprintln!("Error creating {}: {}", parent.display(), e);
-                process::exit(1);
-            });
-        }
         if !path.exists() {
-            fs::write(&path, &contents).unwrap_or_else(|e| {
-                eprintln!("Error writing {}: {}", path.display(), e);
-                process::exit(1);
-            });
-            emitted_files.push((rel_path.clone(), contents.clone()));
+            write_output_file(&path, &contents);
+            emitted_files.push((rel_path, contents));
         }
     }
 
-    if let Some(smb) = source_map_builder {
+    if let Some(json) = source_map_json {
         let map_path = output_file.with_extension("rs.cam.map");
-        let json = smb.to_json();
-        fs::write(&map_path, &json).unwrap_or_else(|e| {
-            eprintln!("Error writing {}: {}", map_path.display(), e);
-            process::exit(1);
-        });
+        write_output_file(&map_path, &json);
         if !quiet {
             println!("Source map: {}", map_path.display());
         }
     }
 
-    for (rel_path, contents) in backend.gen_test_files(program, entity_name) {
+    for (rel_path, contents) in test_files {
         let path = output_dir.join(&rel_path);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).unwrap_or_else(|e| {
-                eprintln!("Error creating {}: {}", parent.display(), e);
-                process::exit(1);
-            });
-        }
-        fs::write(&path, &contents).unwrap_or_else(|e| {
-            eprintln!("Error writing {}: {}", path.display(), e);
-            process::exit(1);
-        });
-        emitted_files.push((rel_path.clone(), contents));
+        write_output_file(&path, &contents);
+        emitted_files.push((rel_path, contents));
         if !quiet {
             println!("  Tests: {}", path.display());
         }

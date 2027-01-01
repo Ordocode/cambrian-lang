@@ -1,0 +1,47 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Calls outside the program go through the Lean host (P9-3): an extern
+// route, an `Address<Pool>` of unknown identity and a raw transfer to an
+// unknown address. `project.yaml` chooses their summaries; `Host.lean`
+// proves what each summary guarantees.
+
+extern entity Token {
+    route transfer(to: address, amount: U256);
+    view route balanceOf(who: address) -> U256;
+}
+
+entity Pool {
+    routes {
+        constructor() => []
+        sync(n: u64) => []
+    }
+    m_n: u64 { in constructor() => 0  in sync(n) => n }
+}
+
+entity Vault {
+    routes {
+        constructor(t: Address<Token>, p: Address<Pool>) => []
+        pay(to: address, amount: U256) => [ transfer(to, amount) ~> m_token ]
+        view held(who: address) -> U256 => [
+            var b = balanceOf(who) ~> m_token;
+            return(b)
+        ]
+        poke(n: u64) => [ sync(n) ~> m_pool ]
+        tip(to: address) => [ ~> to with { value: 1 } ]
+        bump() => []
+    }
+    m_token: Address<Token> { in constructor(t, p) => t }
+    m_pool: Address<Pool> { in constructor(t, p) => p }
+    m_count: u64 { in constructor(t, p) => 0  in bump() => m_count + 1 }
+}
+
+test "bump stays inside the program" for Vault {
+    call bump()
+    expect state { m_count: 1 }
+}
+
+test "pay keeps the vault" for Vault {
+    call pay(0x00000000000000000000000000000000000000d1 as address, 5)
+    expect state { m_count: 0 }
+}

@@ -3,7 +3,7 @@
 
 //! Standard library (`std::`) lowering helpers — see `docs/STDLIB.md`.
 
-use crate::ast::{Expr, Type};
+use crate::ast::{Expr, ExprKind, Type};
 
 use super::std_str::{
     is_std_str_parse_call, parse_str_meta, parse_str_return_type, ParseStrMeta,
@@ -53,8 +53,8 @@ pub fn infer_std_call_return_type(namespace: &str, name: &str) -> Option<Type> {
 
 pub fn is_std_string_to_numeric(expr: &Expr) -> bool {
     matches!(
-        expr,
-        Expr::NamespacedCall {
+        &expr.kind,
+        ExprKind::NamespacedCall {
             namespace,
             name,
             ..
@@ -64,8 +64,8 @@ pub fn is_std_string_to_numeric(expr: &Expr) -> bool {
 
 pub fn is_std_numeric_to_string(expr: &Expr) -> bool {
     matches!(
-        expr,
-        Expr::NamespacedCall {
+        &expr.kind,
+        ExprKind::NamespacedCall {
             namespace,
             name,
             ..
@@ -78,7 +78,7 @@ pub fn is_numeric_type(ty: &Type) -> bool {
         Type::Simple(name) => matches!(
             name.as_str(),
             "u8" | "u16" | "u32" | "u64" | "u128" | "U256"
-                | "i8" | "i16" | "i32" | "i64" | "i128"
+                | "i8" | "i16" | "i32" | "i64" | "i128" | "i256" | "int256" | "I256"
         ),
         _ => false,
     }
@@ -93,9 +93,9 @@ pub fn gen_std_try_parse_evm(meta: &ParseStrMeta, args: &[String]) -> String {
     let s = &args[0];
     let radix = args.get(1).map(|s| s.as_str()).unwrap_or("10");
     if meta.signed {
-        format!("_cam_try_parse_radix_signed({}, {}, {})", s, radix, meta.bits)
+        format!("{}({}, {}, {})", crate::codegen::solidity::core::types::helper_name("_cam_try_parse_radix_signed"), s, radix, meta.bits)
     } else {
-        format!("_cam_try_parse_radix({}, {}, {})", s, radix, meta.bits)
+        format!("{}({}, {}, {})", crate::codegen::solidity::core::types::helper_name("_cam_try_parse_radix"), s, radix, meta.bits)
     }
 }
 
@@ -131,9 +131,9 @@ pub fn gen_std_parse_evm_erased(meta: &ParseStrMeta, args: &[String]) -> String 
     let s = &args[0];
     let radix = args.get(1).map(|s| s.as_str()).unwrap_or("10");
     if meta.signed {
-        format!("_cam_parse_radix_signed_or_zero({}, {}, {})", s, radix, meta.bits)
+        format!("{}({}, {}, {})", crate::codegen::solidity::core::types::helper_name("_cam_parse_radix_signed_or_zero"), s, radix, meta.bits)
     } else {
-        format!("_cam_parse_radix_or_zero({}, {}, {})", s, radix, meta.bits)
+        format!("{}({}, {}, {})", crate::codegen::solidity::core::types::helper_name("_cam_parse_radix_or_zero"), s, radix, meta.bits)
     }
 }
 
@@ -165,7 +165,11 @@ pub fn gen_std_call_rust(namespace: &str, name: &str, args: &[String]) -> String
         ("std::math", "modpow2") => format!("cam_modpow2({}, {})", args[0], args[1]),
         ("std::math", "pow") => format!("cam_pow({}, {})", args[0], args[1]),
         ("std::str", "format") => gen_std_format_rust(args),
-        ("std::crypto", "sha256") => format!("cam_sha256(&{})", args.join(", ")),
+        // Text and `bytes` both hash their bytes; the result is the declared `Vec<u8>`.
+        ("std::crypto", "sha256") => format!(
+            "cam_sha256(AsRef::<[u8]>::as_ref(&{})).to_vec()",
+            args.join(", ")
+        ),
         _ => format!("compile_error!(\"unsupported standard-library call {}::{}\")",
             namespace, name),
     }
@@ -260,22 +264,22 @@ pub fn gen_std_call_evm(namespace: &str, name: &str, args: &[String]) -> String 
         }
     }
     match (namespace, name) {
-        ("std::math", "min") => format!("_cam_std_min({}, {})", args[0], args[1]),
-        ("std::math", "max") => format!("_cam_std_max({}, {})", args[0], args[1]),
-        ("std::math", "clamp") => format!("_cam_std_clamp({}, {}, {})", args[0], args[1], args[2]),
-        ("std::math", "muldiv") => format!("_cam_muldiv({}, {}, {})", args[0], args[1], args[2]),
-        ("std::math", "divc") => format!("_cam_std_divc({}, {})", args[0], args[1]),
-        ("std::math", "divr") => format!("_cam_std_divr({}, {})", args[0], args[1]),
-        ("std::math", "divmod") => format!("_cam_std_divmod({}, {})", args[0], args[1]),
-        ("std::math", "abs") => format!("_cam_abs({})", args[0]),
-        ("std::math", "sign") => format!("_cam_sign({})", args[0]),
+        ("std::math", "min") => format!("{}({}, {})", crate::codegen::solidity::core::types::helper_name("_cam_std_min"), args[0], args[1]),
+        ("std::math", "max") => format!("{}({}, {})", crate::codegen::solidity::core::types::helper_name("_cam_std_max"), args[0], args[1]),
+        ("std::math", "clamp") => format!("{}({}, {}, {})", crate::codegen::solidity::core::types::helper_name("_cam_std_clamp"), args[0], args[1], args[2]),
+        ("std::math", "muldiv") => format!("{}({}, {}, {})", crate::codegen::solidity::core::types::helper_name("_cam_muldiv"), args[0], args[1], args[2]),
+        ("std::math", "divc") => format!("{}({}, {})", crate::codegen::solidity::core::types::helper_name("_cam_std_divc"), args[0], args[1]),
+        ("std::math", "divr") => format!("{}({}, {})", crate::codegen::solidity::core::types::helper_name("_cam_std_divr"), args[0], args[1]),
+        ("std::math", "divmod") => format!("{}({}, {})", crate::codegen::solidity::core::types::helper_name("_cam_std_divmod"), args[0], args[1]),
+        ("std::math", "abs") => format!("{}({})", crate::codegen::solidity::core::types::helper_name("_cam_abs"), args[0]),
+        ("std::math", "sign") => format!("{}({})", crate::codegen::solidity::core::types::helper_name("_cam_sign"), args[0]),
         ("std::math", "minmax") => format!(
-            "(_cam_std_min({}, {}), _cam_std_max({}, {}))",
-            args[0], args[1], args[0], args[1]
+            "({}({}, {}), {}({}, {}))",
+            crate::codegen::solidity::core::types::helper_name("_cam_std_min"), args[0], args[1], crate::codegen::solidity::core::types::helper_name("_cam_std_max"), args[0], args[1]
         ),
-        ("std::math", "muldivmod") => format!("_cam_muldivmod({}, {}, {})", args[0], args[1], args[2]),
-        ("std::math", "pow") => format!("_cam_pow({}, {})", args[0], args[1]),
-        ("std::math", "modpow2") => format!("_cam_modpow2({}, {})", args[0], args[1]),
+        ("std::math", "muldivmod") => format!("{}({}, {}, {})", crate::codegen::solidity::core::types::helper_name("_cam_muldivmod"), args[0], args[1], args[2]),
+        ("std::math", "pow") => format!("{}({}, {})", crate::codegen::solidity::core::types::helper_name("_cam_pow"), args[0], args[1]),
+        ("std::math", "modpow2") => format!("{}({}, {})", crate::codegen::solidity::core::types::helper_name("_cam_modpow2"), args[0], args[1]),
         ("std::str", "format") => gen_std_format_evm(args),
         ("std::crypto", "sha256") => format!("abi.encodePacked(sha256(bytes({})))", args[0]),
         _ => format!("(/* std::{}/{} unsupported */ 0)", namespace, name),
@@ -284,10 +288,10 @@ pub fn gen_std_call_evm(namespace: &str, name: &str, args: &[String]) -> String 
 
 fn gen_std_format_evm(args: &[String]) -> String {
     if args.len() == 2 && args[0] == "\"{:06}\"" {
-        return format!("_cam_format_pad6({}, {})", args[1], "6");
+        return format!("{}({}, {})", crate::codegen::solidity::core::types::helper_name("_cam_format_pad6"), args[1], "6");
     }
     if args.len() == 2 && args[0] == "\"{}\"" {
-        return format!("_cam_itoa(int256({}))", args[1]);
+        return format!("{}(int256({}))", crate::codegen::solidity::core::types::helper_name("_cam_itoa"), args[1]);
     }
     if args.len() == 2 {
         if let Some(inner) = args[0]
@@ -298,31 +302,18 @@ fn gen_std_format_evm(args: &[String]) -> String {
                 if !prefix.contains("{}") {
                     let escaped = prefix.replace('\\', "\\\\").replace('"', "\\\"");
                     return format!(
-                        "string(abi.encodePacked(\"{}\", _cam_itoa(int256(uint256({})))))",
+                        "string(abi.encodePacked(\"{}\", {}(int256(uint256({})))))",
                         escaped,
+                        crate::codegen::solidity::core::types::helper_name("_cam_itoa"),
                         args[1]
                     );
                 }
             }
         }
     }
-    format!(
-        "_cam_format({}{})",
+    format!("{}({}{})", crate::codegen::solidity::core::types::helper_name("_cam_format"),
         args[0],
         args.iter().skip(1).map(|a| format!(", {}", a)).collect::<String>()
     )
 }
 
-/// Whether a Solidity helper emitted by [`gen_std_call_evm`] is needed in the project.
-#[allow(dead_code)]
-pub fn std_evm_helper_needed(namespace: &str, name: &str) -> Option<&'static str> {
-    match (namespace, name) {
-        ("std::math", "pow") => Some("pow"),
-        ("std::math", "modpow2") => Some("modpow2"),
-        ("std::math", "abs") => Some("abs"),
-        ("std::math", "sign") => Some("sign"),
-        ("std::math", "muldivmod") => Some("muldivmod"),
-        ("std::str", "format") => Some("format"),
-        _ => None,
-    }
-}

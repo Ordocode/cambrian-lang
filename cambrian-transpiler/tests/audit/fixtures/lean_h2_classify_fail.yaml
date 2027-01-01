@@ -6,3 +6,6 @@ target: lean
 output_dir: build/
 sources:
   - lean_h2_classify_fail.cam
+lean:
+  # The pins read BitVec emission; `nat` is the default numerics.
+  numerics: overflow-wrap

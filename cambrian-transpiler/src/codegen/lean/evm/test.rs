@@ -26,9 +26,9 @@ use super::super::route::{route_fail_mode, route_is_view};
 use super::spec::{slugify, SpecBlock, SpecDiag};
 use super::spec_prefix::{self, CtxSetup};
 use super::spec_steps::{
-    alloc_peer_inst, dropped_step_comment, emit_body,
-    collect_throw_targets, lower_expect_effects, stale_result_comment, spec_state_var,
-    collect_deploy_bindings, deploy_positional_init_event, init_call_folded_into_deploy,
+    alloc_peer_inst, call_event, dropped_step_comment, emit_body,
+    collect_throw_targets, end_sent_values, guard_native_value, msg_ctx_event, lower_expect_effects, stale_result_comment, spec_state_var,
+    collect_deploy_bindings, init_call_folded_into_deploy,
     note_sut_deploy_instance, sut_self_call_instance, SpecEvent, SpecStatementShape, SpecStepCtx,
 };
 
@@ -82,8 +82,10 @@ pub(crate) fn gen_tests_block(
                 true,
                 profile.proof_helpers,
                 &th.slug,
+                &[],
             ));
         } else {
+            let pins: Vec<&crate::ast::Expr> = t.init_state.iter().map(|(_, v)| v).collect();
             proofs.push_str(&th.comments);
             proofs.push_str(&format!("theorem {} :\n{}", th.slug, th.ty));
             proofs.push_str(&super::spec::emit_proof_tail(
@@ -92,6 +94,7 @@ pub(crate) fn gen_tests_block(
                 false,
                 profile.proof_helpers,
                 &th.slug,
+                &crate::analysis::pure_order::spec_pure_fns(program, entity, &pins, &t.body),
             ));
         }
         proofs.push('\n');
@@ -141,12 +144,21 @@ fn gen_test_theorem(
     }
 
     let slug = slugify(&test.name);
+    let _hygiene = super::super::core::types::SpecHygiene::statement();
+    let _frame = super::spec_frame::ActiveGuard::begin(format!("test \"{}\"", test.name));
+    let _addresses = super::spec_addresses::StatementGuard::begin(
+        !profile.predictable,
+        super::spec_frame::active_address_literals(&entity.name),
+    );
 
     let deploy_bindings = collect_deploy_bindings(&test.body);
 
-    let events = lower_steps(program, entity, test, diags);
-    let throw_targets = collect_throw_targets(&events);
-    let proof_shape = SpecStatementShape::from_events(&events, entity);
+    let mut events = lower_steps(program, entity, test, profile, diags);
+    guard_native_value(program, entity, false, &mut events);
+    end_sent_values(program, false, &mut events);
+    if !profile.predictable {
+        super::spec_steps::throws_first(&mut events);
+    }
 
     let mut all_lets: HashSet<String> = HashSet::new();
     for ev in &events {
@@ -188,11 +200,21 @@ fn gen_test_theorem(
         balance_line: None,
     };
     let inst_line = spec_prefix::format_init_instance(entity, &test.init_state, &init_ctx);
-    let world_lets =
-        spec_prefix::format_world_lets(entity, &test.init_state, &init_world_ctx, &world_ctx);
+    let inst_line = super::spec_addresses::with_subject_premises(entity, &test.body, inst_line, 1);
+    let (pins, late_pins) = spec_prefix::split_let_keyed(&test.init_state, &test.body, profile.predictable);
+    spec_prefix::pin_maps_after_lets(entity, &late_pins, &test.body, &world_ctx, &mut events);
+    let c50 = spec_prefix::c50_world_lets(program, entity, &pins, &test.body, profile.predictable, &init_world_ctx, &world_ctx, "ctx")
+        .unwrap_or_else(|| spec_prefix::C50Start {
+            lines: spec_prefix::format_world_lets(entity, &pins, &init_world_ctx, &world_ctx),
+            close: false,
+        });
+    let world_lets = c50.lines.clone();
     let mut ty = String::new();
+    super::host::begin_statement();
     spec_prefix::emit_prefix_lets(&mut ty, 1, &setup, &inst_line, &world_lets);
 
+    let throw_targets = collect_throw_targets(&events);
+    let proof_shape = SpecStatementShape::from_events(&events, entity);
     let lower_ctx = SpecStepCtx {
         program,
         entity,
@@ -203,6 +225,8 @@ fn gen_test_theorem(
     };
 
     emit_body(&events, 0, &throw_targets, 1, &lower_ctx, &mut ty);
+    c50.finish(&mut ty);
+    let ty = format!("{}{ty}", super::host::statement_binder("  "));
     TestTheorem {
         comments,
         slug,
@@ -219,14 +243,17 @@ fn lower_steps(
     program: &Program,
     entity: &Entity,
     test: &TestDecl,
+    profile: super::super::LeanProfile,
     diags: &mut Vec<SpecDiag>,
 ) -> Vec<SpecEvent> {
     let mut events = Vec::new();
+    let mut sender_may_differ = false;
     let mut result_is_stale = false;
     let mut peer_bindings: HashMap<String, (String, String)> = HashMap::new();
     let mut deploy_init_applied: HashSet<String> = HashSet::new();
     let mut active_sut_inst: Option<String> = None;
-    for step in &test.body {
+    let mut subject_initialized = false;
+    for (step_idx, step) in test.body.iter().enumerate() {
         match step {
             TestStep::Let { name, ty, value } => {
                 events.push(SpecEvent::Let {
@@ -236,9 +263,10 @@ fn lower_steps(
                 });
             }
             TestStep::SetContext { namespace, fields } => match namespace.as_str() {
-                "msg" => events.push(SpecEvent::SetMsgCtx {
-                    fields: fields.clone(),
-                }),
+                "msg" => {
+                    sender_may_differ |= fields.iter().any(|(k, _)| k == "sender");
+                    events.push(msg_ctx_event(&test.body, step_idx, fields))
+                }
                 "sys" => events.push(SpecEvent::SetSysCtx {
                     fields: fields.clone(),
                 }),
@@ -274,26 +302,28 @@ fn lower_steps(
                     binding.clone(),
                     (peer.clone(), inst_var.clone()),
                 );
-                events.push(SpecEvent::InstallPeer {
-                    peer_entity: peer.clone(),
-                    inst_var: inst_var.clone(),
-                    args: args.clone(),
-                    init_state: init_state.clone(),
-                });
-                if let Some(peer_ent) = program.entities.iter().find(|e| e.name == *peer) {
-                    if let Some(init_ev) =
-                        deploy_positional_init_event(program, peer_ent, &inst_var, args)
-                    {
-                        events.push(init_ev);
-                        deploy_init_applied.insert(binding.clone());
-                    }
-                }
-                note_sut_deploy_instance(
-                    &mut active_sut_inst,
+                let (applied, reverted) = super::spec_steps::push_deploy_events(
+                    program,
                     &entity.name,
                     peer,
                     &inst_var,
+                    args,
+                    init_state,
+                    &test.body[step_idx + 1..],
+                    &mut events,
                 );
+                if applied {
+                    deploy_init_applied.insert(binding.clone());
+                }
+                subject_initialized |= *peer == entity.name;
+                if !reverted {
+                    note_sut_deploy_instance(
+                        &mut active_sut_inst,
+                        &entity.name,
+                        peer,
+                        &inst_var,
+                    );
+                }
             }
             TestStep::Call {
                 target: Some(binding),
@@ -342,24 +372,7 @@ fn lower_steps(
                 };
                 let fail = route_fail_mode(program, peer_ent.unwrap(), r);
                 let view = route_is_view(r);
-                let call = if fail {
-                    SpecEvent::WrappedCall {
-                        route_name: route.clone(),
-                        args: args.clone(),
-                        is_view: view,
-                        callee_entity: Some(peer_entity),
-                        callee_inst: Some(inst_var),
-                    }
-                } else {
-                    SpecEvent::RawCall {
-                        route_name: route.clone(),
-                        args: args.clone(),
-                        is_view: view,
-                        callee_entity: Some(peer_entity),
-                        callee_inst: Some(inst_var),
-                    }
-                };
-                events.push(call);
+                events.push(call_event(route, args, view, Some(peer_entity), Some(inst_var), fail, false));
                 result_is_stale = false;
             }
             TestStep::Call { target: None, route, args } => {
@@ -377,33 +390,25 @@ fn lower_steps(
                 let fail = route_fail_mode(program, entity, r);
                 let view = route_is_view(r);
                 let self_inst = sut_self_call_instance(&active_sut_inst);
-                if fail {
-                    events.push(SpecEvent::WrappedCall {
-                        route_name: route.clone(),
-                        args: args.clone(),
-                        is_view: view,
-                        callee_entity: None,
-                        callee_inst: self_inst.clone(),
-                    });
-                } else {
-                    events.push(SpecEvent::RawCall {
-                        route_name: route.clone(),
-                        args: args.clone(),
-                        is_view: view,
-                        callee_entity: None,
-                        callee_inst: self_inst,
-                    });
-                }
+                let following = &&test.body[step_idx + 1..];
+                let init = crate::ast::is_init_route(r);
+                let guarded = profile.deterministic_addresses
+                    && !profile.predictable
+                    && sender_may_differ
+                    && init
+                    && crate::platform_throw::init_call_through_factory(subject_initialized, following);
+                subject_initialized |= init && !crate::platform_throw::call_expects_throw(following);
+                events.push(call_event(route, args, view, None, self_inst, fail, guarded));
                 result_is_stale = false;
             }
             TestStep::ExpectState { fields } => {
                 events.push(SpecEvent::ExpectState(fields.clone()));
             }
-            TestStep::ExpectThrow { code } => {
+            TestStep::ExpectThrow { target } => {
                 if result_is_stale {
                     events.push(stale_result_comment("expect throw"));
                 } else {
-                    events.push(SpecEvent::ExpectThrow { code: *code });
+                    events.push(SpecEvent::ExpectThrow { target: super::spec_steps::ThrowTarget::of(target) });
                 }
             }
             TestStep::ExpectReturn { value } => {
@@ -448,6 +453,7 @@ fn lower_steps(
                     elements,
                     diags,
                     &format!("test '{}'", test.name),
+                    profile,
                 ));
             }
             TestStep::ExpectEmit { event_name, args } => {

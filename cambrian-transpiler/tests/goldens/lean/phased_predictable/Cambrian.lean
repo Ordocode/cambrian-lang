@@ -4,4 +4,5 @@
 import Cambrian.Prelude
 import Cambrian.Generated.Escrow
 import Cambrian.Generated.World
+import Cambrian.Generated.Host
 import Cambrian.Generated.EscrowRoutes

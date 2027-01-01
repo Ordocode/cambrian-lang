@@ -9,6 +9,9 @@
 //!   cargo test -p cambrian-transpiler --test test_audit_invariant_matrix -- --nocapture
 //!   CAMBRIAN_TEST_LEAN_BUILD=1 cargo test -p cambrian-transpiler --test test_audit_invariant_matrix -- --nocapture
 
+#[path = "harness/tools.rs"]
+mod tools;
+use tools::{has_forge, has_lake};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -57,22 +60,6 @@ fn unique_out_dir(tag: &str) -> PathBuf {
         std::process::id(),
         n
     ))
-}
-
-fn has_forge() -> bool {
-    Command::new("forge")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
-
-fn has_lake() -> bool {
-    Command::new("lake")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
 }
 
 fn lean_build_enabled() -> bool {
@@ -290,7 +277,7 @@ open TraceSweep.Spec.Invariants.trace_sweep_parity
     Cambrian.Generated.World.default inst
     ({ TraceSweep.State.default with m_count := 10, m_tips := 0 })
   let ctx := Cambrian.MsgCtx.default
-  match runTrace w0 inst ctx [.fail 150, .inc] with
+  match runTrace (default : Cambrian.Generated.Host) w0 inst ctx [.fail 150, .inc] with
   | .ok w => pure (Cambrian.Generated.World.traceSweep w inst).m_count
   | .error _ => pure (9999 : BitVec 64)
 "#,
@@ -351,7 +338,7 @@ open TraceSweep.Spec.Invariants.trace_sweep_parity
   let selfAddr := TraceSweep.address inst
   let w0 := { w0 with balances := fun a => if a = selfAddr then (1000 : BitVec 256) else 0 }
   let ctx := Cambrian.MsgCtx.default
-  match runTrace w0 inst ctx [.fail 150, .inc, .tip 5] with
+  match runTrace (default : Cambrian.Generated.Host) w0 inst ctx [.fail 150, .inc, .tip 5] with
   | .ok w => pure (Cambrian.Generated.World.traceSweep w inst).m_tips
   | .error _ => pure (9999 : BitVec 64)
 "#,
@@ -424,7 +411,7 @@ open ValuePhase.Spec.Invariants.value_phase_trace
   let selfAddr := ValuePhase.address inst
   let w0 := { w0 with balances := fun a => if a = selfAddr then (1000 : BitVec 256) else 0 }
   let ctx := Cambrian.MsgCtx.default
-  match runTrace w0 inst ctx [.fund 100] with
+  match runTrace (default : Cambrian.Generated.Host) w0 inst ctx [.fund 100] with
   | .ok w =>
     pure ((Cambrian.Generated.World.valuePhase w inst).m_marked, (Cambrian.Generated.World.valuePhase w inst).m_paid)
   | .error _ => pure (9999, 9999)

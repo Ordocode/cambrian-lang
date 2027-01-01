@@ -1,0 +1,30 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// PoC EVA2-09: a route with `-> T` must return (or throw) on every path.
+// Each route below has a path that falls off the end; on EVM that path
+// silently returns 0. The validator must reject every one of them.
+entity MissingRet {
+    routes {
+        #[factory_only]
+        constructor() => []
+
+        nestedMissing(a: bool, b: bool) -> U256 => [
+            if a => [
+                if b => [ return(1) ] else [ return(2) ]
+            ]
+        ]
+
+        elseIfMissing(a: bool, b: bool) -> U256 => [
+            if a => [
+                return(1)
+            ] else [
+                if b => [ return(2) ]
+            ]
+        ]
+
+        guardOnly(n: U256) -> U256 => [
+            if n > 10 => [ throw 7 ]
+        ]
+    }
+}

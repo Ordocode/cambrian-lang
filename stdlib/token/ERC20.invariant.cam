@@ -4,11 +4,11 @@
 // Invariant: no route other than mint can move the total supply, and mint is
 // unreachable for the addresses the fuzzer drives.
 //
-// The instance is deployed with the constructor defaults, so the minter is the
-// zero address and the initial supply is 0. The action set deliberately
-// includes `mint`: with a zero minter every call to it reverts, so a supply
-// that stays at 0 is evidence the gate holds under random traces, not merely
-// that mint was never attempted.
+// The instance is deployed without `deploy { … }`, so the minter is the harness
+// address (Foundry's handler), which is not a sender, and the initial supply
+// is 0. The action set deliberately includes `mint`: no sender is the minter,
+// so every call to it reverts, and a supply that stays at 0 is evidence the
+// gate holds under random traces, not merely that mint was never attempted.
 
 invariant "totalSupply is conserved across non-mint routes" for ERC20 {
     senders {
@@ -41,8 +41,8 @@ invariant "totalSupply is conserved across non-mint routes" for ERC20 {
 // parameter — the fuzzer reaches `to == msg.sender` on its own, so the
 // aliasing case is inside the domain rather than excluded from it.
 //
-// `m_minter` is injected so `mint` is reachable at all: with the zero minter
-// of the invariant above every call reverts and the balances stay at zero,
+// `m_minter` is injected so `mint` is reachable at all: with the harness
+// minter of the invariant above every call reverts and the balances stay at zero,
 // which satisfies any check without ever testing it.
 invariant "the balances sum to the emission" for ERC20 {
     init { m_minter: 0x0000000000000000000000000000000000000000000000000000000000000a01 }

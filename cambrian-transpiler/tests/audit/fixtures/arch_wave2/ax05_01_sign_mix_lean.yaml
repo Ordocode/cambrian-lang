@@ -6,3 +6,6 @@ target: lean
 output_dir: build/
 sources:
   - ax05_01_sign_mix_entity.cam
+lean:
+  # The H-AX-05-01 pin is the BitVec signed comparison.
+  numerics: overflow-wrap

@@ -1,0 +1,20 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// PoC LEAN-DISP-01: Labelled positive: nominal receiver fail-mode dispatch must be computational `def`.
+
+entity FailAlways {
+    routes {
+        #[factory_only]
+        constructor() => []
+        fail() where (false) : throw 1 => []
+    }
+}
+
+entity Caller {
+    routes {
+        #[factory_only]
+        constructor() => []
+        ping(dest: Address<FailAlways>) => [ fail() ~> dest ]
+    }
+}

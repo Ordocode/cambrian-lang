@@ -5,7 +5,7 @@
 name = "cambrian-transpiler"
 # Placeholder — release/check-public-tree.sh replaces it at staging with the
 # version from the private cambrian-transpiler/Cargo.toml (single source).
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "GPL-3.0-only"
 description = "Transpiler for the Cambrian language: .cam → Solidity / Lean"

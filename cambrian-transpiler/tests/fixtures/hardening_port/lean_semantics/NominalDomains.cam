@@ -1,0 +1,67 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+type NominalRow = Vec<address>
+record Envelope { first: NominalRow, optional: Option<NominalRow> }
+enum Selection { Empty, Bundle(Envelope), Pair(NominalRow, NominalRow), Scalar(u64) }
+type EnvelopeInput = Envelope
+type SelectionInput = Selection
+
+pure fn nominalRowPrefix(row: NominalRow) -> bool {
+    row.take(row.length()).collect() == row
+}
+pure fn nominalRecordPrefix(value: EnvelopeInput) -> bool {
+    let optionalOk = match value.optional {
+        none => true,
+        some(row) => nominalRowPrefix(row)
+    };
+    nominalRowPrefix(value.first) && optionalOk
+}
+pure fn nominalEnumPrefix(value: SelectionInput) -> bool {
+    match value {
+        Selection::Empty => true,
+        Selection::Bundle(packet) => nominalRecordPrefix(packet),
+        Selection::Pair(first, second) => nominalRowPrefix(first) && nominalRowPrefix(second),
+        Selection::Scalar(_) => true
+    }
+}
+
+entity NominalProbe {
+    // These cannot change aliases or fields declared at program scope.
+    type NominalRow = bool
+    record Envelope { flag: bool }
+    enum Selection { LocalOnly }
+    record State { end: Vec<address> }
+    enum OwnChoice { Empty, Rows(State), Scalar(bool) }
+    identity id: u64
+    routes {
+        #[factory_only] constructor() => []
+        view ready() -> bool => [return(true)]
+        view localCheck(value: OwnChoice) -> bool => [
+            let result = match value {
+                OwnChoice::Empty => true,
+                OwnChoice::Rows(packet) => packet.end.take(packet.end.length()).collect() == packet.end,
+                OwnChoice::Scalar(_) => true
+            };
+            return(result)
+        ]
+    }
+}
+
+property "nominal record prefix" (value: EnvelopeInput)
+for NominalProbe {
+    call ready()
+    expect return true
+    expect nominalRecordPrefix(value)
+}
+property "nominal enum prefix" (value: SelectionInput)
+for NominalProbe {
+    call ready()
+    expect return true
+    expect nominalEnumPrefix(value)
+}
+property "local enum prefix" (value: OwnChoice)
+for NominalProbe {
+    call localCheck(value)
+    expect return true
+}

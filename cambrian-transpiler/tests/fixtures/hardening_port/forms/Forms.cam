@@ -1,0 +1,124 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Expression forms the hardening port lifted, each with its observed result.
+type Amount = U256
+type Ledger = HashMap<address, Amount>
+
+pure fn firstByte(b: bytes) -> u8 { b[0] }
+pure fn byteCount(b: bytes) -> U256 { b.len() }
+pure fn itemCount(xs: Vec<u64>) -> U256 { xs.length() }
+pure fn emptyHash() -> U256 { hashOf() }
+// Chains over a range, and `map` before `collect`.
+pure fn rangeSum(n: u64) -> u64 { (0..n).iter().fold(0 as u64, |acc, i| acc + i) }
+pure fn doubled(xs: Vec<u64>) -> Vec<u64> { xs.iter().map(|x| x * 2).collect() }
+pure fn quotRem(a: u64, b: u64, c: u64) -> (u64, u64) { std::math::muldivmod(a, b, c) }
+pure fn signedWord(x: int256) -> int256 { x - 1 }
+
+error Underpaid(paid: U256);
+
+entity Forms {
+    routes {
+        #[factory_only] constructor() => []
+        // `bytes` and `Vec` length and indexing.
+        view first(b: bytes) -> u8 => [return(firstByte(b))]
+        view count(b: bytes) -> U256 => [return(byteCount(b))]
+        view items(xs: Vec<u64>) -> U256 => [return(itemCount(xs))]
+        view empty() -> U256 => [return(emptyHash())]
+        // A literal zero divisor fails at run time.
+        view divideByZero(x: U256) -> U256 => [return(x / 0)]
+        // `std::math::muldiv` reached only through a macro.
+        view scaled(w: U256, a: U256) -> U256 => [return(@third(w, a))]
+        // An alias-typed member and a map member declared through an alias.
+        credit(who: address, amount: Amount) => []
+        // `for` over a `Vec` expression, not only a name.
+        total(xs: Vec<u64>) => []
+        // `msg::value` read only in a `where` error makes the route payable.
+        pay(min: U256) where msg::value >= min : throw Underpaid(msg::value) => []
+        // `.length` is the field spelling of `.len()`.
+        view lengthOf(xs: Vec<u64>) -> U256 => [return(xs.length)]
+        view ledgerOf(who: address) -> Amount => [return(m_ledger.cam_get(who))]
+        view sumBelow(n: u64) -> u64 => [return(rangeSum(n))]
+        view twice(xs: Vec<u64>) -> Vec<u64> => [return(doubled(xs))]
+        view qr(a: u64, b: u64, c: u64) -> (u64, u64) => [return(quotRem(a, b, c))]
+        view pred(x: int256) -> int256 => [return(signedWord(x))]
+    }
+    macro third(w: U256, a: U256) -> U256 = { std::math::muldiv(w, a, 3) }
+    m_ledger: Ledger {
+        in constructor() => {}
+        in credit(who, amount) => m_ledger.insert(who, amount)
+    }
+    m_last: Amount {
+        in constructor() => 0
+        in credit(who, amount) => amount
+    }
+    m_sum: u64 {
+        in constructor() => 0
+        in total(xs) => xs.iter().fold(0 as u64, |acc, x| acc + x)
+    }
+}
+
+test "bytes and Vec length and indexing" for Forms {
+    call first(b"\x07\x09")
+    expect return 7
+    call count(b"\x07\x09\x0b")
+    expect return 3
+    call items(array(1, 2, 3, 4))
+    expect return 4
+}
+
+test "hashOf() hashes the empty encoding" for Forms {
+    call empty()
+    expect return 0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470
+}
+
+test "literal zero divisor" for Forms {
+    call divideByZero(5)
+    expect panic 18
+}
+
+test "muldiv through a macro" for Forms {
+    call scaled(10, 7)
+    expect return 23
+}
+
+test "aliases of a member and a map member" for Forms {
+    call credit(0x00000000000000000000000000000000000000a1, 40)
+    expect state { m_last: 40, m_ledger[0x00000000000000000000000000000000000000a1]: 40 }
+}
+
+test "for over a Vec expression" for Forms {
+    call total(array(1, 2, 3))
+    expect state { m_sum: 6 }
+}
+
+test "payable through a where error" for Forms {
+    msg { value: 5 }
+    call pay(5)
+    msg { value: 4 }
+    call pay(5)
+    expect throw Underpaid(4)
+}
+
+test "length field, cam_get, chains" for Forms {
+    call lengthOf(array(4, 5, 6))
+    expect return 3
+    call credit(0x00000000000000000000000000000000000000a1, 40)
+    call ledgerOf(0x00000000000000000000000000000000000000a1)
+    expect return 40
+    call sumBelow(5)
+    expect return 10
+    call twice(array(1, 2))
+    expect return[1] == 4
+}
+
+test "muldivmod and int256" for Forms {
+    call qr(18446744073709551615, 18446744073709551615, 18446744073709551615)
+    expect return (18446744073709551615, 0)
+    call qr(7, 3, 4)
+    expect return (5, 1)
+    call qr(7, 3, 0)
+    expect panic 18
+    call pred(-5)
+    expect return -6
+}

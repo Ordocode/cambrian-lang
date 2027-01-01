@@ -11,6 +11,9 @@
 //! See [docs/AUDIT_EVM_LEAN.md](../../../docs/AUDIT_EVM_LEAN.md) §6 Phase D
 //! and [docs/plans/phase-n-harness.md](../../../docs/plans/phase-n-harness.md).
 
+#[path = "harness/tools.rs"]
+mod tools;
+use tools::{has_forge, has_lake};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -122,7 +125,7 @@ import Cambrian.Generated.WalletRoutes
   let w := { w0 with balances := fun _ => 0#256 }
   let ctx := Cambrian.MsgCtx.default
   let recip : Cambrian.Address := 0x1#160
-  pure (Wallet.Routes.sendTooMuch w inst ctx recip).isOk
+  pure (Wallet.Routes.sendTooMuch (default : Cambrian.Generated.Host) w inst ctx recip).isOk
 "#,
         },
     },
@@ -167,7 +170,9 @@ import Cambrian.Generated.DeployerRoutes
         lean_inspect: Some(LeanRouteInspect {
             routes_file: "Cambrian/Generated/DeployerRoutes.lean",
             route_name: "spawn",
-            signal: LeanDivergenceSignal::RequiredSubstring("m_balance := initial"),
+            signal: LeanDivergenceSignal::RequiredSubstring(
+                "Vault.Routes.constructor w_deploy id' deploy_ctx _cam_deploy_arg2",
+            ),
         }),
         lean_exec: LeanExec {
             eval_lean: r#"
@@ -368,8 +373,8 @@ import Cambrian.Generated.OptZeroRoutes
   let inst : OptZero.Identity := {}
   let ctx := Cambrian.MsgCtx.default
   let s0 := OptZero.State.default
-  let s1 := OptZero.Local.setSome s0 ctx inst 0
-  let (_, r) := OptZero.Local.classify s1 ctx inst
+  let w1 := OptZero.Routes.setSome (Cambrian.Generated.World.withOptZero Cambrian.Generated.World.default inst s0) inst ctx 0
+  let (_, r) := OptZero.Routes.classify w1 inst ctx
   pure (r == 222)
 "#,
         },
@@ -392,22 +397,6 @@ fn unique_out_dir(tag: &str) -> PathBuf {
 
 fn lean_build_enabled() -> bool {
     std::env::var("CAMBRIAN_TEST_LEAN_BUILD").as_deref() == Ok("1")
-}
-
-fn has_forge() -> bool {
-    Command::new("forge")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
-
-fn has_lake() -> bool {
-    Command::new("lake")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
 }
 
 fn ensure_forge_std(out_dir: &Path) {
@@ -1184,7 +1173,7 @@ fn audit_differential_pw3_o001_lean_lowering_preserves_option() {
         .expect("OptZeroRoutes");
     let body = extract_route_body(routes, "classify").expect("classify body");
     assert!(
-        body.contains("Option.none") && body.contains("Option.some"),
+        body.contains("| none =>") && body.contains("| some x =>"),
         "PW3-O-001 Lean classify must pattern-match Option:\n{body}"
     );
 }

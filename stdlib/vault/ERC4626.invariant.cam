@@ -11,7 +11,7 @@
 // supply is driven, and none of them may.
 //
 // Both instances are declared together so the vault's identity can be pinned
-// at the token instance (`init vlt { m_asset: tok }`). Pinned at a literal
+// at the token instance (`init vlt { m_asset: tok as Address<VaultAsset> }`). Pinned at a literal
 // address instead, the first `balanceOf(sys::address) ~> m_asset` read reverts
 // into an account with no code, every action is skipped under
 // `fail_on_revert: false`, and the checks hold vacuously.
@@ -22,7 +22,7 @@
 // that ignored a `false` from the asset, breaks this on the first draw.
 invariant "no vault share exists without an asset" for { tok: ERC20Multi, vlt: ERC4626 } {
     init tok { m_token_id: 0, m_total_supply: 1000000 }
-    init vlt { m_asset: tok, m_virtual_shares: 1000 }
+    init vlt { m_asset: tok as Address<VaultAsset>, m_virtual_shares: 1000 }
 
     senders {
         0x0000000000000000000000000000000000000000000000000000000000000d01,
@@ -61,7 +61,7 @@ invariant "no vault share exists without an asset" for { tok: ERC20Multi, vlt: E
 // would leave room for a route that moved it in the safe direction.
 invariant "the virtual share amount is fixed at construction" for { tok: ERC20Multi, vlt: ERC4626 } {
     init tok { m_token_id: 0, m_total_supply: 1000000 }
-    init vlt { m_asset: tok, m_virtual_shares: 4242 }
+    init vlt { m_asset: tok as Address<VaultAsset>, m_virtual_shares: 4242 }
 
     senders {
         0x0000000000000000000000000000000000000000000000000000000000000d01,
@@ -98,7 +98,7 @@ invariant "the virtual share amount is fixed at construction" for { tok: ERC20Mu
 // writing a caller-supplied value or clearing it would break.
 invariant "the accounting vault never repoints at another asset" for { tok: ERC20Multi, vlt: ERC4626 } {
     init tok { m_token_id: 0, m_total_supply: 500 }
-    init vlt { m_asset: tok, m_virtual_shares: 1000 }
+    init vlt { m_asset: tok as Address<VaultAsset>, m_virtual_shares: 1000 }
 
     senders {
         0x0000000000000000000000000000000000000000000000000000000000000d01

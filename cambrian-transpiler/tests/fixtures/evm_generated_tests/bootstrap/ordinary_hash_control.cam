@@ -1,0 +1,17 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+entity HashProbe {
+    identity tag:u64
+    routes {
+        #[factory_only] constructor() => []
+        view digest(salt:U256)->U256 => [return(hashOf(7 as u64,sys::chainid,sys::address,salt))]
+    }
+    m_dummy:u8 {}
+}
+property "context hash retains exact factory address" () for HashProbe with {tag:7} {
+    let salt = 123456 as U256
+    let digest = hashOf(7 as u64,sys::chainid,address_of HashProbe(7),salt)
+    call digest(salt)
+    expect return digest
+}

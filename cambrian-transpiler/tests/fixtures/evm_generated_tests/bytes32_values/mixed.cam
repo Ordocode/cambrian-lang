@@ -1,0 +1,22 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+enum Mode { On, Off }
+
+entity AddressMixed {
+    routes {
+        #[factory_only] constructor() => []
+        mix(flag: bool, who: address, tag: bytes32, mode: Mode) => []
+    }
+    m_flag: bool { in mix(flag, _, _, _) => flag }
+    m_owner: address { in mix(_, who, _, _) => who }
+    m_tag: bytes32 { in mix(_, _, tag, _) => tag }
+    m_mode: u64 { in mix(_, _, _, mode) => { match mode { Mode::On => 11, Mode::Off => 19 } } }
+}
+
+test "explicit mixed primitive carriers" for AddressMixed {
+    let who: address = 0x00000000000000000000000000000000000000aa as address
+    let tag: bytes32 = 0x0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20 as bytes32
+    call mix(true, who, tag, Mode::Off)
+    expect state { m_flag: true, m_owner: who, m_tag: tag, m_mode: 19 }
+}

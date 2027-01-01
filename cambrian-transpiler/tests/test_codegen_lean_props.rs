@@ -10,11 +10,14 @@
 //!    surface (namespaces, theorem statements, `:= by sorry`).
 //! 2. L-rule rejections: the validator hard-rejects `expect throw` on
 //!    non-failing routes (`L5`) and `expect return` on routes without
-//!    a return type (`L6`); `skip from` raises an `L7` warning.
+//!    a return type (`L6`); `skip from` raises an `L7` error.
 //! 3. Optional `lake build` smoke check across all four exit fixtures
 //!    (Counter / Escrow / LendingPair / a phased fixture) gated on
 //!    `CAMBRIAN_TEST_LEAN_BUILD=1`.
 
+#[path = "harness/tools.rs"]
+mod tools;
+use tools::has_lake as lake_available;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -50,14 +53,6 @@ fn transpiler_bin() -> PathBuf {
     // not exist. The failure reads as "No such file or directory" from the
     // spawn, which names neither the binary nor the layout.
     PathBuf::from(env!("CARGO_BIN_EXE_cambrian-transpiler"))
-}
-
-fn lake_available() -> bool {
-    Command::new("lake")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
 }
 
 /// Tiny self-contained Counter program with one test, one fuzz, one
@@ -121,6 +116,13 @@ invariant "count never exceeds bound" for Counter {
 
 fn extras_for(source: &str, entity: &str) -> std::collections::HashMap<String, String> {
     let backend = LeanBackend::default();
+    let program = parse(source);
+    backend.extra_files(&program, entity).into_iter().collect()
+}
+
+/// The BitVec lowering (`overflow-wrap`); single-file mode defaults to `nat`.
+fn extras_for_bitvec(source: &str, entity: &str) -> std::collections::HashMap<String, String> {
+    let backend = LeanBackend { single_file_nat: false, ..LeanBackend::default() };
     let program = parse(source);
     backend.extra_files(&program, entity).into_iter().collect()
 }
@@ -255,11 +257,8 @@ test "fund wrong owner throws" for E with { m_owner: 0x1 } {
         spec
     );
     assert!(
-        spec.contains("n_throw_0 = 11")
-            || spec.contains("n = 11")
-            || spec.contains(".err 11")
-            || spec.contains("ofNat 11"),
-        "throw code 11 must appear in the assertion (PL-F16 n_throw_0):\n{}",
+        spec.contains("thrown_0 = Cambrian.ThrowCode.ofNat 11"),
+        "throw code 11 must appear in the assertion (PL-F16 thrown_0):\n{}",
         spec
     );
     // LG-007b: `expect throw` ⇒ `SpecStatementShape::needs_sorry_stub` — compile-safe
@@ -322,7 +321,7 @@ fn lean_p2_property_emits_quantified_theorem_without_sampling_bounds() {
 
 #[test]
 fn lean_forall_property_quantifies_state_field_and_ctx() {
-    let extras = extras_for(
+    let extras = extras_for_bitvec(
         r#"
 entity Counter {
     routes {
@@ -379,7 +378,7 @@ property "incr from any sender" (amount: u64) for Counter with { m_count: 0 } ct
 
 #[test]
 fn lean_forall_invariant_quantifies_init_field() {
-    let extras = extras_for(
+    let extras = extras_for_bitvec(
         r#"
 entity Counter {
     routes {
@@ -427,7 +426,7 @@ invariant "stays bounded from any start" for Counter {
 /// that means a `∀` over the non-pinned members only.
 #[test]
 fn lean_forall_invariant_all_but_pinned_field() {
-    let extras = extras_for(
+    let extras = extras_for_bitvec(
         r#"
 entity Pair {
     routes {
@@ -568,7 +567,7 @@ property "incr from any time" (amount: u64) for Counter with { m_count: 0 } ctx 
 
     // sys::now forall → BitVec 64 quantifier seeding w.block.timestamp.
     assert!(
-        spec.contains("(now : BitVec 64)"),
+        spec.contains("(now : Cambrian.U256)"),
         "forall sys::now must be a quantified BitVec 64 var:\n{}",
         spec
     );
@@ -579,7 +578,7 @@ property "incr from any time" (amount: u64) for Counter with { m_count: 0 } ctx 
     );
     // sys::chainid pin → block.chainId seeded with a literal.
     assert!(
-        spec.contains("chainId := 7"),
+        spec.contains("chainId := (7 : Cambrian.U256)"),
         "concrete sys::chainid pin must seed the block chainId:\n{}",
         spec
     );
@@ -628,7 +627,7 @@ invariant "bounded from any time" for Counter {
     let inv = &spec[start..];
 
     assert!(
-        inv.contains("(ctx_now : BitVec 64)"),
+        inv.contains("(ctx_now : Cambrian.U256)"),
         "forall sys::now must be a quantified BitVec 64 var:\n{}",
         inv
     );
@@ -721,7 +720,7 @@ test "deposit at fixed time" for Vault with { m_balance: 0 } {
         .get("Cambrian/Generated/VaultSpec.lean")
         .expect("VaultSpec.lean must be in extra_files");
     assert!(
-        spec.contains("let w := { w with block := { w.block with timestamp := 1000 } }"),
+        spec.contains("let w := { w with block := { w.block with timestamp := (1000 : Cambrian.U256) } }"),
         "body `sys {{ now }}` step must re-bind the world block:\n{}",
         spec
     );
@@ -768,7 +767,7 @@ invariant "two-entity time" for { v: Vault, t: Treasury } {
         .expect("invariants namespace present");
     let inv = &spec[start..];
     assert!(
-        inv.contains("(ctx_now : BitVec 64)"),
+        inv.contains("(ctx_now : Cambrian.U256)"),
         "multi-entity forall sys::now must be a quantified BitVec 64 var:\n{}",
         inv
     );
@@ -944,7 +943,7 @@ invariant "args positive" for Math {
         bound x in 1..100
         bound y in 1..100
     }
-    check x > 0
+    check trace::length >= 0
 }
 "#;
 
@@ -965,22 +964,8 @@ fn lean_invariant_valued_pure_route_projects_world_fst() {
     );
 }
 
-#[test]
-fn lean_invariant_check_binds_action_params_over_trace() {
-    let extras = extras_for(VALUED_PURE_INVARIANT, "Math");
-    let spec = extras
-        .get("Cambrian/Generated/MathSpec.lean")
-        .expect("MathSpec.lean must be in extra_files");
-
-    assert!(
-        spec.contains("(∀ (a : Action), a ∈ trace → (match a with | .add x y =>"),
-        "check mentioning action params must quantify over trace actions:\n{spec}",
-    );
-    assert!(
-        spec.contains("| .add x y => (x > 0)") || spec.contains("| .add x y => (x > 0))"),
-        "match arm must bind action params used in the check:\n{spec}",
-    );
-}
+// An invariant `check` naming an action's parameters (`check x > 0`) is Y02
+// since P11b-6e: a check reads state, not one action's arguments.
 
 #[test]
 fn lean_p4_invariant_emits_multi_entity() {
@@ -1101,8 +1086,8 @@ test "skip from variant" for Counter skip from {
     assert!(
         diags
             .iter()
-            .any(|d| d.code == "L7" && matches!(d.severity, Severity::Warning)),
-        "expected an L7 warning: {:?}",
+            .any(|d| d.code == "L7" && matches!(d.severity, Severity::Error)),
+        "expected an L7 error: {:?}",
         diags
     );
 }
@@ -1317,16 +1302,16 @@ fn gen_project_lean(stem: &str, lean_block: &str) -> std::collections::HashMap<S
 fn lean_intrinsics_default_opaque_main() {
     let files = gen_project_lean("intrinsics-default", "");
 
-    // Default: the main Evm module keeps the opaque models + injectivity axiom
-    // (FV-sound) and carries none of the executable machinery.
+    // Default: the main Evm module keeps opaque models, without an
+    // injectivity axiom or executable machinery.
     let main = files.get("Cambrian/Evm.lean").expect("main Evm");
     assert!(
         main.contains("opaque keccak256"),
         "default main Evm keeps opaque keccak256:\n{main}",
     );
     assert!(
-        main.contains("axiom create2Address_injective"),
-        "default main Evm keeps the injectivity axiom:\n{main}",
+        !main.contains("axiom create2Address_injective"),
+        "default main Evm must not carry the unsound global injectivity axiom (P0-C):\n{main}",
     );
     assert!(
         !main.contains("class CamHashable"),
@@ -1683,9 +1668,9 @@ fn spec_prefix_p5_init_sys_now_uses_ctx_timestamp() {
     let src = format!(
         r#"
 {PREFIX_PROBE}
-property "STAMP" for SenderProbe with {{ m_stamp: sys::now, m_owner: * }} {{
+property "STAMP" for SenderProbe with {{ m_paid: sys::now, m_owner: * }} {{
     call ping()
-    expect state {{ m_stamp: m_stamp }}
+    expect state {{ m_paid: m_paid }}
 }}
 "#
     );
@@ -1695,12 +1680,13 @@ property "STAMP" for SenderProbe with {{ m_stamp: sys::now, m_owner: * }} {{
         "Cambrian/Generated/SenderProbeSpec.lean",
     );
     assert_clean_prefix(&spec);
-    // Forall `m_owner` plus pin `m_stamp` share one `{ State.default with … }`
-    // line, so `m_stamp` is not the first field after `with`.
+    // `sys::now` is a `U256`, so it pins the `U256` member (P11b-6f: a `u64`
+    // member needs `as u64`). Forall `m_owner` plus pin `m_paid` share one
+    // `{ State.default with … }` line.
     let init_line = spec
         .lines()
-        .find(|l| l.contains("m_stamp :="))
-        .expect("m_stamp init");
+        .find(|l| l.contains("m_paid :="))
+        .expect("m_paid init");
     assert!(
         init_line.contains("ctx.timestamp"),
         "P5: init sys::now via ctx.timestamp:\n{init_line}\n{spec}"
@@ -1716,9 +1702,9 @@ fn spec_prefix_t1_test_init_sys_now() {
     let src = format!(
         r#"
 {PREFIX_PROBE}
-test "stamp" for SenderProbe with {{ m_stamp: sys::now }} {{
+test "stamp" for SenderProbe with {{ m_paid: sys::now }} {{
     call ping()
-    expect state {{ m_stamp: m_stamp }}
+    expect state {{ m_paid: m_paid }}
 }}
 "#
     );
@@ -1735,8 +1721,8 @@ test "stamp" for SenderProbe with {{ m_stamp: sys::now }} {{
     assert!(ctx_pos < w_pos, "T1: ctx before w:\n{spec}");
     let init_line = spec
         .lines()
-        .find(|l| l.contains("with m_stamp :="))
-        .expect("m_stamp init");
+        .find(|l| l.contains("m_paid :="))
+        .expect("m_paid init");
     assert!(
         init_line.contains("ctx.timestamp") && !init_line.contains("w.block"),
         "T1: {init_line}"
@@ -1779,7 +1765,7 @@ entity InitNow {
         constructor() => []
         tick() => []
     }
-    m_stamp: u64 { in constructor() => 0 in tick() => m_stamp + 1 }
+    m_stamp: U256 { in constructor() => 0 in tick() => m_stamp + 1 }
 }
 
 invariant "stamp starts at now" for InitNow {
@@ -2006,7 +1992,7 @@ test "typed cap" for Tok {
     expect return cap
 }
 "#;
-    let extras = extras_for(src, "Tok");
+    let extras = extras_for_bitvec(src, "Tok");
     let spec = extras
         .get("Cambrian/Generated/TokSpec.lean")
         .expect("TokSpec");
@@ -2078,3 +2064,53 @@ fn expect_predicate_lake_build_smoke() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+
+// T3-B9: an untyped `bound` literal must not be printed at its checked
+// default width (`(1 : BitVec 64)` against a `u128` parameter compares modulo
+// 2^64). Pinned in both numerics modes.
+const BOUND_U128_CAM: &str = r#"
+entity Pool {
+    routes {
+        deposit(amount: u128) => []
+    }
+    m_total: u128 { in deposit(amount) => m_total + amount }
+}
+
+invariant "bounded deposit" for Pool {
+    action deposit(amount: u128) {
+        bound amount in 1..m_total
+    }
+    check m_total >= 0
+}
+"#;
+
+fn gen_project_numerics(source: &str, numerics: &str) -> std::collections::HashMap<String, String> {
+    use cambrian_transpiler::project::Project;
+    let dir = tempdir(&format!("bound-{numerics}"));
+    std::fs::write(dir.join("pool.cam"), source).unwrap();
+    std::fs::write(
+        dir.join("project.yaml"),
+        format!("name: pool\ntarget: lean\nsources:\n  - pool.cam\nlean:\n  numerics: {numerics}\n"),
+    )
+    .unwrap();
+    let project = Project::load(&dir.join("project.yaml")).expect("load project");
+    let files = LeanBackend::default().gen_project(&project).into_iter().collect();
+    let _ = std::fs::remove_dir_all(&dir);
+    files
+}
+
+#[test]
+fn lean_invariant_bound_literal_takes_the_parameter_type() {
+    for (numerics, guard) in [
+        ("nat", "(1 ≤ amount ∧ amount < (Cambrian.Generated.World.pool w inst).m_total)"),
+        (
+            "overflow-wrap",
+            "(1 ≤ amount.toNat ∧ amount.toNat < ((Cambrian.Generated.World.pool w inst).m_total).toNat)",
+        ),
+    ] {
+        let files = gen_project_numerics(BOUND_U128_CAM, numerics);
+        let spec = files.get("Cambrian/Generated/PoolSpec.lean").expect("PoolSpec.lean");
+        assert!(spec.contains(guard), "{numerics}: bound guard:\n{spec}");
+        assert!(!spec.contains("(1 : BitVec"), "{numerics}: literal printed at a width:\n{spec}");
+    }
+}

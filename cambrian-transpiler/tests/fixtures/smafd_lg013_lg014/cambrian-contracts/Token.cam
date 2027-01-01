@@ -5,6 +5,7 @@ entity Token {
     const INITIAL_SUPPLY: U256 = 1000
 
     routes {
+        #[factory_only]
         constructor() => []
         view totalSupply() -> U256 => [ return(m_total) ]
     }

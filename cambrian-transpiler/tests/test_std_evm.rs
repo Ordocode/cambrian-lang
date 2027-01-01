@@ -3,6 +3,9 @@
 
 //! EVM semantic gate for phase-1 `std::math` (STD-EVM-MATRIX-1, docs/STDLIB.md §3).
 
+#[path = "harness/tools.rs"]
+mod tools;
+use tools::has_forge;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,14 +37,6 @@ fn unique_out_dir() -> PathBuf {
         std::process::id(),
         n
     ))
-}
-
-fn has_forge() -> bool {
-    Command::new("forge")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
 }
 
 fn ensure_forge_std(out_dir: &Path) {

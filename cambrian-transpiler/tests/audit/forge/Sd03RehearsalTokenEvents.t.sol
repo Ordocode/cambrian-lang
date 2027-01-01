@@ -1,4 +1,6 @@
-// SPDX-License-Identifier: UNLICENSED
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
 // SD-03 / SMAFD BLS §9 — forge log oracle for rehearsal_token_events_evm.cam
 pragma solidity ^0.8.24;
 

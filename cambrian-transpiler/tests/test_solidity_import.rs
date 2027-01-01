@@ -201,13 +201,14 @@ extern entity Ownable {
 
 entity Caller {
     routes {
+        #[factory_only]
         constructor(t: Address<IERC20>, o: Address<Ownable>) => []
     }
     m_token: Address<IERC20> {
-        in constructor(t) => t
+        in constructor(t, _) => t
     }
     m_owner: Address<Ownable> {
-        in constructor(o) => o
+        in constructor(_, o) => o
     }
 }
 "#;

@@ -16,7 +16,7 @@ entity UnitEnum {
     }
 
     m_c: Color {
-        in constructor() => Red
+        in constructor() => Color::Red
     }
 
     m_x: u64 {

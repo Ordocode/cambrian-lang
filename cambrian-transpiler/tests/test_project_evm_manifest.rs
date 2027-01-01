@@ -16,11 +16,8 @@ fn manifest_dir() -> PathBuf {
 }
 
 fn transpiler_bin() -> PathBuf {
-    let mut path = std::env::current_exe().expect("current_exe");
-    path.pop();
-    path.pop();
-    path.push("cambrian-transpiler");
-    path
+    // The test executable's own path is no guide: cargo 1.100 moved it.
+    PathBuf::from(env!("CARGO_BIN_EXE_cambrian-transpiler"))
 }
 
 #[test]

@@ -123,3 +123,227 @@ test "cancel pending records Cancelled" for TimelockController {
     call operationState(id)
     expect return OpState::Cancelled
 }
+
+// ---------------------------------------------------------------------
+// `execute` and `schedule` guards. Each test breaks exactly one of them.
+// ---------------------------------------------------------------------
+
+test "execute after the delay records Done" for TimelockController {
+    let proposer: address  = 0x0000000000000000000000000000000000000000000000000000000000000b01
+    let executor: address  = 0x0000000000000000000000000000000000000000000000000000000000000b02
+    let canceller: address = 0x0000000000000000000000000000000000000000000000000000000000000b03
+    let target: address    = 0x0000000000000000000000000000000000000000000000000000000000000b04
+    let data      = b""
+
+    sys { now: 1000 }
+    call constructor(60, proposer, executor, canceller)
+
+    msg { sender: proposer }
+    call schedule(target, 0, data, 0, 1, 60)
+
+    sys { now: 1060 }
+    msg { sender: executor }
+    call execute(target, 0, data, 0, 1)
+
+    call operationState(hashOf(target, 0, data, 0, 1))
+    expect return OpState::Done
+}
+
+test "execute of an unscheduled operation throws" for TimelockController {
+    let proposer: address  = 0x0000000000000000000000000000000000000000000000000000000000000b01
+    let executor: address  = 0x0000000000000000000000000000000000000000000000000000000000000b02
+    let canceller: address = 0x0000000000000000000000000000000000000000000000000000000000000b03
+    let target: address    = 0x0000000000000000000000000000000000000000000000000000000000000b04
+    let data      = b""
+
+    sys { now: 1000 }
+    call constructor(60, proposer, executor, canceller)
+
+    msg { sender: executor }
+    call execute(target, 0, data, 0, 1)
+    expect throw 6
+}
+
+test "execute with other call data than scheduled throws" for TimelockController {
+    let proposer: address  = 0x0000000000000000000000000000000000000000000000000000000000000b01
+    let executor: address  = 0x0000000000000000000000000000000000000000000000000000000000000b02
+    let canceller: address = 0x0000000000000000000000000000000000000000000000000000000000000b03
+    let target: address    = 0x0000000000000000000000000000000000000000000000000000000000000b04
+    let data      = b""
+
+    sys { now: 1000 }
+    call constructor(60, proposer, executor, canceller)
+
+    msg { sender: proposer }
+    call schedule(target, 0, data, 0, 1, 60)
+
+    sys { now: 1060 }
+    msg { sender: executor }
+    call execute(target, 0, b"other", 0, 1)
+    expect throw 6
+}
+
+test "execute one second early throws" for TimelockController {
+    let proposer: address  = 0x0000000000000000000000000000000000000000000000000000000000000b01
+    let executor: address  = 0x0000000000000000000000000000000000000000000000000000000000000b02
+    let canceller: address = 0x0000000000000000000000000000000000000000000000000000000000000b03
+    let target: address    = 0x0000000000000000000000000000000000000000000000000000000000000b04
+    let data      = b""
+
+    sys { now: 1000 }
+    call constructor(60, proposer, executor, canceller)
+
+    msg { sender: proposer }
+    call schedule(target, 0, data, 0, 1, 60)
+
+    sys { now: 1059 }
+    msg { sender: executor }
+    call execute(target, 0, data, 0, 1)
+    expect throw 7
+}
+
+test "execute twice throws" for TimelockController {
+    let proposer: address  = 0x0000000000000000000000000000000000000000000000000000000000000b01
+    let executor: address  = 0x0000000000000000000000000000000000000000000000000000000000000b02
+    let canceller: address = 0x0000000000000000000000000000000000000000000000000000000000000b03
+    let target: address    = 0x0000000000000000000000000000000000000000000000000000000000000b04
+    let data      = b""
+
+    sys { now: 1000 }
+    call constructor(60, proposer, executor, canceller)
+
+    msg { sender: proposer }
+    call schedule(target, 0, data, 0, 1, 60)
+
+    sys { now: 1060 }
+    msg { sender: executor }
+    call execute(target, 0, data, 0, 1)
+    call execute(target, 0, data, 0, 1)
+    expect throw 6
+}
+
+test "execute of a cancelled operation throws" for TimelockController {
+    let proposer: address  = 0x0000000000000000000000000000000000000000000000000000000000000b01
+    let executor: address  = 0x0000000000000000000000000000000000000000000000000000000000000b02
+    let canceller: address = 0x0000000000000000000000000000000000000000000000000000000000000b03
+    let target: address    = 0x0000000000000000000000000000000000000000000000000000000000000b04
+    let data      = b""
+
+    sys { now: 1000 }
+    call constructor(60, proposer, executor, canceller)
+
+    msg { sender: proposer }
+    call schedule(target, 0, data, 0, 1, 60)
+
+    msg { sender: canceller }
+    call cancel(hashOf(target, 0, data, 0, 1))
+
+    sys { now: 1060 }
+    msg { sender: executor }
+    call execute(target, 0, data, 0, 1)
+    expect throw 6
+}
+
+test "execute before its predecessor throws" for TimelockController {
+    let proposer: address  = 0x0000000000000000000000000000000000000000000000000000000000000b01
+    let executor: address  = 0x0000000000000000000000000000000000000000000000000000000000000b02
+    let canceller: address = 0x0000000000000000000000000000000000000000000000000000000000000b03
+    let target: address    = 0x0000000000000000000000000000000000000000000000000000000000000b04
+    let data      = b""
+
+    sys { now: 1000 }
+    call constructor(60, proposer, executor, canceller)
+
+    let first = hashOf(target, 0, data, 0, 1)
+    msg { sender: proposer }
+    call schedule(target, 0, data, 0, 1, 60)
+    call schedule(target, 0, data, first, 2, 60)
+
+    sys { now: 1060 }
+    msg { sender: executor }
+    call execute(target, 0, data, first, 2)
+    expect throw 8
+}
+
+test "execute after its predecessor records Done" for TimelockController {
+    let proposer: address  = 0x0000000000000000000000000000000000000000000000000000000000000b01
+    let executor: address  = 0x0000000000000000000000000000000000000000000000000000000000000b02
+    let canceller: address = 0x0000000000000000000000000000000000000000000000000000000000000b03
+    let target: address    = 0x0000000000000000000000000000000000000000000000000000000000000b04
+    let data      = b""
+
+    sys { now: 1000 }
+    call constructor(60, proposer, executor, canceller)
+
+    let first = hashOf(target, 0, data, 0, 1)
+    msg { sender: proposer }
+    call schedule(target, 0, data, 0, 1, 60)
+    call schedule(target, 0, data, first, 2, 60)
+
+    sys { now: 1060 }
+    msg { sender: executor }
+    call execute(target, 0, data, 0, 1)
+    call execute(target, 0, data, first, 2)
+
+    call operationState(hashOf(target, 0, data, first, 2))
+    expect return OpState::Done
+}
+
+test "schedule of a pending operation throws" for TimelockController {
+    let proposer: address  = 0x0000000000000000000000000000000000000000000000000000000000000b01
+    let executor: address  = 0x0000000000000000000000000000000000000000000000000000000000000b02
+    let canceller: address = 0x0000000000000000000000000000000000000000000000000000000000000b03
+    let target: address    = 0x0000000000000000000000000000000000000000000000000000000000000b04
+    let data      = b""
+
+    sys { now: 1000 }
+    call constructor(60, proposer, executor, canceller)
+
+    msg { sender: proposer }
+    call schedule(target, 0, data, 0, 1, 60)
+    call schedule(target, 0, data, 0, 1, 60)
+    expect throw 9
+}
+
+test "schedule of a finished operation throws" for TimelockController {
+    let proposer: address  = 0x0000000000000000000000000000000000000000000000000000000000000b01
+    let executor: address  = 0x0000000000000000000000000000000000000000000000000000000000000b02
+    let canceller: address = 0x0000000000000000000000000000000000000000000000000000000000000b03
+    let target: address    = 0x0000000000000000000000000000000000000000000000000000000000000b04
+    let data      = b""
+
+    sys { now: 1000 }
+    call constructor(60, proposer, executor, canceller)
+
+    msg { sender: proposer }
+    call schedule(target, 0, data, 0, 1, 60)
+
+    sys { now: 1060 }
+    msg { sender: executor }
+    call execute(target, 0, data, 0, 1)
+
+    msg { sender: proposer }
+    call schedule(target, 0, data, 0, 1, 60)
+    expect throw 9
+}
+
+test "schedule of a cancelled operation throws" for TimelockController {
+    let proposer: address  = 0x0000000000000000000000000000000000000000000000000000000000000b01
+    let executor: address  = 0x0000000000000000000000000000000000000000000000000000000000000b02
+    let canceller: address = 0x0000000000000000000000000000000000000000000000000000000000000b03
+    let target: address    = 0x0000000000000000000000000000000000000000000000000000000000000b04
+    let data      = b""
+
+    sys { now: 1000 }
+    call constructor(60, proposer, executor, canceller)
+
+    msg { sender: proposer }
+    call schedule(target, 0, data, 0, 1, 60)
+
+    msg { sender: canceller }
+    call cancel(hashOf(target, 0, data, 0, 1))
+
+    msg { sender: proposer }
+    call schedule(target, 0, data, 0, 1, 60)
+    expect throw 9
+}

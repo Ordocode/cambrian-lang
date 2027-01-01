@@ -1,0 +1,46 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// `{}` where a record is expected is the record's default value: every field
+// at its default (zero, `false`, `""`, the zero address, an empty `Vec`, a
+// nested record's default, the first enum variant). P11b-6d. Also an empty
+// write to a `Vec<record>` member (`delete` on EVM). The Lean oracle decides
+// the EVM results of `P11bRecordDefault.t.sol`.
+
+enum Kind { A, B(U256) }
+record In { x: u64, ok: bool }
+record R { a: U256, b: bool, s: String, who: address, v: Vec<u64>, i: In, k: Kind }
+
+pure fn weight(r: R) -> U256 {
+    r.a + r.v.len() as U256 + r.i.x as U256
+}
+pure fn is_default(r: R) -> bool {
+    r.a == 0 && !r.b && r.s == "" && r.who == 0 && r.v.len() == 0 && r.i.x == 0 && !r.i.ok && r.k == Kind::A
+}
+
+entity Defaults {
+    routes {
+        #[factory_only]
+        constructor() => []
+        set(a: U256) => []
+        reset() => []
+        add(x: u64) => []
+        drop() => []
+        view fresh() -> bool => [ return(is_default({})) ]
+        view fresh_weight() -> U256 => [ return(weight({})) ]
+        view inner() -> bool => [ return(is_default(R { a: 0, b: false, s: "", who: 0, v: array(), i: {}, k: Kind::A })) ]
+        view stored() -> U256 => [ return(weight(m_r)) ]
+        view stored_default() -> bool => [ return(is_default(m_r)) ]
+        view count() -> usize => [ return(m_ins.len()) ]
+    }
+    m_r: R {
+        in constructor() => R { a: 5, b: true, s: "x", who: 9, v: array(1, 2), i: In { x: 3, ok: true }, k: Kind::B(4) }
+        in set(a) => R { a: a, b: false, s: "y", who: 1, v: array(), i: {}, k: Kind::A }
+        in reset() => {}
+    }
+    m_ins: Vec<In> {
+        in constructor() => array()
+        in add(x) => m_ins.push(In { x: x, ok: true })
+        in drop() => {}
+    }
+}

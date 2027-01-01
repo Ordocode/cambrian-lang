@@ -1,0 +1,25 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Retained original fixture: nested removal is outside the current shared
+// storage-map lowering contract and must reject before either target emits.
+entity IndexedMap {
+    routes {
+        #[factory_only]
+        init create() => []
+        set(owner: address, key: address, value: U256) => []
+        chained(owner: address, key: address, other: address, value: U256) => []
+        remove(owner: address, key: address) => []
+        view contains(owner: address, key: address) -> bool => [ return(m_outer[owner].exists(key)) ]
+        view count(owner: address) -> U256 => [ return(m_outer[owner].len()) ]
+        view outerCount() -> U256 => [ return(m_outer.len()) ]
+        view empty(owner: address) -> bool => [ return(m_outer[owner].is_empty()) ]
+    }
+    m_outer: HashMap<address, HashMap<address, U256>> {
+        in create() => {}
+        in set(owner, key, value) => m_outer.insert(owner, m_outer[owner].insert(key, value))
+        in chained(owner, key, other, value) => m_outer.insert(owner,
+            m_outer[owner].insert(key, value).update(other, value))
+        in remove(owner, key) => m_outer.insert(owner, m_outer[owner].remove(key))
+    }
+}

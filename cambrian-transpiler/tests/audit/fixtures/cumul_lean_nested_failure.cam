@@ -1,0 +1,36 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// PoC LEAN-SEM-03c (P0-D follow-up): a failure two calls deep must revert the
+// whole step, as on EVM. Deployer.nested -> Relay.hop -> Vault.failAlways; hop
+// has no `where` of its own, so nested only fails transitively.
+entity Vault {
+    identity m_id: u64
+    routes {
+        #[factory_only]
+        constructor() => []
+        failAlways() where (false) : throw 2 => []
+    }
+    m_placeholder: u64 { in constructor() => 0 }
+}
+
+entity Relay {
+    routes {
+        #[factory_only]
+        constructor() => []
+        hop(id: u64) => [ failAlways() ~> Vault.address(id) ]
+    }
+    m_hops: u64 { in constructor() => 0 in hop(_) => m_hops + 1 }
+}
+
+entity Deployer {
+    routes {
+        #[factory_only]
+        constructor() => []
+        nested() => [ hop(7) ~> Relay.address() ]
+    }
+    m_n: u64 {
+        in constructor() => 0
+        in nested() => m_n + 1
+    }
+}

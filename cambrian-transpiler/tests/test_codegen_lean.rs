@@ -15,6 +15,9 @@
 //!    `CAMBRIAN_TEST_LEAN_BUILD=1` env var so the suite stays green
 //!    without a Lean toolchain present.
 
+#[path = "harness/tools.rs"]
+mod tools;
+use tools::has_lake as lake_available;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -138,7 +141,8 @@ fn lean_p0_extra_files_carry_lake_scaffolding_and_prelude() {
         .get("Cambrian/Evm.lean")
         .expect("vendored Evm must be in extra_files");
     assert!(evm.contains("structure MsgCtx"), "Evm must define MsgCtx");
-    assert!(evm.contains("structure SysCtx"), "Evm must define SysCtx");
+    // P9: the block lives in the World (`BlockEnv`); `SysCtx` was never read.
+    assert!(evm.contains("structure BlockEnv"), "Evm must define BlockEnv");
 
     for path in [
         "Cambrian/Core.lean",
@@ -305,14 +309,6 @@ fn lean_p0_cli_target_lean_writes_buildable_layout() {
 // Layer 3: optional `lake build` smoke check
 // ---------------------------------------------------------------------------
 
-fn lake_available() -> bool {
-    Command::new("lake")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
-
 #[test]
 fn lean_p0_lake_build_smoke() {
     // Opt-in only: requires Lean toolchain on PATH and an explicit
@@ -384,7 +380,7 @@ fn read_fixture(rel: &str) -> String {
 
 #[test]
 fn lean_p1_counter_emits_member_and_route_modules() {
-    let backend = LeanBackend::default();
+    let backend = LeanBackend { single_file_nat: false, ..LeanBackend::default() };
     let program = parse(COUNTER_CAM);
     let entity_lean = backend.gen_program(&program);
     // P3.5: route definitions now live in a sibling
@@ -416,12 +412,12 @@ fn lean_p1_counter_emits_member_and_route_modules() {
     // after `ctx` so `sys::address` can resolve to `(E.address inst)`
     // even outside the route entry-point context.
     assert!(
-        entity_lean.contains("def increment (s : Counter.State) (ctx : Cambrian.MsgCtx) (inst : Counter.Identity) (amount : BitVec 64) : BitVec 64"),
+        entity_lean.contains("def increment (s : Counter.State) (ctx : Cambrian.MsgCtx) (blk : Cambrian.BlockEnv) (inst : Counter.Identity) (amount : BitVec 64) : BitVec 64"),
         "increment transform signature:\n{}",
         entity_lean
     );
     assert!(
-        entity_lean.contains("def reset (s : Counter.State) (ctx : Cambrian.MsgCtx) (inst : Counter.Identity) : BitVec 64"),
+        entity_lean.contains("def reset (s : Counter.State) (ctx : Cambrian.MsgCtx) (blk : Cambrian.BlockEnv) (inst : Counter.Identity) : BitVec 64"),
         "reset transform signature:\n{}",
         entity_lean
     );
@@ -434,16 +430,15 @@ fn lean_p1_counter_emits_member_and_route_modules() {
         "increment route entry-point lifted onto World (P3.5):\n{}",
         routes_lean
     );
-    // View routes produce `World × T` and the inner body builds `(s,
-    // payload)` before `wrap_with_world` rewraps into World.
+    // View routes produce `World × T`; the payload reads the entry state.
     assert!(
         routes_lean.contains("def getCount (w : Cambrian.Generated.World) (inst : Counter.Identity) (ctx : Cambrian.MsgCtx) : Cambrian.Generated.World × BitVec 64"),
         "getCount view route returns World × payload:\n{}",
         routes_lean
     );
     assert!(
-        routes_lean.contains("(s, s.m_count)"),
-        "getCount inner body must still construct (state, payload):\n{}",
+        routes_lean.contains("return (w, s₀.m_count)"),
+        "getCount returns the world with the entry-state payload:\n{}",
         routes_lean
     );
     assert!(
@@ -455,7 +450,7 @@ fn lean_p1_counter_emits_member_and_route_modules() {
 
 #[test]
 fn lean_p1_escrow_emits_pre_predicates_and_throws() {
-    let backend = LeanBackend::default();
+    let backend = LeanBackend { single_file_nat: false, ..LeanBackend::default() };
     let src = read_fixture(ESCROW_PATH);
     let program = parse(&src);
     let extras = backend.extra_files(&program, "Escrow");
@@ -465,15 +460,13 @@ fn lean_p1_escrow_emits_pre_predicates_and_throws() {
         .map(|(_, c)| c.as_str())
         .expect("EscrowRoutes.lean must be in extra_files (P3.5)");
 
-    // Per-where-clause predicate naming.
+    // Each `where` is a guard over the entry state, in source order.
     assert!(
-        routes.contains("def fund_pre_0 "),
-        "first `fund` where lowers to fund_pre_0:\n{}",
-        routes
-    );
-    assert!(
-        routes.contains("def fund_pre_1 "),
-        "second `fund` where lowers to fund_pre_1:\n{}",
+        routes.contains(
+            "if !(s₀.m_state == (0 : BitVec 8)) then throw (Cambrian.ThrowCode.ofNat 10)\n    \
+             if !(ctx.sender == s₀.m_buyer) then throw (Cambrian.ThrowCode.ofNat 11)"
+        ),
+        "`fund` guards both `where` clauses over the entry state:\n{}",
         routes
     );
 
@@ -524,7 +517,7 @@ fn lean_p1_escrow_emits_pre_predicates_and_throws() {
 
 #[test]
 fn lean_p1_phased_vault_emits_phase_fns_and_skips_gosh() {
-    let backend = LeanBackend::default();
+    let backend = LeanBackend { single_file_nat: false, ..LeanBackend::default() };
     let src = read_fixture(PHASED_VAULT_PATH);
     let program = parse(&src);
     let extras = backend.extra_files(&program, "PhasedVault");
@@ -534,17 +527,12 @@ fn lean_p1_phased_vault_emits_phase_fns_and_skips_gosh() {
         .map(|(_, c)| c.as_str())
         .expect("PhasedVaultRoutes.lean must be in extra_files (P3.5)");
 
-    // Each phase gets its own function — per-phase helpers stay on
-    // `(s : E.State) (ctx : MsgCtx)` (only the entry-point flips
-    // onto `World × Identity`).
+    // Each phase commits its member transforms inside the one route body.
     assert!(
-        routes.contains("def deposit_save (s : PhasedVault.State)"),
-        "deposit_save phase fn:\n{}",
-        routes
-    );
-    assert!(
-        routes.contains("def deposit_finish (s : PhasedVault.State)"),
-        "deposit_finish phase fn:\n{}",
+        routes.contains(
+            "let s := { s with m_balance := PhasedVault.Members.M_m_balance.deposit_save s ctx w.block inst amount }"
+        ),
+        "deposit commits its `save` phase:\n{}",
         routes
     );
     // Top-level entry now operates on World.
@@ -556,7 +544,8 @@ fn lean_p1_phased_vault_emits_phase_fns_and_skips_gosh() {
 
     // `withdraw` has a route-level `where` ⇒ wrapped return.
     assert!(
-        routes.contains("def withdraw (w : Cambrian.Generated.World) (inst : PhasedVault.Identity) (ctx : Cambrian.MsgCtx) (amount : BitVec 128) : Cambrian.RouteResult (Cambrian.Generated.World)"),
+        // P9-3: its raw transfer leaves the program, so it takes the host.
+        routes.contains("def withdraw (host : Cambrian.Generated.Host) (w : Cambrian.Generated.World) (inst : PhasedVault.Identity) (ctx : Cambrian.MsgCtx) (amount : BitVec 128) : Cambrian.RouteResult (Cambrian.Generated.World)"),
         "withdraw is wrapped:\n{}",
         routes
     );
@@ -595,15 +584,17 @@ fn lean_p1_phased_two_member_resolves_temporal_ref() {
         body
     );
 
-    // Phase composition: `bump` chains both Local phase functions.
+    // Phase composition: `bump` commits `inc`, then reads the world afresh
+    // for `mirror` and commits it.
     assert!(
-        routes.contains("TwoMember.Local.bump_inc"),
-        "bump entry must call Local.bump_inc:\n{}",
-        routes
-    );
-    assert!(
-        routes.contains("TwoMember.Local.bump_mirror"),
-        "bump entry must call Local.bump_mirror:\n{}",
+        routes.contains(
+            "let s := { s with m_a := TwoMember.Members.M_m_a.bump_inc s ctx w.block inst amount }\n    \
+             w := Cambrian.Generated.World.withTwoMember w inst s\n    \
+             let s₀ := w.storage.twoMember inst\n    \
+             let s := s₀\n    \
+             let s := { s with m_b := TwoMember.Members.M_m_b.bump_mirror s ctx w.block inst amount }"
+        ),
+        "bump commits `inc` before `mirror` reads its entry state:\n{}",
         routes
     );
 }
@@ -635,20 +626,20 @@ fn lean_range_fold_bounds_are_nat_not_bitvec() {
     )
     .expect("fold_evm.cam");
     let program = parse(&src);
-    let extras = LeanBackend::default().extra_files(&program, "FoldDemo");
+    let extras = LeanBackend { single_file_nat: false, ..LeanBackend::default() }.extra_files(&program, "FoldDemo");
     let pure = extras
         .iter()
         .find(|(p, _)| p == "Cambrian/Generated/Pure.lean")
         .map(|(_, c)| c.as_str())
         .expect("Pure.lean");
     assert!(
-        pure.contains("List.range (7 - 0)") && !pure.contains("List.range ((7 : BitVec"),
+        pure.contains("List.range' 0 (7 - 0)") && !pure.contains("List.range' 0 ((7 : BitVec"),
         "literal range bounds must stay Nat:\n{}",
         pure
     );
     assert!(
-        pure.contains("List.range ((n).toNat - 0)")
-            && !pure.contains("List.range ((n).toNat - (0 : BitVec"),
+        pure.contains("List.range' 0 (n.toNat - 0)")
+            && !pure.contains("List.range' 0 (n.toNat - (0 : BitVec"),
         "mixed BitVec/literal range bounds must coerce only the BitVec side:\n{}",
         pure
     );
@@ -707,9 +698,11 @@ entity Caller {
         .extra_files(&prog, "Caller")
         .into_iter()
         .collect();
+    // P9-3: nothing calls the extern route, so nothing leaves the program:
+    // neither the predictable profile's `Extern.lean` nor a host.
     assert!(
-        files.contains_key("Cambrian/Generated/Extern.lean"),
-        "extern entity must emit Extern.lean (P4)"
+        !files.contains_key("Cambrian/Generated/Extern.lean") && !files.contains_key("Cambrian/Generated/Host.lean"),
+        "an uncalled extern entity needs no module (P9-3)"
     );
 }
 

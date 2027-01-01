@@ -4,8 +4,8 @@
 //! Property desugaring pass.
 //!
 //! Lowers each abstract [`PropertyDecl`] into the concrete
-//! [`TestDecl`] / [`FuzzDecl`] shapes that the Rust / EVM / revm /
-//! cargo-fuzz backends already understand:
+//! [`TestDecl`] / [`FuzzDecl`] shapes that the Rust / EVM / cargo-fuzz
+//! backends already understand:
 //!
 //!   * a `fuzz` instance becomes a `FuzzDecl` whose body prepends a
 //!     `bound <p> in lo..hi` step for every ranged binding, followed by
@@ -29,6 +29,7 @@
 //! directly, so leaving those collections untouched keeps the generated
 //! theorems free of derived artefacts.
 
+use crate::ast::ExprKind;
 use std::collections::HashMap;
 
 use crate::ast::*;
@@ -115,7 +116,7 @@ fn resolve_context(prop: &PropertyDecl, inst: Option<(usize, &PropertyInstance)>
 /// context parameter on the dynamic backends.
 fn ctx_param_type(namespace: &str, field: &str) -> Type {
     let name = match (namespace, field) {
-        ("msg", "sender") => "address",
+        ("msg", "sender") | ("sys", "origin") => "address",
         ("msg", "value") => "U256",
         ("sys", "now") | ("sys", "timestamp") | ("sys", "block_number") | ("sys", "blockNumber") => {
             "u64"
@@ -193,10 +194,13 @@ fn prop_to_fuzz(
                 // A concrete binding inside a fuzz instance is rejected by
                 // validation; if one slips through, pin it with an `assume`.
                 InstanceArg::Concrete(v) => body.push(TestStep::Assume {
-                    cond: Expr::BinOp(
-                        Box::new(Expr::Ident(name.clone())),
-                        BinOp::Eq,
-                        Box::new(v.clone()),
+                    cond: Expr::derived(
+                        ExprKind::BinOp(
+                            Box::new(Expr::derived(ExprKind::Ident(name.clone()), v)),
+                            BinOp::Eq,
+                            Box::new(v.clone()),
+                        ),
+                        v,
                     ),
                 }),
             }
@@ -243,7 +247,7 @@ fn prop_to_fuzz(
     for (field, ty) in forall_fields {
         let pname = fresh_name(&field, &mut used);
         params.push(Param { name: pname.clone(), ty });
-        init.push((field, Expr::Ident(pname)));
+        init.push((field, Expr::new(ExprKind::Ident(pname))));
     }
 
     // Context block (`ctx { ... }`): concrete pins become a fixed `msg`/`sys`
@@ -265,7 +269,7 @@ fn prop_to_fuzz(
                 });
                 ctx_steps.push(TestStep::SetContext {
                     namespace: e.namespace.clone(),
-                    fields: vec![(e.field.clone(), Expr::Ident(pname))],
+                    fields: vec![(e.field.clone(), Expr::new(ExprKind::Ident(pname)))],
                 });
             }
         }
@@ -329,6 +333,131 @@ fn append_property_body(full_body: &mut Vec<TestStep>, prop: &PropertyDecl, inst
     }
 }
 
+/// A `test` instance binds the parameters to values, but its `with { .. }`
+/// pins are written before the body's `let`s: a pin that reads a parameter
+/// takes the bound value itself (a fresh copy per use, so each pin is typed
+/// against its own member).
+fn bind_init_params(init: Vec<(String, Expr)>, inst: Option<(usize, &PropertyInstance)>) -> Vec<(String, Expr)> {
+    use crate::codegen::solidity::core::types::subst_expr_where;
+    let Some((_, i)) = inst else { return init };
+    let bound: Vec<(&String, &Expr)> = i
+        .bindings
+        .iter()
+        .filter_map(|(n, a)| match a {
+            InstanceArg::Concrete(v) => Some((n, v)),
+            _ => None,
+        })
+        .collect();
+    if bound.is_empty() {
+        return init;
+    }
+    let fresh = |v: &Expr| -> Expr {
+        // Inner nodes are rebuilt with fresh ids; leaves are copied here.
+        subst_expr_where(v, &|e| is_leaf(e).then(|| Expr::derived(e.kind.clone(), e)))
+    };
+    init.into_iter()
+        .map(|(name, value)| {
+            let value = subst_expr_where(&value, &|e| match &e.kind {
+                ExprKind::Ident(n) => bound.iter().find(|(b, _)| *b == n).map(|(_, v)| fresh(v)),
+                _ => None,
+            });
+            (name, value)
+        })
+        .collect()
+}
+
+/// A pin (`with { m: x }`) may name a `let` of the body's leading `let`s: they
+/// run before the first call, so their values exist when the subject is
+/// deployed. Each such name in a pin becomes the `let`'s value (transitively;
+/// a typed `let` keeps its type as a cast). Runs before validation, so every
+/// backend and the checker see plain pin expressions.
+pub fn bind_pin_lets(program: &mut Program) {
+    fn leading_lets(body: &[TestStep]) -> Vec<(String, Expr)> {
+        body.iter()
+            .map_while(|s| match s {
+                TestStep::Let { name, ty, value } => Some((
+                    name.clone(),
+                    match ty {
+                        Some(ty) => Expr::derived(ExprKind::Cast(Box::new(value.clone()), ty.clone()), value),
+                        None => value.clone(),
+                    },
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+    fn bind(pins: &mut [(String, Expr)], lets: &[(String, Expr)]) {
+        use crate::codegen::solidity::core::types::subst_expr_where;
+        if lets.is_empty() {
+            return;
+        }
+        // `fresh`: a copied `let` value gets new ids (it also stays in the body).
+        fn expand(e: &Expr, lets: &[(String, Expr)], depth: usize, fresh: bool) -> Expr {
+            subst_expr_where(e, &|x| match &x.kind {
+                // The latest binding of a name wins, as in the body.
+                ExprKind::Ident(n) if depth < 32 && lets.iter().any(|(b, _)| b == n) => {
+                    let i = lets.iter().rposition(|(b, _)| b == n).unwrap();
+                    Some(expand(&lets[i].1, &lets[..i], depth + 1, true))
+                }
+                _ if fresh && is_leaf(x) => Some(Expr::derived(x.kind.clone(), x)),
+                _ => None,
+            })
+        }
+        for (_, value) in pins.iter_mut() {
+            if expr_names_any(value, lets) {
+                *value = expand(value, lets, 0, false);
+            }
+        }
+    }
+    fn expr_names_any(e: &Expr, lets: &[(String, Expr)]) -> bool {
+        let hit = std::cell::Cell::new(false);
+        crate::codegen::solidity::core::types::subst_expr_where(e, &|x| {
+            if let ExprKind::Ident(n) = &x.kind {
+                if lets.iter().any(|(b, _)| b == n) {
+                    hit.set(true);
+                }
+            }
+            None
+        });
+        hit.get()
+    }
+    for t in &mut program.tests {
+        let lets = leading_lets(&t.body);
+        bind(&mut t.init_state, &lets);
+    }
+    for f in &mut program.fuzz_tests {
+        let lets = leading_lets(&f.body);
+        bind(&mut f.init_state, &lets);
+    }
+    for p in &mut program.properties {
+        let lets = leading_lets(&p.body);
+        bind(&mut p.init_state, &lets);
+        for inst in &mut p.instances {
+            bind(&mut inst.init_state, &lets);
+        }
+    }
+}
+
+/// Nodes `subst_expr_where` returns unchanged (they hold no sub-expression).
+fn is_leaf(e: &Expr) -> bool {
+    matches!(
+        e.kind,
+        ExprKind::TemporalRef(_)
+            | ExprKind::IntLiteral(_)
+            | ExprKind::BoolLiteral(_)
+            | ExprKind::StringLiteral(_)
+            | ExprKind::BytesLiteral(_)
+            | ExprKind::None
+            | ExprKind::EmptyCollection
+            | ExprKind::MsgField(_)
+            | ExprKind::SysField(_)
+            | ExprKind::TraceField(_)
+            | ExprKind::TraceCall { .. }
+            | ExprKind::Ident(_)
+            | ExprKind::EnumVariant(_, _)
+    )
+}
+
 fn prop_to_test(prop: &PropertyDecl, inst: Option<(usize, &PropertyInstance)>) -> TestDecl {
     let mut body: Vec<TestStep> = Vec::new();
     // Concrete context pins apply to a test; forall (`*`) context cannot be
@@ -345,9 +474,10 @@ fn prop_to_test(prop: &PropertyDecl, inst: Option<(usize, &PropertyInstance)>) -
     if let Some((_, i)) = inst {
         for (name, arg) in &i.bindings {
             if let InstanceArg::Concrete(v) = arg {
+                // The instance's value has the parameter's declared type.
                 body.push(TestStep::Let {
                     name: name.clone(),
-                    ty: None,
+                    ty: prop.params.iter().find(|p| p.name == *name).map(|p| p.ty.clone()),
                     value: v.clone(),
                 });
             }
@@ -387,7 +517,7 @@ fn prop_to_test(prop: &PropertyDecl, inst: Option<(usize, &PropertyInstance)>) -
     TestDecl {
         name: derived_name(prop, inst),
         entity_name: prop.entity_name.clone(),
-        init_state: merged_init(prop, inst),
+        init_state: bind_init_params(merged_init(prop, inst), inst),
         skip_from: inst.map(|(_, i)| i.skip_from).unwrap_or(false),
         body,
         tag: inst.and_then(|(_, i)| i.tag.clone()).or_else(|| prop.tag.clone()),

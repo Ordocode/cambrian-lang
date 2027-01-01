@@ -5,7 +5,6 @@
 
 test "constructor sets metadata and initial supply" for Token {
     let owner = 0x0000000000000000000000000000000000000000000000000000000000000001
-    msg { sender: owner }
     call constructor(owner, "TestToken", "TT", 18, 1000000)
     expect state { m_decimals: 18 }
 }
@@ -14,8 +13,8 @@ test "transfer moves tokens between accounts" for Token {
     let owner = 0x0000000000000000000000000000000000000000000000000000000000000001
     let bob   = 0x0000000000000000000000000000000000000000000000000000000000000002
 
-    msg { sender: owner }
     call constructor(owner, "TestToken", "TT", 18, 1000)
+    msg { sender: owner }
 
     msg { sender: owner }
     call transfer(bob, 300)
@@ -28,8 +27,8 @@ test "transfer zero amount throws" for Token {
     let owner = 0x0000000000000000000000000000000000000000000000000000000000000001
     let bob   = 0x0000000000000000000000000000000000000000000000000000000000000002
 
-    msg { sender: owner }
     call constructor(owner, "TestToken", "TT", 18, 1000)
+    msg { sender: owner }
 
     msg { sender: owner }
     call transfer(bob, 0)
@@ -40,8 +39,8 @@ test "transfer insufficient balance throws" for Token {
     let owner = 0x0000000000000000000000000000000000000000000000000000000000000001
     let bob   = 0x0000000000000000000000000000000000000000000000000000000000000002
 
-    msg { sender: owner }
     call constructor(owner, "TestToken", "TT", 18, 100)
+    msg { sender: owner }
 
     msg { sender: owner }
     call transfer(bob, 200)
@@ -52,8 +51,8 @@ test "mint increases supply (owner only)" for Token {
     let owner = 0x0000000000000000000000000000000000000000000000000000000000000001
     let alice = 0x0000000000000000000000000000000000000000000000000000000000000003
 
-    msg { sender: owner }
     call constructor(owner, "TestToken", "TT", 18, 1000)
+    msg { sender: owner }
 
     msg { sender: owner }
     call mint(alice, 500)
@@ -66,8 +65,8 @@ test "mint by non-owner throws" for Token {
     let owner = 0x0000000000000000000000000000000000000000000000000000000000000001
     let alice = 0x0000000000000000000000000000000000000000000000000000000000000003
 
-    msg { sender: owner }
     call constructor(owner, "TestToken", "TT", 18, 1000)
+    msg { sender: owner }
 
     msg { sender: alice }
     call mint(alice, 500)
@@ -77,8 +76,8 @@ test "mint by non-owner throws" for Token {
 test "mint zero amount throws" for Token {
     let owner = 0x0000000000000000000000000000000000000000000000000000000000000001
 
-    msg { sender: owner }
     call constructor(owner, "TestToken", "TT", 18, 1000)
+    msg { sender: owner }
 
     msg { sender: owner }
     call mint(owner, 0)
@@ -88,8 +87,8 @@ test "mint zero amount throws" for Token {
 test "burn decreases supply" for Token {
     let owner = 0x0000000000000000000000000000000000000000000000000000000000000001
 
-    msg { sender: owner }
     call constructor(owner, "TestToken", "TT", 18, 1000)
+    msg { sender: owner }
 
     msg { sender: owner }
     call burn(300)
@@ -101,8 +100,8 @@ test "burn decreases supply" for Token {
 test "burn more than balance throws" for Token {
     let owner = 0x0000000000000000000000000000000000000000000000000000000000000001
 
-    msg { sender: owner }
     call constructor(owner, "TestToken", "TT", 18, 100)
+    msg { sender: owner }
 
     msg { sender: owner }
     call burn(200)
@@ -112,8 +111,8 @@ test "burn more than balance throws" for Token {
 test "burn zero amount throws" for Token {
     let owner = 0x0000000000000000000000000000000000000000000000000000000000000001
 
-    msg { sender: owner }
     call constructor(owner, "TestToken", "TT", 18, 1000)
+    msg { sender: owner }
 
     msg { sender: owner }
     call burn(0)
@@ -122,8 +121,8 @@ test "burn zero amount throws" for Token {
 
 test "getDecimals returns configured value" for Token {
     let owner = 0x0000000000000000000000000000000000000000000000000000000000000001
-    msg { sender: owner }
     call constructor(owner, "TestToken", "TT", 8, 0)
+    msg { sender: owner }
 
     call getDecimals()
     expect return 8
@@ -132,8 +131,8 @@ test "getDecimals returns configured value" for Token {
 test "totalSupply after mint and burn" for Token {
     let owner = 0x0000000000000000000000000000000000000000000000000000000000000001
 
-    msg { sender: owner }
     call constructor(owner, "TestToken", "TT", 18, 500)
+    msg { sender: owner }
 
     msg { sender: owner }
     call mint(owner, 200)

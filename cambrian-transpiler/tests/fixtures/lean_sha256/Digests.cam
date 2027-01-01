@@ -1,0 +1,23 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+pure fn commit(a: U256, b: U256) -> U256 { evm::sha256(a, b) }
+
+entity Digests {
+    routes {
+        #[factory_only] constructor(o: address) => []
+        one(x: U256) => []
+        packed(x: u64, y: i32, who: address, flag: bool) => []
+        text(s: String) => []
+        pair(a: U256, b: U256) => []
+        empty() => []
+    }
+    m_owner: address { in constructor(o) => o }
+    m_h: U256 {
+        in one(x) => evm::sha256(x)
+        in packed(x, y, who, flag) => evm::sha256(x, y, who, flag)
+        in text(s) => evm::sha256(s)
+        in pair(a, b) => commit(a, b)
+        in empty() => evm::sha256("")
+    }
+}

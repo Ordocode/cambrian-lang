@@ -1,11 +1,13 @@
 // Copyright (C) 2025-2026 The Cambrian Authors
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! W11 lint for ctor/msg ordering in spec bodies.
+//! W11 lint for ctor/msg ordering in spec bodies (non-EVM domains; on the
+//! EVM domain the sender goes after the first init call, V81).
 
 use cambrian_transpiler::ast;
 use cambrian_transpiler::spec_normalize;
 use cambrian_transpiler::validate;
+use cambrian_transpiler::target::Target;
 use cambrian_transpiler::ProgramParser;
 
 const MINT_ENTITY: &str = r#"
@@ -21,6 +23,12 @@ entity MintToken {
     }
 }
 "#;
+
+fn w11_diags(program: &ast::Program, target: Target) -> Vec<validate::Diagnostic> {
+    let mut diags = validate::validate(program);
+    diags.extend(validate::check_target_compat(program, target, false));
+    diags
+}
 
 fn parse_program(source: &str) -> ast::Program {
     let mut p = ProgramParser::new().parse(source).expect("parse");
@@ -39,11 +47,18 @@ property "p" () for MintToken {{
 "#
     );
     let program = parse_program(&src);
-    let diags = validate::validate(&program);
+    let diags = w11_diags(&program, Target::AckiNacki);
     assert!(
         diags.iter().any(|d| d.code == "W11"),
         "expected W11, got: {diags:?}"
     );
+    for target in [Target::Evm, Target::Lean] {
+        let diags = w11_diags(&program, target);
+        assert!(
+            !diags.iter().any(|d| d.code == "W11"),
+            "W11 is not an EVM-domain lint ({target:?}): {diags:?}"
+        );
+    }
 }
 
 #[test]
@@ -60,7 +75,7 @@ property "p" () for MintToken {{
     let entity = &program.entities[0];
     let body = &program.properties[0].body;
     assert!(!spec_normalize::has_ctor_before_msg_pattern(entity, body));
-    let diags = validate::validate(&program);
+    let diags = w11_diags(&program, Target::AckiNacki);
     assert!(
         !diags.iter().any(|d| d.code == "W11"),
         "unexpected W11: {diags:?}"

@@ -12,23 +12,20 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-use crate::ast::{
-    map_expr, map_program_exprs, Entity, EnumDecl, EnumVariant, Expr, LibraryDecl, Pattern, Program,
-    PureFn, Record, Span, Type, UsingItems,
-};
+use crate::ast::{map_expr, map_program_exprs, Entity, EnumDecl, EnumVariant, Expr, ExprKind, LibraryDecl, Program, PureFn, Record, Span, Type, UsingItems};
 
 use super::super::expr::LeanExprCtx;
 use super::super::LeanProfile;
 use super::emitter::{doc_comment, push_deriving, push_indent};
-use super::types::sanitize_variant;
+use super::types::lean_enum_ctor;
 use super::types::{lower_type, LeanTypeCtx};
 
 /// Lean symbol for a library-scoped `pure fn` (`TokenSpec::sum` → `TokenSpec_sum`).
 pub(crate) fn library_pure_lean_symbol(lib: &str, fn_name: &str) -> String {
     format!(
         "{}_{}",
-        super::types::lean_safe_ident(lib),
-        super::types::lean_safe_ident(fn_name)
+        super::types::lean_field_ident(lib),
+        super::types::lean_field_ident(fn_name)
     )
 }
 
@@ -63,7 +60,7 @@ pub(crate) fn resolve_library_refs(program: &Program) -> Cow<'_, Program> {
         })
         .collect();
     let call = |lib: &str, name: &str, args: Vec<Expr>| {
-        Expr::FnCall(library_pure_lean_symbol(lib, name), args)
+        ExprKind::FnCall(library_pure_lean_symbol(lib, name), args)
     };
 
     let mut out = program.clone();
@@ -74,9 +71,9 @@ pub(crate) fn resolve_library_refs(program: &Program) -> Cow<'_, Program> {
         for c in lib.constants {
             let mut body = c.value;
             map_expr(&mut body, &mut |e| {
-                if let Expr::Ident(name) = e {
+                if let ExprKind::Ident(name) = &mut e.kind {
                     if own_consts.contains(name) {
-                        *e = call(&lib.name, name, vec![]);
+                        *e = Expr::new(call(&lib.name, name, vec![]));
                     }
                 }
             });
@@ -90,12 +87,12 @@ pub(crate) fn resolve_library_refs(program: &Program) -> Cow<'_, Program> {
         }
         for mut f in lib.pure_fns {
             let params: HashSet<String> = f.params.iter().map(|p| p.name.clone()).collect();
-            map_expr(&mut f.body, &mut |e| match e {
-                Expr::FnCall(name, args) if own_fns.contains(name) && !free_fns.contains(name) => {
-                    *e = call(&lib.name, name, std::mem::take(args));
+            map_expr(&mut f.body, &mut |e| match &mut e.kind {
+                ExprKind::FnCall(name, args) if own_fns.contains(name) && !free_fns.contains(name) => {
+                    *e = Expr::new(call(&lib.name, name, std::mem::take(args)));
                 }
-                Expr::Ident(name) if own_consts.contains(name) && !params.contains(name) => {
-                    *e = call(&lib.name, name, vec![]);
+                ExprKind::Ident(name) if own_consts.contains(name) && !params.contains(name) => {
+                    *e = Expr::new(call(&lib.name, name, vec![]));
                 }
                 _ => {}
             });
@@ -105,43 +102,43 @@ pub(crate) fn resolve_library_refs(program: &Program) -> Cow<'_, Program> {
     }
     out.using_decls
         .retain(|u| !matches!(&u.items, UsingItems::Library(l) if lib_fns.contains_key(l)));
-    map_program_exprs(&mut out, |e| match e {
-        Expr::MethodCall(base, name, args) => {
-            if let Expr::Ident(lib) = base.as_ref() {
+    map_program_exprs(&mut out, |e| match &mut e.kind {
+        ExprKind::MethodCall(base, name, args) => {
+            if let ExprKind::Ident(lib) = &base.as_ref().kind {
                 if lib_fns.get(lib).is_some_and(|fns| fns.contains(name)) {
                     let lib = lib.clone();
-                    *e = call(&lib, &name.clone(), std::mem::take(args));
+                    *e = Expr::new(call(&lib, &name.clone(), std::mem::take(args)));
                 }
             }
         }
-        Expr::NamespacedCall { namespace, name, args, .. }
+        ExprKind::NamespacedCall { namespace, name, args, .. }
             if lib_fns.get(namespace).is_some_and(|fns| fns.contains(name)) =>
         {
             let lib = namespace.clone();
-            *e = call(&lib, &name.clone(), std::mem::take(args));
+            *e = Expr::new(call(&lib, &name.clone(), std::mem::take(args)));
         }
-        Expr::EnumVariantWithData(lib, name, args)
+        ExprKind::EnumVariantWithData(lib, name, args)
             if lib_fns.get(lib).is_some_and(|fns| fns.contains(name)) =>
         {
             let lib = lib.clone();
-            *e = call(&lib, &name.clone(), std::mem::take(args));
+            *e = Expr::new(call(&lib, &name.clone(), std::mem::take(args)));
         }
-        Expr::FieldAccess(base, name) => {
-            if let Expr::Ident(lib) = base.as_ref() {
+        ExprKind::FieldAccess(base, name) => {
+            if let ExprKind::Ident(lib) = &base.as_ref().kind {
                 if lib_consts.get(lib).is_some_and(|cs| cs.contains(name)) {
-                    *e = call(lib, name, vec![]);
+                    *e = Expr::new(call(lib, name, vec![]));
                 }
             }
         }
-        Expr::EnumVariant(lib, name) if lib_consts.get(lib).is_some_and(|cs| cs.contains(name)) => {
-            *e = call(lib, name, vec![]);
+        ExprKind::EnumVariant(lib, name) if lib_consts.get(lib).is_some_and(|cs| cs.contains(name)) => {
+            *e = Expr::new(call(lib, name, vec![]));
         }
-        Expr::FnCall(name, args) if !free_fns.contains(name) => {
+        ExprKind::FnCall(name, args) if !free_fns.contains(name) => {
             if let Some(lib) = using_libs
                 .iter()
                 .find(|l| lib_fns.get(*l).is_some_and(|fns| fns.contains(name)))
             {
-                *e = call(lib, name, std::mem::take(args));
+                *e = Expr::new(call(lib, name, std::mem::take(args)));
             }
         }
         _ => {}
@@ -193,26 +190,23 @@ pub fn gen_pure_module(program: &Program, profile: LeanProfile) -> Option<String
 
     // Program-scope enums / records.
     //
-    // Legacy: emitted outside any namespace (bare top-level names), so
-    // `<Entity>.lean` can refer to them without qualification.
-    //
-    // Escrow (B6, spec §15.11): nested under the fixed
+    // Nested (B6, spec §15.11; every profile) under the fixed
     // `Cambrian.Generated.Types` namespace so they fall inside the pinned
     // digest zone (root `Cambrian` is already reserved). This file is
     // already imported before every user (each `<Entity>.lean` imports
     // `Cambrian.Generated.Pure`), so no import-graph change is needed.
     // Reference sites are requalified via `resolve_user_type` (types) and
-    // `qualify_enum_ref` (variant literals) under the same flag.
+    // `qualify_enum_ref` (variant literals).
     //
     // Emit in dependency order (a record referencing an enum, or an enum
     // with a record payload, must follow its dependency — Lean has no
     // forward references outside `mutual`).
-    let predictable = profile.predictable;
     let has_top_types = !program.records.is_empty() || !program.enums.is_empty();
-    if predictable && has_top_types {
+    if has_top_types {
         out.push_str("namespace Cambrian.Generated.Types\n\n");
     }
-    for item in crate::analysis::ProgramGraphs::build(program).resolve_program_types(program) {
+    let graphs = crate::analysis::ProgramGraphs::build_for_lean(program, profile.predictable);
+    for item in graphs.resolve_program_types(program) {
         match item {
             super::types::TypeItem::Record(rec) => {
                 emit_top_level_record(&mut out, program, rec, profile)
@@ -220,7 +214,7 @@ pub fn gen_pure_module(program: &Program, profile: LeanProfile) -> Option<String
             super::types::TypeItem::Enum(en) => emit_top_level_enum(&mut out, program, en, profile),
         }
     }
-    if predictable && has_top_types {
+    if has_top_types {
         out.push_str("end Cambrian.Generated.Types\n\n");
     }
 
@@ -246,7 +240,7 @@ fn emit_top_level_record(out: &mut String, program: &Program, rec: &Record, prof
         push_indent(out, 1);
         out.push_str(&format!(
             "{} : {}\n",
-            super::types::lean_safe_ident(&f.name),
+            super::types::lean_field_ident(&f.name),
             lower_type(&f.ty, &type_ctx)
         ));
     }
@@ -260,7 +254,7 @@ fn emit_top_level_record(out: &mut String, program: &Program, rec: &Record, prof
     let field_names: Vec<String> = rec
         .fields
         .iter()
-        .map(|f| super::types::lean_safe_ident(&f.name))
+        .map(|f| super::types::lean_field_ident(&f.name))
         .collect();
     crate::codegen::lean::evm::maybe_emit_struct_eq_instances(
         out,
@@ -280,7 +274,7 @@ fn emit_top_level_enum(out: &mut String, program: &Program, en: &EnumDecl, profi
     let ctors: Vec<(String, usize)> = en
         .variants
         .iter()
-        .map(|v| (sanitize_variant(&v.name), v.fields.len()))
+        .map(|v| (lean_enum_ctor(&v.name), v.fields.len()))
         .collect();
     // A data-carrying enum's `deriving BEq` elaborates to an equation-compiler
     // matcher (`instBEq<T>.beq.match_1`); under predictable profile drop it too and emit an
@@ -311,12 +305,12 @@ fn emit_top_level_enum_variant(
 ) {
     push_indent(out, 1);
     if v.fields.is_empty() {
-        out.push_str(&format!("| {}\n", sanitize_variant(&v.name)));
+        out.push_str(&format!("| {}\n", lean_enum_ctor(&v.name)));
     } else {
         let parts: Vec<String> = v.fields.iter().map(|t| lower_type(t, ctx)).collect();
         out.push_str(&format!(
             "| {} : {} → {}\n",
-            sanitize_variant(&v.name),
+            lean_enum_ctor(&v.name),
             parts.join(" → "),
             enum_name,
         ));
@@ -353,9 +347,9 @@ fn emit_library_pure_fns(
         .map(|f| {
             let mut g = f.clone();
             map_expr(&mut g.body, &mut |e| {
-                if let Expr::NamespacedCall { namespace, name, args, .. } = e {
+                if let ExprKind::NamespacedCall { namespace, name, args, .. } = &mut e.kind {
                     if *namespace == lib.name {
-                        *e = Expr::FnCall(name.clone(), std::mem::take(args));
+                        *e = Expr::new(ExprKind::FnCall(name.clone(), std::mem::take(args)));
                     }
                 }
             });
@@ -408,6 +402,34 @@ fn emit_pure_fn(
             " : {} :=\n  ",
             lower_type(&f.return_type, &type_ctx)
         ));
+    }
+    // P11b-6f: a program `pure fn` prints from the checked IR on the default
+    // profile (the predictable profile is frozen, R1); validation refuses
+    // (X01) one the checked printer cannot print.
+    if !profile.predictable {
+        let typed = super::super::checked::typed_program(program)
+            .unwrap_or_else(|| panic!("pure fn `{}`: the program is not checked", f.name));
+        let checked = typed
+            .pure_fn(None, &f.name)
+            .unwrap_or_else(|| panic!("pure fn `{}` is not checked", f.name));
+        let failing_pures: HashSet<String> = program
+            .pure_fns
+            .iter()
+            .filter(|g| super::super::expr::pure_fn_forces_fail(g, &program.pure_fns))
+            .map(|g| g.name.clone())
+            .collect();
+        let body = super::super::checked::print_pure_fn_body(
+            program,
+            checked,
+            profile.nat_numerics,
+            profile.overflow_panic,
+            &failing_pures,
+            fail,
+        )
+        .unwrap_or_else(|e| panic!("pure fn `{}`: {e}", f.name));
+        out.push_str(&body);
+        out.push_str("\n\n");
+        return;
     }
     let mut params = HashSet::new();
     let mut hashmap_idents = HashSet::new();
@@ -516,6 +538,3 @@ fn synthesise_placeholder_entity() -> Entity {
         span: Span::none(),
     }
 }
-
-#[allow(dead_code)]
-fn _silence_unused(_: &Pattern) {}

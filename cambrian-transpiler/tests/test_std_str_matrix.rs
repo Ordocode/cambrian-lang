@@ -6,6 +6,9 @@
 //! One fixture (`std_str_matrix.cam`) must pass on **every** emission target:
 //! EVM (forge), Lean (lake), Container/Rust (`cargo check`).
 
+#[path = "harness/tools.rs"]
+mod tools;
+use tools::{has_forge, has_lake};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -60,22 +63,6 @@ fn blocking_codes(prog: &ast::Program) -> Vec<&'static str> {
         .filter(|d| d.severity == Severity::Error)
         .map(|d| d.code)
         .collect()
-}
-
-fn has_forge() -> bool {
-    Command::new("forge")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
-
-fn has_lake() -> bool {
-    Command::new("lake")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
 }
 
 fn ensure_forge_std(out_dir: &Path) {

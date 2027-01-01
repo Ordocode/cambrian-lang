@@ -1,6 +1,7 @@
 // Copyright (C) 2025-2026 The Cambrian Authors
 // SPDX-License-Identifier: GPL-3.0-only
 
+use crate::ast::ExprKind;
 use super::Diagnostic;
 use crate::ast::*;
 use std::collections::HashSet;
@@ -128,6 +129,10 @@ fn collect_fn_calls_action<'a>(action: &'a RouteAction, called: &mut HashSet<&'a
                 collect_fn_calls_expr(a, called);
             }
         }
+        RouteAction::OnRevert { action, throw } => {
+            collect_fn_calls_action(action, called);
+            collect_fn_calls_action(throw, called);
+        }
         RouteAction::Rescue { action, .. } => {
             collect_fn_calls_action(action, called);
         }
@@ -183,78 +188,78 @@ fn collect_fn_calls_action<'a>(action: &'a RouteAction, called: &mut HashSet<&'a
 }
 
 fn collect_fn_calls_expr<'a>(expr: &'a Expr, called: &mut HashSet<&'a str>) {
-    match expr {
-        Expr::FnCall(name, args) => {
+    match &expr.kind {
+        ExprKind::FnCall(name, args) => {
             called.insert(name.as_str());
             for a in args {
                 collect_fn_calls_expr(a, called);
             }
         }
-        Expr::BinOp(l, _, r) | Expr::Range(l, r) => {
+        ExprKind::BinOp(l, _, r) | ExprKind::Range(l, r) => {
             collect_fn_calls_expr(l, called);
             collect_fn_calls_expr(r, called);
         }
-        Expr::UnaryOp(_, e)
-        | Expr::FieldAccess(e, _)
-        | Expr::Cast(e, _)
-        | Expr::Some(e)
-        | Expr::Closure(_, e) => {
+        ExprKind::UnaryOp(_, e)
+        | ExprKind::FieldAccess(e, _)
+        | ExprKind::Cast(e, _)
+        | ExprKind::Some(e)
+        | ExprKind::Closure(_, e) => {
             collect_fn_calls_expr(e, called);
         }
-        Expr::Index(e, idx) => {
+        ExprKind::Index(e, idx) => {
             collect_fn_calls_expr(e, called);
             collect_fn_calls_expr(idx, called);
         }
-        Expr::MethodCall(e, _, args) => {
+        ExprKind::MethodCall(e, _, args) => {
             collect_fn_calls_expr(e, called);
             for a in args {
                 collect_fn_calls_expr(a, called);
             }
         }
-        Expr::If(cond, t, e) => {
+        ExprKind::If(cond, t, e) => {
             collect_fn_calls_expr(cond, called);
             collect_fn_calls_expr(t, called);
             if let Some(el) = e {
                 collect_fn_calls_expr(el, called);
             }
         }
-        Expr::Let(_, val, body) | Expr::For(_, val, body) => {
+        ExprKind::Let(_, val, body) | ExprKind::For(_, val, body) => {
             collect_fn_calls_expr(val, called);
             collect_fn_calls_expr(body, called);
         }
-        Expr::Block(stmts) | Expr::ArrayLit(stmts) => {
+        ExprKind::Block(stmts) | ExprKind::ArrayLit(stmts) => {
             for s in stmts {
                 collect_fn_calls_expr(s, called);
             }
         }
-        Expr::Tuple(elems) => {
+        ExprKind::Tuple(elems) => {
             for e in elems {
                 collect_fn_calls_expr(e, called);
             }
         }
-        Expr::RecordConstruct(_, fields) => {
+        ExprKind::RecordConstruct(_, fields) => {
             for (_, v) in fields {
                 collect_fn_calls_expr(v, called);
             }
         }
-        Expr::RecordUpdate(base, fields) => {
+        ExprKind::RecordUpdate(base, fields) => {
             collect_fn_calls_expr(base, called);
             for (_, v) in fields {
                 collect_fn_calls_expr(v, called);
             }
         }
-        Expr::Match(subject, arms) => {
+        ExprKind::Match(subject, arms) => {
             collect_fn_calls_expr(subject, called);
             for arm in arms {
                 collect_fn_calls_expr(&arm.body, called);
             }
         }
-        Expr::MacroRef(_, args) | Expr::EnumVariantWithData(_, _, args) => {
+        ExprKind::MacroRef(_, args) | ExprKind::EnumVariantWithData(_, _, args) => {
             for a in args {
                 collect_fn_calls_expr(a, called);
             }
         }
-        Expr::NamespacedCall { args, .. } => {
+        ExprKind::NamespacedCall { args, .. } => {
             for a in args {
                 collect_fn_calls_expr(a, called);
             }
@@ -267,13 +272,33 @@ fn collect_fn_calls_expr<'a>(expr: &'a Expr, called: &mut HashSet<&'a str>) {
 // W3: Unused constants — never referenced in entity
 // ---------------------------------------------------------------------------
 
-pub(super) fn lint_unused_constants(entity: &Entity, diags: &mut Vec<Diagnostic>) {
+/// Every `Entity.CONST` reference in `program`, as `(entity, constant)`.
+pub(super) fn qualified_const_refs(program: &Program) -> HashSet<(String, String)> {
+    let mut refs = HashSet::new();
+    let mut scan = program.clone();
+    crate::ast::map_program_exprs(&mut scan, |e| {
+        if let ExprKind::FieldAccess(base, field) = &mut e.kind {
+            if let ExprKind::Ident(owner) = &base.as_ref().kind {
+                refs.insert((owner.clone(), field.clone()));
+            }
+        }
+    });
+    refs
+}
+
+pub(super) fn lint_unused_constants(
+    entity: &Entity,
+    qualified_refs: &HashSet<(String, String)>,
+    diags: &mut Vec<Diagnostic>,
+) {
     let mut used: HashSet<&str> = HashSet::new();
     collect_fn_calls_entity(entity, &mut HashSet::new());
     collect_idents_entity(entity, &mut used);
 
     for c in &entity.constants {
-        if !used.contains(c.name.as_str()) {
+        if !used.contains(c.name.as_str())
+            && !qualified_refs.contains(&(entity.name.clone(), c.name.clone()))
+        {
             diags.push(Diagnostic::warning(
                 "W3",
                 format!(
@@ -356,6 +381,10 @@ fn collect_idents_action<'a>(action: &'a RouteAction, used: &mut HashSet<&'a str
                 collect_idents_expr(a, used);
             }
         }
+        RouteAction::OnRevert { action, throw } => {
+            collect_idents_action(action, used);
+            collect_idents_action(throw, used);
+        }
         RouteAction::Rescue { action, .. } => {
             collect_idents_action(action, used);
         }
@@ -411,76 +440,76 @@ fn collect_idents_action<'a>(action: &'a RouteAction, used: &mut HashSet<&'a str
 }
 
 fn collect_idents_expr<'a>(expr: &'a Expr, used: &mut HashSet<&'a str>) {
-    match expr {
-        Expr::Ident(name) => {
+    match &expr.kind {
+        ExprKind::Ident(name) => {
             used.insert(name.as_str());
         }
-        Expr::FnCall(name, args) => {
+        ExprKind::FnCall(name, args) => {
             used.insert(name.as_str());
             for a in args {
                 collect_idents_expr(a, used);
             }
         }
-        Expr::BinOp(l, _, r) | Expr::Range(l, r) => {
+        ExprKind::BinOp(l, _, r) | ExprKind::Range(l, r) => {
             collect_idents_expr(l, used);
             collect_idents_expr(r, used);
         }
-        Expr::UnaryOp(_, e)
-        | Expr::FieldAccess(e, _)
-        | Expr::Cast(e, _)
-        | Expr::Some(e)
-        | Expr::Closure(_, e) => {
+        ExprKind::UnaryOp(_, e)
+        | ExprKind::FieldAccess(e, _)
+        | ExprKind::Cast(e, _)
+        | ExprKind::Some(e)
+        | ExprKind::Closure(_, e) => {
             collect_idents_expr(e, used);
         }
-        Expr::Index(e, idx) => {
+        ExprKind::Index(e, idx) => {
             collect_idents_expr(e, used);
             collect_idents_expr(idx, used);
         }
-        Expr::MethodCall(e, _, args) => {
+        ExprKind::MethodCall(e, _, args) => {
             collect_idents_expr(e, used);
             for a in args {
                 collect_idents_expr(a, used);
             }
         }
-        Expr::If(cond, t, e) => {
+        ExprKind::If(cond, t, e) => {
             collect_idents_expr(cond, used);
             collect_idents_expr(t, used);
             if let Some(el) = e {
                 collect_idents_expr(el, used);
             }
         }
-        Expr::Let(_, val, body) | Expr::For(_, val, body) => {
+        ExprKind::Let(_, val, body) | ExprKind::For(_, val, body) => {
             collect_idents_expr(val, used);
             collect_idents_expr(body, used);
         }
-        Expr::Block(stmts) | Expr::ArrayLit(stmts) | Expr::Tuple(stmts) => {
+        ExprKind::Block(stmts) | ExprKind::ArrayLit(stmts) | ExprKind::Tuple(stmts) => {
             for s in stmts {
                 collect_idents_expr(s, used);
             }
         }
-        Expr::RecordConstruct(_, fields) => {
+        ExprKind::RecordConstruct(_, fields) => {
             for (_, v) in fields {
                 collect_idents_expr(v, used);
             }
         }
-        Expr::RecordUpdate(base, fields) => {
+        ExprKind::RecordUpdate(base, fields) => {
             collect_idents_expr(base, used);
             for (_, v) in fields {
                 collect_idents_expr(v, used);
             }
         }
-        Expr::Match(subject, arms) => {
+        ExprKind::Match(subject, arms) => {
             collect_idents_expr(subject, used);
             for arm in arms {
                 collect_idents_expr(&arm.body, used);
             }
         }
-        Expr::MacroRef(_, args) | Expr::EnumVariantWithData(_, _, args) => {
+        ExprKind::MacroRef(_, args) | ExprKind::EnumVariantWithData(_, _, args) => {
             for a in args {
                 collect_idents_expr(a, used);
             }
         }
-        Expr::NamespacedCall { args, .. } => {
+        ExprKind::NamespacedCall { args, .. } => {
             for a in args {
                 collect_idents_expr(a, used);
             }
@@ -604,7 +633,7 @@ pub(super) fn lint_missing_emit_on_ledger_routes(entity: &Entity, diags: &mut Ve
 
 // ---------------------------------------------------------------------------
 // W11: Init-route call immediately followed by msg { sender } — ctor runs
-// under the prior MsgCtx (often default sender = 0). Put msg before call.
+// under the prior MsgCtx. Put msg before call. Non-EVM domains only (V81).
 // ---------------------------------------------------------------------------
 
 pub(super) fn lint_ctor_before_msg(

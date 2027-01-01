@@ -7,6 +7,7 @@
 use crate::diagnostic::diagnostic_from_parse_error;
 use crate::validate::Diagnostic;
 use crate::ProgramParser;
+use lalrpop_util::ParseError;
 
 const TOPLEVEL_KWS: &[&str] = &[
     "entity", "pure", "test", "fuzz", "property", "invariant", "record", "enum", "type",
@@ -38,6 +39,11 @@ pub fn recover_parse_diagnostics(
                 let d = diagnostic_from_parse_error(&err, path, src, pos);
                 let start = d.span.as_ref().map(|s| s.byte_start).unwrap_or(pos);
                 let end = d.span.as_ref().map(|s| s.byte_end).unwrap_or(pos + 1);
+                // A located action error rejects a well-formed construct, so the rest
+                // of its declaration still parses; resuming inside it would only
+                // report tokens out of context.
+                let rejected_construct =
+                    matches!(&err, ParseError::User { error } if error.span.is_some());
                 if pos == 0 {
                     diags.push(d);
                 } else if !diags.iter().any(|prev| prev.span == d.span && prev.code == d.code) {
@@ -45,6 +51,15 @@ pub fn recover_parse_diagnostics(
                 } else {
                     pos = end.saturating_add(1).max(pos + 1);
                     continue;
+                }
+                if rejected_construct {
+                    match next_sync_point(src, end.max(pos + 1), SyncAt::Declaration) {
+                        Some(n) if n > pos => {
+                            pos = n;
+                            continue;
+                        }
+                        _ => break,
+                    }
                 }
                 let from_kw = src.get(start..).and_then(|rest| {
                     let (ident, _) = read_ident(rest, 0);
@@ -58,7 +73,7 @@ pub fn recover_parse_diagnostics(
                     pos = kw;
                     continue;
                 }
-                match next_sync_point(src, end.max(pos + 1)) {
+                match next_sync_point(src, end.max(pos + 1), SyncAt::Statement) {
                     Some(n) if n > pos => pos = n,
                     _ => {
                         pos = end.saturating_add(1).max(pos + 1);
@@ -73,9 +88,16 @@ pub fn recover_parse_diagnostics(
     diags
 }
 
-/// Byte offset of the next recovery sync: after `;` / `]` / `}`, or at the
-/// next top-level declaration keyword (brace depth 0).
-fn next_sync_point(src: &str, from: usize) -> Option<usize> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SyncAt {
+    /// After `;` / `]` / a `}` that closes to brace depth 0, or at a top-level keyword.
+    Statement,
+    /// Only at the next top-level declaration keyword (brace depth 0).
+    Declaration,
+}
+
+/// Byte offset of the next recovery sync point at or after `from`.
+fn next_sync_point(src: &str, from: usize, at: SyncAt) -> Option<usize> {
     let bytes = src.as_bytes();
     if from >= bytes.len() {
         return None;
@@ -119,12 +141,12 @@ fn next_sync_point(src: &str, from: usize) -> Option<usize> {
             b'}' => {
                 depth_brace = depth_brace.saturating_sub(1);
                 i += 1;
-                if depth_brace == 0 {
+                if depth_brace == 0 && at == SyncAt::Statement {
                     return Some(skip_ws(src, i));
                 }
                 continue;
             }
-            b']' | b';' => {
+            b']' | b';' if at == SyncAt::Statement => {
                 i += 1;
                 return Some(i);
             }

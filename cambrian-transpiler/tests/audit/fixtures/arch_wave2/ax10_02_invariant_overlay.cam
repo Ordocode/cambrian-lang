@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 // T-ARCH-033 / H-AX-10-02: invariant overlay `deploy` + `ctx { msg::sender }` —
-// Lean ctor bootstrap uses ctx sender; EVM also adds overlay ctx sender to
+// Lean ctor bootstrap uses the deploy address; EVM also adds overlay ctx sender to
 // `targetSender`, widening the fuzz projection (PL-F-INV-04-CTX class).
 
 entity CtxProbe {

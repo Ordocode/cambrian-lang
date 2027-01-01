@@ -1,0 +1,26 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+entity ZeroArg {
+    identity id: u64
+    routes {
+        #[factory_only] constructor() => []
+        view value() -> u64 => [ return(m_value) ]
+    }
+    m_value: u64 { in constructor() => 9 }
+    m_runs: u64 { in constructor() => m_runs + 1 }
+}
+test "zero argument body already ran at create" for ZeroArg with { id: 19 } {
+    call value()
+    expect return 9
+    expect state { m_runs: 1 }
+}
+
+entity NoInitializer {
+    routes { view value() -> u64 => [ return(m_value) ] }
+    m_value: u64 {}
+}
+test "no initializer retains existing default" for NoInitializer {
+    call value()
+    expect return 0
+}

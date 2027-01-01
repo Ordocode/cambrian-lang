@@ -1,0 +1,31 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Logical sequence equality is a Lean observer, not an EVM production operator.
+pure fn optionalPrefix(value: MaybeRow) -> bool {
+    match value {
+        none => true,
+        some(row) => row.take(row.length()).collect() == row
+    }
+}
+
+property "nested row prefix" (values: Matrix)
+for DomainProbe {
+    call ready()
+    expect return true
+    expect values.iter().fold(true, |ok, row| ok && row.take(row.length()).collect() == row)
+}
+
+property "optional row prefix" (value: MaybeRow)
+for DomainProbe {
+    call ready()
+    expect return true
+    expect optionalPrefix(value)
+}
+
+// Exercises right-associated tuple projections in the emitted domain itself.
+property "tuple carrier" (value: (Matrix, MaybeRow, bytes))
+for DomainProbe {
+    call ready()
+    expect true
+}

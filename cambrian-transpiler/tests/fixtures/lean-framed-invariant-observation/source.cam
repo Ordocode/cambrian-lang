@@ -1,0 +1,56 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+entity Token {
+ identity key:u64
+ routes {
+  #[factory_only] constructor()=>[]
+  set(amount:U256)=>[]
+  view balanceOf(owner:address)->U256 where m_credit>0 && owner==msg::sender :throw 73=>[return(m_credit)]
+  view current()->U256=>[return(m_credit)]
+ }
+ m_credit:U256 {in constructor()=>7 in set(amount)=>amount}
+}
+entity Vault {
+ routes {
+  #[factory_only] constructor()=>[]
+  view held()->U256=>[
+   read:[var balance=balanceOf(sys::address) ~> m_token;]
+   done:[return(balance)]
+  ]
+  view echo(value:U256)->U256=>[
+   read:[var balance=balanceOf(sys::address) ~> m_token;]
+   done where balance>=0 :throw 74:[return(value)]
+  ]
+ }
+ m_token:Address<Token> {in constructor()=>Token.address(0)}
+}
+invariant "main" for {vault:Vault,tok:Token} {
+ action tok.set(amount:U256) {bound amount in 0..1000}
+ check vault.held()==tok.current()
+}
+invariant "short or" for {vault:Vault,tok:Token} {
+ action tok.set(amount:U256) {bound amount in 0..1000}
+ check true || vault.held()==0
+}
+invariant "short and" for {vault:Vault,tok:Token} {
+ action tok.set(amount:U256) {bound amount in 0..1000}
+ check false && vault.held()==0
+}
+invariant "addition" for {vault:Vault,tok:Token} {
+ action tok.set(amount:U256) {bound amount in 0..1000}
+ check vault.held()+1==tok.current()+1
+}
+invariant "overflow" for {vault:Vault,tok:Token} {
+ init tok {m_credit:115792089237316195423570985008687907853269984665640564039457584007913129639935}
+ action tok.set(amount:U256) {bound amount in 0..1000}
+ check vault.held()+1>vault.held()
+}
+invariant "narrow" for {vault:Vault,tok:Token} {
+ action tok.set(amount:U256) {bound amount in 0..1000}
+ check (vault.held() as u8)==19
+}
+invariant "arguments" for {vault:Vault,tok:Token} {
+ action tok.set(amount:U256) {bound amount in 0..1000}
+ check vault.echo((1 as U256)/tok.current())==0
+}

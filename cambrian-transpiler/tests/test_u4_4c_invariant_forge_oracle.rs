@@ -4,6 +4,9 @@
 //! U4-4c T6 — opt-in forge oracle on handler-first invariant harness output.
 //! Run: `CAMBRIAN_TEST_INVARIANT_FORGE=1 cargo test --release -p cambrian-transpiler --test test_u4_4c_invariant_forge_oracle`
 
+#[path = "harness/tools.rs"]
+mod tools;
+use tools::has_forge;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -58,14 +61,6 @@ fn unique_out(tag: &str) -> PathBuf {
 fn forge_oracle_enabled() -> bool {
     std::env::var("CAMBRIAN_TEST_INVARIANT_FORGE")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
-}
-
-fn has_forge() -> bool {
-    Command::new("forge")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
         .unwrap_or(false)
 }
 

@@ -5,7 +5,7 @@
 //
 // Both are written in the multi-entity form with the token declared first, so
 // the vault's identity can be pinned at the token instance (`init vlt {
-// m_asset: tok }`) rather than at a literal address. That distinction is the
+// m_asset: tok as Address<VaultAsset> }`) rather than at a literal address. That distinction is the
 // difference between an invariant and a formality: a literal address holds no
 // code, the first `balanceOf(sys::address) ~> m_asset` read reverts, every
 // action is skipped under `fail_on_revert: false`, and the checks pass over a
@@ -28,7 +28,7 @@
 // the first draw, which is the reason to state it rather than assume it.
 invariant "no share exists without an asset" for { tok: ERC20Multi, vlt: ERC4626Min } {
     init tok { m_token_id: 0, m_total_supply: 1000000 }
-    init vlt { m_asset: tok }
+    init vlt { m_asset: tok as Address<VaultAsset> }
 
     senders {
         0x0000000000000000000000000000000000000000000000000000000000000d01,
@@ -64,7 +64,7 @@ invariant "no share exists without an asset" for { tok: ERC20Multi, vlt: ERC4626
 // sequence is not a no-op.
 invariant "the vault never repoints at another asset" for { tok: ERC20Multi, vlt: ERC4626Min } {
     init tok { m_token_id: 0, m_total_supply: 500 }
-    init vlt { m_asset: tok }
+    init vlt { m_asset: tok as Address<VaultAsset> }
 
     senders {
         0x0000000000000000000000000000000000000000000000000000000000000d01

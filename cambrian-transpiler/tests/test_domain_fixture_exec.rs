@@ -15,6 +15,9 @@
 #[path = "corpus/mod.rs"]
 mod corpus;
 
+#[path = "harness/tools.rs"]
+mod tools;
+use tools::{has_forge, has_lake as lake_available};
 use cambrian_transpiler::target::{Domain, Target};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -38,22 +41,6 @@ fn transpiler_bin() -> PathBuf {
     // Compile-time path from Cargo; follows the active target dir
     // (`target/debug`, `target/llvm-cov-target/debug`, …).
     PathBuf::from(env!("CARGO_BIN_EXE_cambrian-transpiler"))
-}
-
-fn has_forge() -> bool {
-    Command::new("forge")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
-
-fn lake_available() -> bool {
-    Command::new("lake")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
 }
 
 const FOUNDRY_TOML: &str = r#"[profile.default]
@@ -91,7 +78,6 @@ const LAKE_MUST_PASS: &[&str] = &[
     "eth_vault_evm",
     "staking",
     "voting",
-    "wallet",
     "payment_channel",
     "phased_predictable",
     "enum_data",
@@ -106,7 +92,6 @@ const LAKE_MUST_PASS: &[&str] = &[
     "token",
     "token_query",
     "u256_messaging/u256_receiver",
-    "batch1_an",
     "stdlib_demo",
     "rehearsal_token_events_evm",
     // Legacy contract filenames kept alongside predictable-profile aliases

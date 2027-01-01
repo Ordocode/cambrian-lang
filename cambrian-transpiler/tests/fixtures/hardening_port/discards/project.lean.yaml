@@ -1,0 +1,12 @@
+# Copyright (C) 2025-2026 The Cambrian Authors
+# SPDX-License-Identifier: GPL-3.0-only
+
+name: discards
+target: lean
+deterministic_addresses: true
+lean:
+  numerics: overflow-panic
+  proof_helpers: false
+sources:
+  - Discards.cam
+output_dir: build-lean/

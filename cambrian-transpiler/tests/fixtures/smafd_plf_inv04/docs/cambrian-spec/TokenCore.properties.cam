@@ -57,9 +57,9 @@ property "PROP-001 constructor mints fixed supply once" () for TokenCore {
     let deployer: address = 0x0000000000000000000000000000000000000000000000000000000000000d01
     let bob: address = 0x0000000000000000000000000000000000000000000000000000000000000a02
 
-    msg { sender: deployer }
-    call constructor()
+    call constructor(deployer)
     expect state { m_total_supply: INITIAL_SUPPLY }
+    msg { sender: deployer }
     call totalSupply()
     expect return INITIAL_SUPPLY
     call balanceOf(deployer)
@@ -73,8 +73,8 @@ property "PROP-002 constructor balance neutral for non deployer" () for TokenCor
     let deployer: address = 0x0000000000000000000000000000000000000000000000000000000000000d01
     let carol: address = 0x0000000000000000000000000000000000000000000000000000000000000a04
 
+    call constructor(deployer)
     msg { sender: deployer }
-    call constructor()
     call balanceOf(carol)
     expect return 0
 }
@@ -86,8 +86,8 @@ property "PROP-003 transfer conservation" (to: address, amount: U256) for TokenC
     assume amount > 0 && amount <= INITIAL_SUPPLY
     assume to != ZERO_ADDRESS && to != deployer
 
+    call constructor(deployer)
     msg { sender: deployer }
-    call constructor()
     call transfer(to, amount)
     expect state { m_total_supply: INITIAL_SUPPLY }
     call balanceOf(deployer)
@@ -103,8 +103,8 @@ property "PROP-004 transfer insufficient balance reverts" (amount: U256) for Tok
 
     assume amount > INITIAL_SUPPLY
 
+    call constructor(deployer)
     msg { sender: deployer }
-    call constructor()
     call transfer(bob, amount)
     expect throw 202
 }
@@ -115,8 +115,8 @@ property "PROP-004 transfer zero recipient reverts" (amount: U256) for TokenCore
 
     assume amount <= INITIAL_SUPPLY
 
+    call constructor(deployer)
     msg { sender: deployer }
-    call constructor()
     call transfer(ZERO_ADDRESS, amount)
     expect throw 201
 }
@@ -126,8 +126,8 @@ property "PROP-006 zero amount transfer succeeds" () for TokenCore {
     let deployer: address = 0x0000000000000000000000000000000000000000000000000000000000000d01
     let bob: address = 0x0000000000000000000000000000000000000000000000000000000000000a02
 
+    call constructor(deployer)
     msg { sender: deployer }
-    call constructor()
     call transfer(bob, 0)
     expect state { m_total_supply: INITIAL_SUPPLY }
     call balanceOf(deployer)
@@ -142,8 +142,8 @@ property "PROP-005 self transfer identity" (amount: U256) for TokenCore {
 
     assume amount > 0 && amount <= INITIAL_SUPPLY
 
+    call constructor(deployer)
     msg { sender: deployer }
-    call constructor()
     call transfer(deployer, amount)
     call balanceOf(deployer)
     expect return INITIAL_SUPPLY
@@ -156,8 +156,8 @@ property "PROP-010 approve sets allowance" (amount: U256) for TokenCore {
 
     assume amount <= INITIAL_SUPPLY
 
+    call constructor(deployer)
     msg { sender: deployer }
-    call constructor()
     call approve(spender, amount)
     expect state { m_total_supply: INITIAL_SUPPLY }
     call allowance(deployer, spender)
@@ -168,8 +168,8 @@ property "PROP-010 approve sets allowance" (amount: U256) for TokenCore {
 property "PROP-011 approve zero address guard" (amount: U256) for TokenCore {
     let deployer: address = 0x0000000000000000000000000000000000000000000000000000000000000d01
 
+    call constructor(deployer)
     msg { sender: deployer }
-    call constructor()
     call approve(ZERO_ADDRESS, amount)
     expect throw 201
 }
@@ -182,8 +182,8 @@ property "PROP-020 transferFrom moves balances and debits allowance" (amount: U2
 
     assume amount > 0 && amount <= INITIAL_SUPPLY
 
+    call constructor(deployer)
     msg { sender: deployer }
-    call constructor()
     call approve(spender, amount)
     msg { sender: spender }
     call transferFrom(deployer, recipient, amount)
@@ -206,8 +206,8 @@ property "PROP-021 transferFrom unauthorized caller reverts" (amount: U256) for 
 
     assume amount > 0 && amount <= INITIAL_SUPPLY
 
+    call constructor(deployer)
     msg { sender: deployer }
-    call constructor()
     msg { sender: attacker }
     call transferFrom(deployer, recipient, amount)
     expect throw 203
@@ -221,8 +221,8 @@ property "PROP-021 owner self transferFrom succeeds" (amount: U256) for TokenCor
     assume amount > 0 && amount <= INITIAL_SUPPLY
     assume recipient != ZERO_ADDRESS && recipient != deployer
 
+    call constructor(deployer)
     msg { sender: deployer }
-    call constructor()
     msg { sender: deployer }
     call transferFrom(deployer, recipient, amount)
     call balanceOf(deployer)
@@ -241,8 +241,8 @@ property "PROP-022 transferFrom insufficient allowance reverts" (amount: U256) f
 
     assume amount > 1 && amount <= INITIAL_SUPPLY
 
+    call constructor(deployer)
     msg { sender: deployer }
-    call constructor()
     call approve(spender, amount - 1)
     msg { sender: spender }
     call transferFrom(deployer, recipient, amount)
@@ -256,8 +256,8 @@ property "PROP-024 transferFrom zero recipient reverts" (amount: U256) for Token
 
     assume amount > 0 && amount <= INITIAL_SUPPLY
 
+    call constructor(deployer)
     msg { sender: deployer }
-    call constructor()
     call approve(spender, amount)
     msg { sender: spender }
     call transferFrom(deployer, ZERO_ADDRESS, amount)
@@ -272,8 +272,8 @@ property "PROP-023 transferFrom insufficient balance reverts" (amount: U256) for
 
     assume amount > INITIAL_SUPPLY
 
+    call constructor(deployer)
     msg { sender: deployer }
-    call constructor()
     call approve(spender, amount)
     msg { sender: spender }
     call transferFrom(deployer, recipient, amount)
@@ -287,8 +287,8 @@ property "PROP-030 approve preserves total supply" (amount: U256) for TokenCore 
 
     assume amount <= INITIAL_SUPPLY
 
+    call constructor(deployer)
     msg { sender: deployer }
-    call constructor()
     call approve(spender, amount)
     expect state { m_total_supply: INITIAL_SUPPLY }
     call totalSupply()
@@ -303,8 +303,8 @@ property "PROP-030 transferFrom preserves total supply" (amount: U256) for Token
 
     assume amount > 0 && amount <= INITIAL_SUPPLY
 
+    call constructor(deployer)
     msg { sender: deployer }
-    call constructor()
     call approve(spender, amount)
     msg { sender: spender }
     call transferFrom(deployer, recipient, amount)
@@ -320,8 +320,8 @@ property "PROP-030 transfer and burn do not increase supply" (amount: U256) for 
 
     assume amount > 0 && amount <= INITIAL_SUPPLY / 2
 
+    call constructor(deployer)
     msg { sender: deployer }
-    call constructor()
     call transfer(bob, amount)
     expect state { m_total_supply: INITIAL_SUPPLY }
     msg { sender: bob }
@@ -338,8 +338,8 @@ property "PROP-020 transferFrom infinite allowance not decremented" (amount: U25
 
     assume amount > 1 && amount <= INITIAL_SUPPLY
 
+    call constructor(deployer)
     msg { sender: deployer }
-    call constructor()
     call approve(spender, MAX_U256)
     msg { sender: spender }
     call transferFrom(deployer, recipient, spend)
@@ -355,11 +355,12 @@ property "INV-TCORE-020 burn supply delta and third party preservation" (amount:
     let carol: address = 0x0000000000000000000000000000000000000000000000000000000000000a04
     let burn_amt: U256 = amount / 2
 
-    assume amount > 1 && amount <= INITIAL_SUPPLY
+    // The deployer transfers `amount` twice.
+    assume amount > 1 && amount <= INITIAL_SUPPLY / 2
     assume burn_amt > 0
 
+    call constructor(deployer)
     msg { sender: deployer }
-    call constructor()
     call transfer(bob, amount)
     call transfer(carol, amount)
     call balanceOf(carol)
@@ -382,8 +383,8 @@ property "PROP-040 burn reduces caller balance and supply" (amount: U256) for To
 
     assume amount > 0 && amount <= INITIAL_SUPPLY
 
+    call constructor(deployer)
     msg { sender: deployer }
-    call constructor()
     call transfer(bob, amount)
     msg { sender: bob }
     call burn(amount)
@@ -399,8 +400,8 @@ property "PROP-041 burn revert on insufficient balance" (amount: U256) for Token
 
     assume amount > INITIAL_SUPPLY
 
+    call constructor(deployer)
     msg { sender: deployer }
-    call constructor()
     call burn(amount)
     expect throw 202
 }
@@ -409,8 +410,8 @@ property "PROP-041 burn revert on insufficient balance" (amount: U256) for Token
 property "PROP-042 burn zero succeeds" () for TokenCore {
     let deployer: address = 0x0000000000000000000000000000000000000000000000000000000000000d01
 
+    call constructor(deployer)
     msg { sender: deployer }
-    call constructor()
     call burn(0)
     expect state { m_total_supply: INITIAL_SUPPLY }
     call balanceOf(deployer)

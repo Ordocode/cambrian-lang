@@ -1,0 +1,15 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// EVA-06 / X-02: defaults are applied first; every init transform then reads the
+// pre-constructor state (Lean SSOT: `s.m_base` = default 0), so m_sum = 0 + x.
+entity Acc {
+    routes {
+        #[factory_only]
+        constructor(x: U256) => []
+        view getSum() -> U256 => [ return(m_sum) ]
+    }
+
+    m_base: U256 { in constructor(x) => 5 }
+    m_sum: U256 { in constructor(x) => m_base + x }
+}

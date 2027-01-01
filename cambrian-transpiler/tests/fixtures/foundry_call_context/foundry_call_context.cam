@@ -1,0 +1,80 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Test expressions read the actual call context: `msg::sender` is the caller
+// of the subject call, `sys::address` / `sys::balance` are the subject's.
+
+entity Box {
+    routes {
+        #[factory_only]
+        constructor(owner: address) => []
+        register() => []
+        pay(to: address) => []
+        deposit() => []
+        view seen() -> address => [ return(m_who) ]
+    }
+    m_owner: address { in constructor(owner) => owner }
+    m_who: address { in constructor(_) => 0 as address  in register() => msg::sender }
+    m_to: address { in constructor(_) => 0 as address  in pay(to) => to }
+    m_paid: U256 { in constructor(_) => 0  in deposit() => msg::value }
+    m_payer: address { in constructor(_) => 0 as address  in deposit() => msg::sender }
+}
+
+// Every `Fresh` test runs its constructor, so `setUp` deploys nothing and
+// `sys::address` is the factory's prediction until the deploy.
+entity Fresh {
+    routes {
+        #[factory_only]
+        constructor(owner: address, who: address) => []
+    }
+    m_owner: address { in constructor(owner, _) => owner }
+    m_who: address { in constructor(_, who) => who }
+}
+
+test "subject address before its constructor" for Fresh {
+    call constructor(sys::address, msg::sender)
+    expect state { m_owner: sys::address, m_who: msg::sender }
+}
+
+test "default caller is the test contract" for Box {
+    call register()
+    expect state { m_who: msg::sender }
+}
+
+test "pranked caller" for Box {
+    msg { sender: 0x00000000000000000000000000000000000000c1 }
+    call register()
+    expect state { m_who: msg::sender }
+    expect state { m_who: 0x00000000000000000000000000000000000000c1 as address }
+}
+
+test "sender as an argument" for Box {
+    msg { sender: 0x00000000000000000000000000000000000000c2 }
+    call pay(msg::sender)
+    expect state { m_to: 0x00000000000000000000000000000000000000c2 as address }
+}
+
+test "self address is the subject" for Box {
+    call pay(sys::address)
+    expect state { m_to: sys::address }
+}
+
+test "pranked caller pays" for Box {
+    msg { sender: 0x00000000000000000000000000000000000000c3, value: 5 }
+    call deposit()
+    expect state { m_paid: 5, m_payer: 0x00000000000000000000000000000000000000c3 as address }
+}
+
+test "self balance is the subject's" for Box {
+    msg { value: 7 }
+    call deposit()
+    expect state { m_paid: sys::balance }
+}
+
+
+property "any caller is recorded" (n: u64) for Box {
+    call register()
+    expect state { m_who: msg::sender }
+
+    fuzz { n in 0..10 }
+}

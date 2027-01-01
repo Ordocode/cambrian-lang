@@ -37,8 +37,9 @@ entity TokenCore {
     event Approval(indexed owner: address, indexed spender: address, value: U256);
 
     routes {
-        constructor() => [
-            emit Transfer(ZERO_ADDRESS, msg::sender, INITIAL_SUPPLY);
+        #[factory_only]
+        constructor(initial_holder: address) => [
+            emit Transfer(ZERO_ADDRESS, initial_holder, INITIAL_SUPPLY);
         ]
 
         transfer(to: address, amount: U256)
@@ -82,13 +83,13 @@ entity TokenCore {
     }
 
     m_total_supply: U256 {
-        in constructor() => INITIAL_SUPPLY
+        in constructor(_) => INITIAL_SUPPLY
         in burn(amount) => m_total_supply - amount
     }
 
     m_balances: HashMap<address, U256> {
-        in constructor() => {
-            {}.insert(msg::sender, INITIAL_SUPPLY)
+        in constructor(initial_holder) => {
+            {}.insert(initial_holder, INITIAL_SUPPLY)
         }
         in transfer(to, amount) => {
             let sender = msg::sender;

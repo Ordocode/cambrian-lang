@@ -121,6 +121,10 @@ you observed and how to reproduce it; you do not need to send a fix.
 This project is licensed under the GNU General Public License v3.0 only.
 See [LICENSE](LICENSE) for the full terms.
 
+Third-party reference contracts keep their own licenses:
+[OpenZeppelin Contracts](examples/governor/ref/LICENSE) (MIT) and
+[Uniswap V2 Core](examples/uniswap-v2/ref/LICENSE) (GPL-3.0).
+
 **Generated output.** Solidity, Lean, and other files emitted by the
 transpiler are not licensed as GPL by default. They are tagged
 `UNLICENSED` (or equivalent) so you choose the license for your contracts.

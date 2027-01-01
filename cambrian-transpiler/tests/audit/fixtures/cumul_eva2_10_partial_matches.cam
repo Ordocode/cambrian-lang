@@ -1,0 +1,42 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// PoC EVA2-10 (all subject kinds): a value `match` without a catch-all must
+// cover every case. Each route / pure fn below misses one; on EVM the missing
+// case silently yields 0. The validator must reject every one of them (V66).
+enum Tag { A, B, C }
+
+pure fn pureEnum(t: Tag) -> U256 {
+    match t { Tag::A => 1, Tag::B => 2 }
+}
+
+entity PartialMatch {
+    routes {
+        #[factory_only]
+        constructor() => []
+
+        letEnum(t: Tag) -> U256 => [
+            let r = match t { Tag::A => 1, Tag::B => 2 };
+            return(r)
+        ]
+
+        letInt(x: U256) -> U256 => [
+            let r = match x { 1 => 10, 2 => 20 };
+            return(r)
+        ]
+
+        letBool(b: bool) -> U256 => [
+            let r = match b { true => 1 };
+            return(r)
+        ]
+
+        letOption(o: Option<U256>) -> U256 => [
+            let r = match o { some(v) => v };
+            return(r)
+        ]
+
+        viaPure(t: Tag) -> U256 => [
+            return(pureEnum(t))
+        ]
+    }
+}

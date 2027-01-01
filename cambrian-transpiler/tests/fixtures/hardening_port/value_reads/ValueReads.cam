@@ -1,0 +1,122 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// What `msg::value` reads in a spec body. A `msg { value }` step fixes the value
+// when it runs; every step reads it until the next call or deploy sends it, that
+// call's expectations read what was sent, and later steps read 0. Everything
+// here holds under Forge and is proved on the Lean model (ProofsValueReads.lean).
+entity Vault {
+    routes {
+        #[factory_only] constructor() => []
+        accept pay() => []
+        accept note(seen: U256) => []
+        poke() => []
+    }
+    m_seed: U256 { in constructor() => msg::value }
+    m_total: U256 {
+        in constructor() => 0
+        in pay() => m_total + msg::value
+        in note(_) => m_total + msg::value
+    }
+    m_noted: U256 {
+        in constructor() => 0
+        in note(seen) => seen
+    }
+    m_pokes: U256 {
+        in constructor() => 0
+        in poke() => m_pokes + 1
+    }
+}
+
+test "a read before the call" for Vault {
+    msg { value: 5 }
+    let v = msg::value
+    call pay()
+    expect v == 5
+    expect m_total == msg::value
+    let after = msg::value
+    call pay()
+    expect after == 0
+    expect m_total == 5
+}
+
+test "an argument reads the value sent with it" for Vault {
+    msg { value: 5 }
+    call note(msg::value)
+    expect state { m_noted: msg::value, m_total: 5 }
+    call note(msg::value)
+    expect state { m_noted: 0, m_total: 5 }
+}
+
+test "the last step wins" for Vault {
+    msg { value: 5 }
+    msg { value: msg::value + 1 }
+    let v = msg::value
+    call pay()
+    expect v == 6
+    expect m_total == 6
+    msg { value: 2 }
+    call pay()
+    expect m_total == 8
+}
+
+test "the value is fixed when the step runs" for Vault {
+    msg { value: 3 }
+    call pay()
+    msg { value: m_total + 1 }
+    call pay()
+    expect msg::value == 4
+    expect m_total == 7
+    sys { now: 50 }
+    msg { value: sys::now }
+    sys { now: 90 }
+    call pay()
+    expect m_total == 57
+}
+
+test "a rejected value is read by its expectations only" for Vault {
+    msg { value: 5 }
+    let v = msg::value
+    call poke()
+    expect throw platform::NonPayableValue
+    let after = msg::value
+    call poke()
+    expect v == 5
+    expect after == 0
+    expect m_pokes == 1
+}
+
+test "a deploy sends the value" for Vault {
+    msg { value: 4 }
+    let v = msg::value
+    deploy vault = Vault()
+    call note(msg::value)
+    expect v == 4
+    expect m_seed == 4
+    expect m_noted == 0
+    expect m_total == 0
+}
+
+property "a precondition reads the value of its step" (amount: U256) for Vault {
+    let sent = amount
+    msg { value: sent }
+    assume msg::value > 5
+    let v = msg::value
+    assume v != 1000
+    call pay()
+    expect m_total == v
+    expect m_total > 5
+    expect m_total != 1000
+}
+
+property "a pin is read up to the first call" for Vault ctx { msg::value: * } {
+    assume msg::value > 5
+    msg { value: 2 }
+    let v = msg::value
+    assume v == 2
+    call pay()
+    let after = msg::value
+    assume after == 0
+    call pay()
+    expect m_total == 2
+}

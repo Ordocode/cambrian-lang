@@ -1,0 +1,21 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+entity DeploymentChild {
+    identity key: U256
+    routes {
+        #[factory_only]
+        constructor(seed: U256) => []
+        view value() -> U256 => [ return(m_value) ]
+    }
+    m_value: U256 { in constructor(seed) => seed }
+}
+
+entity DeploymentRoot {
+    identity key: U256
+    routes {
+        #[factory_only]
+        constructor(seed: U256) => [ deploy DeploymentChild(key, seed) ]
+        view child() -> address => [ return(DeploymentChild.address(key)) ]
+    }
+}

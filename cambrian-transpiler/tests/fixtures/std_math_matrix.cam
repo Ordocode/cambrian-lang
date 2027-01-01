@@ -43,6 +43,7 @@ entity StdMathMatrix {
         runMinmax(a: u64, b: u64) -> (u64, u64) => [ return(p_minmax(a, b)) ]
         runModpow2(x: u64, n: u64) -> u64 => [ return(std::math::modpow2(x, n)) ]
         runPow(base: u64, exp: u64) -> u64 => [ return(std::math::pow(base, exp)) ]
+        runMuldivU256(x: U256, y: U256, z: U256) -> U256 => [ return(p_muldiv_u256(x, y, z)) ]
         runMuldivU256Wide() -> U256 => [
             return(p_muldiv_u256((1 as U256) << 128, (1 as U256) << 128, (1 as U256) << 128))
         ]

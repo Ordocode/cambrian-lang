@@ -6,11 +6,11 @@
 
 pub mod deceq;
 pub mod emitter;
+pub mod error;
 pub mod hashmap;
 pub mod iter;
 pub mod map_analysis;
 pub mod pure;
 pub mod route_local;
 pub mod state;
-pub mod stmt;
 pub mod types;

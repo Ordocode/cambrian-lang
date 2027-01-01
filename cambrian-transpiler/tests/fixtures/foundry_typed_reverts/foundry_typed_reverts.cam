@@ -1,0 +1,101 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+error TooLow(min: u64, got: u64);
+
+enum Kind { Small, Large }
+
+entity Peer {
+    error Refused(who: address, note: bytes32);
+
+    routes {
+        #[factory_only] constructor() => []
+        poke(note: bytes32) where false : throw Refused(msg::sender, note) => []
+    }
+}
+
+entity Gate {
+    error TooMany(limit: u64, got: u64);
+
+    routes {
+        #[factory_only] constructor(v: u64) where v < 100 : throw TooMany(100, v) => []
+        get() -> u64 => [ return(m_v) ]
+    }
+
+    m_v: u64 { in constructor(v) => v }
+}
+
+entity Box {
+    error TooBig(limit: u64, got: u64);
+    error WrongKind(kind: Kind);
+
+    routes {
+        #[factory_only] constructor() => []
+        bump(v: u64) where v <= 10 : throw TooBig(10, v) => []
+        low(v: u64) where v >= 2 : throw TooLow(2, v) => []
+        add(v: u8) => []
+        div(v: U256) => []
+        pick(k: Kind) where false : throw WrongKind(k) => []
+    }
+
+    m_small: u8 { in add(v) => m_small + v }
+    m_q: U256 { in div(v) => 100 / v }
+}
+
+test "an entity error carries its arguments" for Box {
+    call bump(11)
+    expect throw TooBig(10, 11)
+}
+
+test "a program error carries its arguments" for Box {
+    call low(1)
+    expect throw TooLow(2, 1)
+}
+
+test "an enum argument" for Box {
+    call pick(Kind::Large)
+    expect throw WrongKind(Kind::Large)
+}
+
+test "overflow is panic 0x11" for Box {
+    call add(200)
+    call add(100)
+    expect panic 0x11
+}
+
+test "division by zero is panic 0x12" for Box {
+    call div(0)
+    expect panic 0x12
+}
+
+test "a peer error with an address and bytes32" for Box {
+    deploy p = Peer()
+    call p.poke(0x0000000000000000000000000000000000000000000000000000000000000007)
+    expect throw Refused(msg::sender, 0x0000000000000000000000000000000000000000000000000000000000000007)
+}
+
+test "a deploy carries the constructor's error" for Box {
+    deploy g = Gate(300)
+    expect throw TooMany(100, 300)
+}
+
+test "an init call carries the constructor's error" for Gate {
+    call constructor(300)
+    expect throw TooMany(100, 300)
+}
+
+// A succeeding init keeps `setUp` from deploying a default `Gate`, whose CREATE2
+// slot the failing init would otherwise hit first.
+test "an init call within the limit" for Gate {
+    call constructor(7)
+    call get()
+    expect return 7
+}
+
+property "too big" (v: u64) for Box {
+    assume v > 10
+    call bump(v)
+    expect throw TooBig(10, v)
+
+    fuzz "wide" { v in 11..1000 }
+}

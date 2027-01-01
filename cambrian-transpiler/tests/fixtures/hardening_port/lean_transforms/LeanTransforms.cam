@@ -1,0 +1,45 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Transforms whose Lean definitions can fail, and a fresh inner map.
+record Leg { sender: address, amount: U256 }
+
+entity Settlement {
+    routes {
+        #[factory_only] constructor() => []
+        add(batch: u64, leg: Leg) => []
+        settle(batch: u64) => []
+        move(src: address, to: address, amount: U256) => []
+    }
+    m_legs: HashMap<u64, Vec<Leg>> {
+        in constructor() => {}
+        in add(batch, leg) => m_legs.insert(batch, array(leg))
+    }
+    // A local `Vec` read by index: the definition can fail.
+    m_first: U256 {
+        in constructor() => 0
+        in settle(batch) => {
+            let legs = m_legs[batch];
+            let l = legs.len();
+            if l > 0 { legs[0].amount } else { 0 }
+        }
+    }
+    // A failing operation in one branch of a map transform.
+    m_balances: HashMap<address, U256> {
+        in constructor() => {}
+        in move(src, to, amount) => {
+            let holder = src;
+            if to == holder {
+                m_balances.update(holder, m_balances[holder] - amount + amount)
+            } else {
+                m_balances
+                    .update(holder, m_balances[holder] - amount)
+                    .update(to, m_balances[to] + amount)
+            }
+        }
+    }
+    // A fresh inner map written whole.
+    m_nested: HashMap<U256, HashMap<U256, U256>> {
+        in constructor() => {}.insert(1, {}.insert(2, 42))
+    }
+}

@@ -10,6 +10,9 @@
 //!   cargo test -p cambrian-transpiler --test test_audit_iter_matrix -- --nocapture
 //!   CAMBRIAN_TEST_LEAN_BUILD=1 cargo test -p cambrian-transpiler --test test_audit_iter_matrix -- --nocapture
 
+#[path = "harness/tools.rs"]
+mod tools;
+use tools::{has_forge, has_lake};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -50,22 +53,6 @@ fn unique_out_dir(tag: &str) -> PathBuf {
         std::process::id(),
         n
     ))
-}
-
-fn has_forge() -> bool {
-    Command::new("forge")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
-
-fn has_lake() -> bool {
-    Command::new("lake")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
 }
 
 fn lean_build_enabled() -> bool {
@@ -114,6 +101,16 @@ fn run_forge(
     match_test: &str,
     tag: &str,
 ) -> (bool, String) {
+    run_forge_with(yaml_rel, forge_file, match_test, tag, &[])
+}
+
+fn run_forge_with(
+    yaml_rel: &Path,
+    forge_file: &str,
+    match_test: &str,
+    tag: &str,
+    forge_args: &[&str],
+) -> (bool, String) {
     let out_dir = unique_out_dir(tag);
     let _ = std::fs::remove_dir_all(&out_dir);
     std::fs::create_dir_all(&out_dir).expect("out dir");
@@ -137,7 +134,9 @@ fn run_forge(
     std::fs::copy(&src, test_dir.join(forge_file)).expect("copy forge test");
     ensure_forge_std(&out_dir);
     let forge = Command::new("forge")
-        .args(["test", "--match-test", match_test, "-vv", "--root"])
+        .args(["test", "--match-test", match_test, "-vv"])
+        .args(forge_args)
+        .arg("--root")
         .arg(&out_dir)
         .output()
         .expect("forge test");
@@ -285,6 +284,244 @@ fn pw3_s015_o007_fold_trunc_forge_oracle() {
         ok,
         "PW3-O-007 forge baseline: per-step u64 fold exec oracle:\n{log}"
     );
+}
+
+#[test]
+fn p3c_evm_forge_reversed_ranges_are_empty() {
+    if !has_forge() {
+        eprintln!("skip P3c reversed ranges forge (no forge on PATH)");
+        return;
+    }
+    let (ok, log) = run_forge(
+        &yaml("reversed_ranges_evm.yaml"),
+        "P3ReversedRanges.t.sol",
+        "test_P3c_",
+        "P3c-ranges",
+    );
+    assert!(ok, "P3c EVM: reversed ranges traverse zero times (C31):\n{log}");
+}
+
+#[test]
+fn p3d_evm_forge_evaluation_order_in_both_pipelines() {
+    if !has_forge() {
+        eprintln!("skip P3d evaluation order forge (no forge on PATH)");
+        return;
+    }
+    let yaml = audit_root().join("fixtures/pw3_eval/evaluation_order_evm.yaml");
+    for (tag, args) in [("P3d-order", &[][..]), ("P3d-order-ir", &["--via-ir"][..])] {
+        let (ok, log) = run_forge_with(&yaml, "P3EvaluationOrder.t.sol", "test_P3d_", tag, args);
+        assert!(ok, "P3d EVM ({tag}): evaluation order (C1):\n{log}");
+    }
+}
+
+#[test]
+fn c1_evm_forge_evaluation_order_in_routes() {
+    if !has_forge() {
+        eprintln!("skip C1 route evaluation order forge (no forge on PATH)");
+        return;
+    }
+    let yaml = audit_root().join("fixtures/pw3_eval/evaluation_order_routes_evm.yaml");
+    let (ok, log) = run_forge(&yaml, "P11bEvaluationOrderRoutes.t.sol", "test_C1_", "C1-routes");
+    assert!(ok, "C1 EVM: evaluation order in routes:\n{log}");
+}
+
+#[test]
+fn c1_lean_oracle_evaluation_order_in_routes() {
+    let exec = LeanExec {
+        eval_lean: include_str!("audit/fixtures/pw3_eval/evaluation_order_routes_oracle.lean"),
+        expected: "C1 order decided",
+    };
+    let yaml = audit_root().join("fixtures/pw3_eval/evaluation_order_routes_lean.yaml");
+    let (ok, detail) = eval_lean(&yaml, &exec, "C1-routes-lean");
+    assert!(ok, "C1 Lean: evaluation order in routes:\n{detail}");
+}
+
+#[test]
+fn numeric_residuals_evm_forge() {
+    if !has_forge() {
+        eprintln!("skip numeric residuals forge (no forge on PATH)");
+        return;
+    }
+    let yaml = audit_root().join("fixtures/pw3_eval/numeric_residuals_evm.yaml");
+    let (ok, log) = run_forge(&yaml, "P11bNumericResiduals.t.sol", "test_N_", "numeric-residuals");
+    assert!(ok, "numeric residuals on EVM:\n{log}");
+}
+
+#[test]
+fn numeric_residuals_lean_oracles() {
+    let cases = [
+        ("numeric_residuals_lean.yaml", include_str!("audit/fixtures/pw3_eval/numeric_residuals_oracle.lean"), "numeric residuals decided"),
+        ("numeric_residuals_wrap.yaml", include_str!("audit/fixtures/pw3_eval/numeric_residuals_wrap_oracle.lean"), "numeric residuals wrap decided"),
+        ("numeric_residuals_nat.yaml", include_str!("audit/fixtures/pw3_eval/numeric_residuals_nat_oracle.lean"), "numeric residuals nat decided"),
+    ];
+    for (yaml, oracle, expected) in cases {
+        let exec = LeanExec { eval_lean: oracle, expected };
+        let (ok, detail) = eval_lean(&audit_root().join("fixtures/pw3_eval").join(yaml), &exec, yaml);
+        assert!(ok, "{yaml}:\n{detail}");
+    }
+}
+
+#[test]
+fn iteration_residuals_evm_forge() {
+    if !has_forge() {
+        eprintln!("skip iteration residuals forge (no forge on PATH)");
+        return;
+    }
+    let yaml = audit_root().join("fixtures/pw3_eval/iteration_residuals_evm.yaml");
+    let (ok, log) = run_forge(&yaml, "P11bIterationResiduals.t.sol", "test_I_", "iteration-residuals");
+    assert!(ok, "iteration residuals on EVM:\n{log}");
+}
+
+#[test]
+fn iteration_residuals_lean_oracle() {
+    let exec = LeanExec {
+        eval_lean: include_str!("audit/fixtures/pw3_eval/iteration_residuals_oracle.lean"),
+        expected: "iteration residuals decided",
+    };
+    let yaml = audit_root().join("fixtures/pw3_eval/iteration_residuals_lean.yaml");
+    let (ok, detail) = eval_lean(&yaml, &exec, "iteration_residuals_lean.yaml");
+    assert!(ok, "iteration residuals on Lean:\n{detail}");
+}
+
+#[test]
+fn route_residuals_evm_forge() {
+    if !has_forge() {
+        eprintln!("skip route residuals forge (no forge on PATH)");
+        return;
+    }
+    let yaml = audit_root().join("fixtures/pw3_eval/route_residuals_evm.yaml");
+    let (ok, log) = run_forge(&yaml, "P11bRouteResiduals.t.sol", "test_R_", "route-residuals");
+    assert!(ok, "route residuals on EVM:\n{log}");
+}
+
+#[test]
+fn route_residuals_lean_oracle() {
+    let exec = LeanExec {
+        eval_lean: include_str!("audit/fixtures/pw3_eval/route_residuals_oracle.lean"),
+        expected: "route residuals decided",
+    };
+    let yaml = audit_root().join("fixtures/pw3_eval/route_residuals_lean.yaml");
+    let (ok, detail) = eval_lean(&yaml, &exec, "route_residuals_lean.yaml");
+    assert!(ok, "route residuals on Lean:\n{detail}");
+}
+
+#[test]
+fn route_forms_evm_forge() {
+    if !has_forge() {
+        eprintln!("skip route forms forge (no forge on PATH)");
+        return;
+    }
+    let yaml = audit_root().join("fixtures/pw3_eval/route_forms_evm.yaml");
+    let (ok, log) = run_forge(&yaml, "P11bRouteForms.t.sol", "test_RF_", "route-forms");
+    assert!(ok, "route forms on EVM:\n{log}");
+}
+
+#[test]
+fn route_forms_lean_oracle() {
+    let exec = LeanExec {
+        eval_lean: include_str!("audit/fixtures/pw3_eval/route_forms_oracle.lean"),
+        expected: "route forms decided",
+    };
+    let yaml = audit_root().join("fixtures/pw3_eval/route_forms_lean.yaml");
+    let (ok, detail) = eval_lean(&yaml, &exec, "route_forms_lean.yaml");
+    assert!(ok, "route forms on Lean:\n{detail}");
+}
+
+#[test]
+fn record_default_evm_forge() {
+    if !has_forge() {
+        eprintln!("skip record default forge (no forge on PATH)");
+        return;
+    }
+    let yaml = audit_root().join("fixtures/pw3_eval/record_default_evm.yaml");
+    let (ok, log) = run_forge(&yaml, "P11bRecordDefault.t.sol", "test_RD_", "record-default");
+    assert!(ok, "record default on EVM:\n{log}");
+}
+
+#[test]
+fn record_default_lean_oracle() {
+    let exec = LeanExec {
+        eval_lean: include_str!("audit/fixtures/pw3_eval/record_default_oracle.lean"),
+        expected: "record default decided",
+    };
+    let yaml = audit_root().join("fixtures/pw3_eval/record_default_lean.yaml");
+    let (ok, detail) = eval_lean(&yaml, &exec, "record_default_lean.yaml");
+    assert!(ok, "record default on Lean:\n{detail}");
+}
+
+#[test]
+fn tuple_destructure_evm_forge() {
+    if !has_forge() {
+        eprintln!("skip tuple destructure forge (no forge on PATH)");
+        return;
+    }
+    let yaml = audit_root().join("fixtures/pw3_eval/tuple_destructure_evm.yaml");
+    let (ok, log) = run_forge(&yaml, "P11bTupleDestructure.t.sol", "test_TD_", "tuple-destructure");
+    assert!(ok, "tuple destructure on EVM:\n{log}");
+}
+
+#[test]
+fn tuple_destructure_lean_oracle() {
+    let exec = LeanExec {
+        eval_lean: include_str!("audit/fixtures/pw3_eval/tuple_destructure_oracle.lean"),
+        expected: "tuple destructure decided",
+    };
+    let yaml = audit_root().join("fixtures/pw3_eval/tuple_destructure_lean.yaml");
+    let (ok, detail) = eval_lean(&yaml, &exec, "tuple_destructure_lean.yaml");
+    assert!(ok, "tuple destructure on Lean:\n{detail}");
+}
+
+#[test]
+fn address_cast_evm_forge() {
+    if !has_forge() {
+        eprintln!("skip address cast forge (no forge on PATH)");
+        return;
+    }
+    let yaml = audit_root().join("fixtures/pw3_eval/address_cast_evm.yaml");
+    let (ok, log) = run_forge(&yaml, "P11bAddressCast.t.sol", "test_AC_", "address-cast");
+    assert!(ok, "address cast on EVM:\n{log}");
+}
+
+#[test]
+fn address_cast_lean_oracle() {
+    let exec = LeanExec {
+        eval_lean: include_str!("audit/fixtures/pw3_eval/address_cast_oracle.lean"),
+        expected: "address cast decided",
+    };
+    let yaml = audit_root().join("fixtures/pw3_eval/address_cast_lean.yaml");
+    let (ok, detail) = eval_lean(&yaml, &exec, "address_cast_lean.yaml");
+    assert!(ok, "address cast on Lean:\n{detail}");
+}
+
+#[test]
+fn format_residuals_evm_forge() {
+    if !has_forge() {
+        eprintln!("skip format residuals forge (no forge on PATH)");
+        return;
+    }
+    let yaml = audit_root().join("fixtures/pw3_eval/format_residuals_evm.yaml");
+    let (ok, log) = run_forge(&yaml, "P11bFormatResiduals.t.sol", "test_F_", "format-residuals");
+    assert!(ok, "format residuals on EVM:\n{log}");
+}
+
+#[test]
+fn format_residuals_lean_oracles() {
+    for (oracle, expected, yaml) in [
+        (
+            include_str!("audit/fixtures/pw3_eval/format_residuals_oracle.lean"),
+            "format residuals decided",
+            "format_residuals_lean.yaml",
+        ),
+        (
+            include_str!("audit/fixtures/pw3_eval/format_residuals_oracle_nat.lean"),
+            "format residuals decided under nat",
+            "format_residuals_lean_nat.yaml",
+        ),
+    ] {
+        let exec = LeanExec { eval_lean: oracle, expected };
+        let (ok, detail) = eval_lean(&audit_root().join("fixtures/pw3_eval").join(yaml), &exec, yaml);
+        assert!(ok, "format residuals on Lean ({yaml}):\n{detail}");
+    }
 }
 
 #[test]

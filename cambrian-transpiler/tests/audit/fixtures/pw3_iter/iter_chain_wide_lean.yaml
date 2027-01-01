@@ -6,3 +6,6 @@ target: lean
 output_dir: build/
 sources:
   - iter_chain_wide.cam
+lean:
+  # The Lean checks are written against BitVec emission; `nat` is the default numerics.
+  numerics: overflow-wrap

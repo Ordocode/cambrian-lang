@@ -1,0 +1,16 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// PoC EVA-01: private route must not be externally callable (currently public _name).
+entity Vault {
+    routes {
+        #[factory_only]
+        constructor() => []
+        private credit(amount: U256) => []
+    }
+
+    m_balance: U256 {
+        in constructor() => 0
+        in credit(amount) => m_balance + amount
+    }
+}

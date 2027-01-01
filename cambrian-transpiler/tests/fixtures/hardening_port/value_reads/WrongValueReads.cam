@@ -1,0 +1,63 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// The opposite claims: each fails under Forge and is refuted on the Lean model
+// (ProofsWrong.lean).
+entity Vault {
+    routes {
+        #[factory_only] constructor() => []
+        accept pay() => []
+        accept note(seen: U256) => []
+        poke() => []
+    }
+    m_seed: U256 { in constructor() => msg::value }
+    m_total: U256 {
+        in constructor() => 0
+        in pay() => m_total + msg::value
+        in note(_) => m_total + msg::value
+    }
+    m_noted: U256 {
+        in constructor() => 0
+        in note(seen) => seen
+    }
+    m_pokes: U256 {
+        in constructor() => 0
+        in poke() => m_pokes + 1
+    }
+}
+
+test "a pending value reads as zero" for Vault {
+    msg { value: 5 }
+    let v = msg::value
+    call pay()
+    expect v == 0
+}
+
+test "an argument misses the value" for Vault {
+    msg { value: 5 }
+    call note(msg::value)
+    expect m_noted == 0
+}
+
+test "the value stays after its call" for Vault {
+    msg { value: 5 }
+    call pay()
+    let after = msg::value
+    call pay()
+    expect after == 5
+}
+
+test "the value follows the state" for Vault {
+    msg { value: 3 }
+    call pay()
+    msg { value: m_total }
+    call pay()
+    expect msg::value == 6
+}
+
+property "a precondition on the value is vacuous" (amount: U256) for Vault {
+    msg { value: amount }
+    assume msg::value > 5
+    call pay()
+    expect m_total == 0
+}

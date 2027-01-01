@@ -1,0 +1,24 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// P11b-6f (owner decision 3b): an `expect` predicate and a `let` value host
+// the evaluation-order temporaries their value needs; two fallible calls under
+// one operator print as statements before the assertion.
+pure fn dec(x: u64) -> u64 { x - 1 }
+entity C {
+    routes {
+        #[factory_only] constructor() => []
+        get(v: u64) -> u64 => [ return(v) ]
+    }
+    m: u64 { in constructor() => 0 }
+}
+test "pred" for C {
+    call get(4)
+    expect result + 2 == dec(4) + dec(4)
+}
+test "let" for C {
+    let z: u64 = dec(4) + dec(4)
+    call get(z)
+    expect return 6
+    expect z == dec(7)
+}

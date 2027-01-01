@@ -1,0 +1,14 @@
+# Copyright (C) 2025-2026 The Cambrian Authors
+# SPDX-License-Identifier: GPL-3.0-only
+
+# LG-013 / LG-014 — EVM / Foundry leg (foreign entity const in catalog property).
+name: smafd-lg013-lg014-evm
+target: evm
+deterministic_addresses: true
+output_dir: build-evm/
+fuzz:
+  max_local_rejects: 65536
+sources:
+  - cambrian-contracts/Token.cam
+  - cambrian-contracts/Spender.cam
+  - docs/cambrian-spec/Spender.properties.cam

@@ -3,7 +3,7 @@
 
 //! Session C — CAM-H-01 closure matrix (canonical catalog, no parity clones).
 //!
-//! Rows C2/C3/C4: evidence via `smafd_canonical` 38/38 + `test_sd02_fuzz_u256_max_bounds`.
+//! Rows C2/C3/C4: evidence via `smafd_canonical` 40/40 + `test_sd02_fuzz_u256_max_bounds`.
 //! Rows C1/C5: pinned here.
 
 use std::path::PathBuf;

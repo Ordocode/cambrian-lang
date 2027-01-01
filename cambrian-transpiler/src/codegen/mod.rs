@@ -18,16 +18,13 @@ pub mod ackinacki;
 pub mod solidity;
 /// Compatibility re-export cluster (legacy `codegen::evm` paths).
 pub mod evm {
-    pub use super::solidity::evm::{gen_evm_solidity, gen_evm_solidity_opts};
-    pub use super::solidity::evm::EvmActionEmitter;
+    pub use super::solidity::evm::{gen_evm_solidity, gen_evm_solidity_opts, gen_evm_solidity_project};
     
     
 }
 pub(crate) mod evm_harness_factory;
 pub mod evm_test_codegen;
-#[cfg(feature = "revm")]
-pub mod evm_revm_test_codegen;
-#[cfg(feature = "revm")]
+#[cfg(feature = "rust-targets")]
 pub mod cargo_fuzz_codegen;
 pub mod storage_layout;
 pub mod test_backend;
@@ -35,10 +32,6 @@ pub(crate) mod invariant_harness;
 #[cfg(feature = "rust-targets")]
 pub mod test_codegen;
 pub mod lean;
-pub(crate) mod invariant_predicate_types;
-pub(crate) mod predicate_expr;
-#[cfg(feature = "revm")]
-pub(crate) mod predicate_expr_revm;
 #[cfg(feature = "rust-targets")]
 mod rust_backends;
 
@@ -52,7 +45,7 @@ pub use rust_backends::{
     AckiNackiBackend, RustBackend, generate, generate_mapped, generate_mapped_primary,
     generate_per_entity, generate_per_entity_mapped,
 };
-pub use solidity::{gen_evm_solidity, gen_evm_solidity_opts};
+pub use solidity::{gen_evm_solidity, gen_evm_solidity_opts, gen_evm_solidity_project};
 pub use solidity::{find_unlowered_values, unlowered_value_report, UnloweredValue};
 pub use lean::LeanBackend;
 #[cfg(feature = "rust-targets")]
@@ -63,6 +56,7 @@ pub use types::{
     is_complex_rust_type, cambrian_function_id,
 };
 
+use crate::ast::ExprKind;
 use crate::ast::*;
 use crate::project::Project;
 #[cfg(feature = "rust-targets")]
@@ -78,6 +72,8 @@ pub struct CodegenCtx {
     pub alias_map: HashMap<String, Type>,
     pub entity_routes: HashMap<String, HashMap<String, Vec<Type>>>,
     pub entity_init_routes: HashMap<String, String>,
+    /// Program-scope event parameter types, resolved against program-scope aliases.
+    pub program_events: HashMap<String, Vec<Type>>,
 }
 
 impl CodegenCtx {
@@ -99,10 +95,23 @@ impl CodegenCtx {
             }
             entity_routes.insert(entity.name.clone(), routes);
         }
+        let program_events = program
+            .events
+            .iter()
+            .map(|e| {
+                let tys = e
+                    .params
+                    .iter()
+                    .map(|p| types::resolve_type_with_aliases(&p.ty, &program.type_aliases))
+                    .collect();
+                (e.name.clone(), tys)
+            })
+            .collect();
         CodegenCtx {
             alias_map: HashMap::new(),
             entity_routes,
             entity_init_routes,
+            program_events,
         }
     }
 
@@ -155,7 +164,11 @@ pub struct EvmSolidityBackend {
 
 impl OutputBackend for EvmSolidityBackend {
     fn gen_program(&self, program: &Program) -> String {
-        evm::gen_evm_solidity(program, self.deterministic_addresses)
+        let code = evm::gen_evm_solidity(program, self.deterministic_addresses);
+        match program.entities.first() {
+            Some(e) => solidity::core::types::import_self(code, &format!("{}.sol", e.name)),
+            None => code,
+        }
     }
 
     fn file_extension(&self) -> &str {
@@ -194,12 +207,14 @@ impl OutputBackend for EvmSolidityBackend {
         let mut all_files = Vec::new();
 
         let allow_ctor_payable = proj.config.resolved_evm().allow_constructor_payable();
-        let code = evm::gen_evm_solidity_opts(&proj.merged, det, allow_ctor_payable);
+        let upgrades = proj.config.resolved_evm().upgrade_plan();
+        let code = evm::gen_evm_solidity_project(&proj.merged, det, allow_ctor_payable, &upgrades);
         // Use a `_project.sol` suffix rather than the bare project name
         // to avoid case-insensitive collisions on macOS/Windows when an
         // entity is named the same as the project (e.g. project `governor`
         // and entity `Governor` would otherwise both want `src/governor.sol`).
         let project_file = format!("_{}_project.sol", proj.name());
+        let code = solidity::core::types::import_self(code, &project_file);
         all_files.push((format!("src/{}", project_file), code));
 
         // Test files import per-entity (`../src/<Entity>.sol`), so emit
@@ -213,18 +228,23 @@ impl OutputBackend for EvmSolidityBackend {
             all_files.push((format!("src/{}.sol", entity.name), stub));
         }
 
-        let test_files = evm_test_codegen::generate_evm_tests_for_project(
+        let test_files = evm_test_codegen::generate_evm_tests_for_upgrades(
             &proj.merged,
             det,
             &inv_cfg,
             Some(proj.name().as_str()),
             false,
+            &upgrades,
+            allow_ctor_payable,
         );
         all_files.extend(test_files);
 
-        if !proj.merged.tests.is_empty()
+        // Every project gets a `foundry.toml`, so its `deploy` profile exists
+        // even when there is nothing to test; `setup.sh` (forge-std) only
+        // comes with tests.
+        let has_tests = !proj.merged.tests.is_empty()
             || !proj.merged.fuzz_tests.is_empty()
-            || !proj.merged.invariants.is_empty()
+            || !proj.merged.invariants.is_empty();
         {
             let foundry_config = proj.config.foundry.as_ref();
             // Align `[profile.default.invariant].fail_on_revert` with
@@ -244,14 +264,9 @@ impl OutputBackend for EvmSolidityBackend {
                     Some(&effective_inv),
                 ),
             ));
-            all_files.push(("setup.sh".to_string(), evm_test_codegen::generate_setup_sh()));
-        }
-
-        #[cfg(feature = "revm")]
-        {
-            all_files.extend(evm_revm_test_codegen::maybe_generate_revm_tests(
-                proj, det, &fuzz_cfg, &inv_cfg,
-            ));
+            if has_tests {
+                all_files.push(("setup.sh".to_string(), evm_test_codegen::generate_setup_sh()));
+            }
         }
 
         all_files
@@ -361,7 +376,6 @@ pub fn precommit_snapshots(
     committed: &std::collections::HashSet<String>,
     actions: &[RouteAction],
 ) -> Vec<PrecommitSnapshot> {
-    use solidity::evm::route::{action_leaves_contract, committed_reads_in, map_action_exprs};
     let outbound: std::cell::RefCell<Vec<Expr>> = std::cell::RefCell::new(Vec::new());
     for action in actions {
         map_action_exprs(action, &|owner, e| {
@@ -375,12 +389,12 @@ pub fn precommit_snapshots(
         .into_iter()
         .enumerate()
         .map(|(i, read)| {
-            let member = match &read {
-                Expr::Index(base, _) => match base.as_ref() {
-                    Expr::Ident(n) => n.clone(),
+            let member = match &read.kind {
+                ExprKind::Index(base, _) => match &base.as_ref().kind {
+                    ExprKind::Ident(n) => n.clone(),
                     _ => unreachable!("only ident-based indexes are recorded"),
                 },
-                Expr::Ident(n) => n.clone(),
+                ExprKind::Ident(n) => n.clone(),
                 _ => unreachable!("only idents and indexes are recorded"),
             };
             PrecommitSnapshot {
@@ -400,7 +414,6 @@ pub fn rewrite_actions_precommit(
     snapshots: &[PrecommitSnapshot],
 ) -> Vec<RouteAction> {
     use solidity::core::types::subst_expr_where;
-    use solidity::evm::route::{action_leaves_contract, map_action_exprs};
     if snapshots.is_empty() {
         return actions.to_vec();
     }
@@ -415,11 +428,204 @@ pub fn rewrite_actions_precommit(
                     snapshots
                         .iter()
                         .find(|s| &s.read == inner)
-                        .map(|s| Expr::Ident(s.local.clone()))
+                        .map(|s| Expr::new(ExprKind::Ident(s.local.clone())))
                 })
             })
         })
         .collect()
+}
+
+/// Apply `f` to every expression an action holds, rebuilding the action.
+/// Recurses into the nested action lists (`if`, `for`, `rescue`).
+///
+/// `f` receives the owning action alongside the expression so a caller
+/// can scope its rewrite to particular kinds of action.
+fn map_action_exprs(
+    action: &RouteAction,
+    f: &dyn Fn(&RouteAction, &Expr) -> Expr,
+) -> RouteAction {
+    let m = |e: &Expr| f(action, e);
+    let ms = |es: &Vec<Expr>| es.iter().map(|e| f(action, e)).collect::<Vec<_>>();
+    let mas = |as_: &Vec<RouteAction>| {
+        as_.iter()
+            .map(|a| map_action_exprs(a, f))
+            .collect::<Vec<_>>()
+    };
+    match action {
+        RouteAction::Send {
+            message,
+            args,
+            dest,
+            send_options,
+        } => RouteAction::Send {
+            message: message.clone(),
+            args: ms(args),
+            dest: m(dest),
+            send_options: send_options.as_ref().map(&m),
+        },
+        RouteAction::Conditional {
+            condition,
+            then_actions,
+            else_actions,
+        } => RouteAction::Conditional {
+            condition: m(condition),
+            then_actions: mas(then_actions),
+            else_actions: mas(else_actions),
+        },
+        RouteAction::Return { values } => RouteAction::Return { values: ms(values) },
+        RouteAction::Let { pattern, value } => RouteAction::Let {
+            pattern: pattern.clone(),
+            value: m(value),
+        },
+        RouteAction::Effect {
+            namespace,
+            name,
+            args,
+        } => RouteAction::Effect {
+            namespace: namespace.clone(),
+            name: name.clone(),
+            args: ms(args),
+        },
+        RouteAction::Deploy {
+            entity,
+            send_options,
+            constructor_args,
+        } => RouteAction::Deploy {
+            entity: entity.clone(),
+            send_options: send_options.as_ref().map(&m),
+            constructor_args: ms(constructor_args),
+        },
+        RouteAction::Rescue { tag, action } => RouteAction::Rescue {
+            tag: tag.clone(),
+            action: Box::new(map_action_exprs(action, f)),
+        },
+        RouteAction::OnRevert { action, throw } => RouteAction::OnRevert {
+            action: Box::new(map_action_exprs(action, f)),
+            throw: Box::new(map_action_exprs(throw, f)),
+        },
+        RouteAction::Throw { error_code } => RouteAction::Throw {
+            error_code: *error_code,
+        },
+        RouteAction::ThrowCustom { name, args } => RouteAction::ThrowCustom {
+            name: name.clone(),
+            args: ms(args),
+        },
+        RouteAction::Emit { event_name, args } => RouteAction::Emit {
+            event_name: event_name.clone(),
+            args: ms(args),
+        },
+        RouteAction::CallRoute { name, args } => RouteAction::CallRoute {
+            name: name.clone(),
+            args: ms(args),
+        },
+        RouteAction::VarCall {
+            name,
+            message,
+            args,
+            dest,
+            send_options,
+        } => RouteAction::VarCall {
+            name: name.clone(),
+            message: message.clone(),
+            args: ms(args),
+            dest: m(dest),
+            send_options: send_options.as_ref().map(&m),
+        },
+        RouteAction::UpdateCode {
+            update_args,
+            callback_route,
+            callback_args,
+        } => RouteAction::UpdateCode {
+            update_args: ms(update_args),
+            callback_route: callback_route.clone(),
+            callback_args: ms(callback_args),
+        },
+        RouteAction::For {
+            pattern,
+            iter,
+            body,
+        } => RouteAction::For {
+            pattern: pattern.clone(),
+            iter: m(iter),
+            body: mas(body),
+        },
+    }
+}
+
+/// Does this action leave the contract?
+///
+/// Only outbound actions get their member reads snapshotted. The
+/// distinction matters: `return(m_result)` is the route's *output* and
+/// has always reported the value the route just committed — a route
+/// that computes a member and hands it back would otherwise return the
+/// pre-call value. Emitted events read the same way. What genuinely
+/// needs the pre-commit view is the argument to a call the contract
+/// makes to someone else, because on EVM those are ordered after the
+/// storage writes to keep checks-effects-interactions.
+fn action_leaves_contract(action: &RouteAction) -> bool {
+    matches!(
+        action,
+        RouteAction::Send { .. }
+            | RouteAction::VarCall { .. }
+            | RouteAction::Deploy { .. }
+            | RouteAction::Effect { .. }
+            | RouteAction::CallRoute { .. }
+            | RouteAction::UpdateCode { .. }
+    )
+}
+
+/// Reads of `committed` members anywhere in `exprs`.
+///
+/// A scalar is captured whole; a mapping only where it is indexed
+/// (`m_balances[k]`) — the mapping itself is not a value on EVM.
+fn committed_reads_in(
+    entity: &Entity,
+    committed: &std::collections::HashSet<String>,
+    exprs: &[Expr],
+) -> Vec<Expr> {
+    let found: std::cell::RefCell<Vec<Expr>> = std::cell::RefCell::new(Vec::new());
+    let note = |e: &Expr| {
+        let mut f = found.borrow_mut();
+        if !f.contains(e) {
+            f.push(e.clone());
+        }
+    };
+
+    let is_committed_member = |name: &str| -> Option<&Member> {
+        if !committed.contains(name) {
+            return None;
+        }
+        entity.members.iter().find(|m| m.name == name)
+    };
+
+    for e in exprs {
+        // `subst_expr_where` short-circuits on a match, so this pass only
+        // records and never rewrites, keeping the walk going.
+        solidity::core::types::subst_expr_where(e, &|inner| {
+            match &inner.kind {
+                ExprKind::Index(base, _) => {
+                    if let ExprKind::Ident(name) = &base.as_ref().kind {
+                        if let Some(member) = is_committed_member(name) {
+                            if solidity::core::types::is_mapping_type(&member.ty) {
+                                note(inner);
+                            }
+                        }
+                    }
+                }
+                ExprKind::Ident(name) => {
+                    if let Some(member) = is_committed_member(name) {
+                        if !solidity::core::types::is_mapping_type(&member.ty) && !solidity::core::types::is_vec_type(&member.ty) {
+                            note(inner);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            None
+        });
+    }
+
+    found.into_inner()
 }
 
 /// Reorder a list of resolved transforms according to temporal dependency
@@ -474,6 +680,9 @@ pub fn dispatch_action(
                 .collect();
             emitter.format_conditional(condition, &then_code, &else_code, entity, route, indent)
         }
+        RouteAction::OnRevert { .. } => panic!(
+            "`on revert` reached a legacy route printer: validation (E27) admits it only on the EVM domain in checker-owned routes"
+        ),
         RouteAction::Rescue { tag, action: inner } => {
             let inner_indent = format!("{}    ", indent);
             let inner_code = dispatch_action(emitter, inner, entity, route, program, &inner_indent);

@@ -1,0 +1,70 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// `expect effects` on Foundry is the exact list of the call's direct
+// outgoing calls: sends, captures and factory deploys, in order.
+
+entity Child {
+    routes {
+        #[factory_only]
+        constructor(v: u64) => []
+    }
+    identity m_id: u64
+    m_v: u64 { in constructor(v) => v }
+}
+
+entity Peer {
+    routes {
+        #[factory_only]
+        constructor() => []
+        hit(n: u64) => []
+    }
+    m_hits: u64 { in constructor() => 0  in hit(n) => m_hits + n }
+}
+
+entity Parent {
+    routes {
+        #[factory_only]
+        constructor() => []
+        spawn(id: u64) => [ deploy Child(id, 7) ]
+        poke(n: u64) => [ hit(n) ~> Peer.address() ]
+        both(n: u64, to: address) => [ hit(n) ~> Peer.address()  ~> to  hit(n + 1) ~> Peer.address() ]
+        nothing() => []
+        guarded(n: u64) where n > 0 : throw 7 => [ hit(n) ~> Peer.address() ]
+    }
+    m_x: u64 { in constructor() => 0 }
+}
+
+test "no call has no effects" for Parent {
+    call nothing()
+    expect effects []
+}
+
+test "a deploy is a factory call" for Parent {
+    call spawn(1)
+    expect effects [deploy Child(1, 7)]
+}
+
+test "a typed send carries its calldata" for Parent {
+    deploy peer = Peer()
+    call poke(5)
+    expect effects [hit(5) ~> Peer.address()]
+}
+
+test "order and count are exact" for Parent {
+    deploy peer = Peer()
+    call both(2, 0x00000000000000000000000000000000000000d1)
+    expect effects [hit(2) ~> Peer.address(), ~> 0x00000000000000000000000000000000000000d1 as address, hit(3) ~> Peer.address()]
+}
+
+test "a gap matches any run" for Parent {
+    deploy peer = Peer()
+    call both(2, 0x00000000000000000000000000000000000000d1)
+    expect effects [.., hit(3) ~> Peer.address()]
+}
+
+test "a reverted call commits nothing" for Parent {
+    call guarded(0)
+    expect throw 7
+    expect effects []
+}

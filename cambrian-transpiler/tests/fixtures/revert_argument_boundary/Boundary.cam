@@ -1,0 +1,34 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+entity AddressPeer {
+    identity key: U256
+    routes { #[factory_only] constructor() => [] }
+}
+entity Rejector {
+    identity owner: address
+    routes {
+        #[factory_only]
+        constructor(seed: U256) where seed > 0 : throw 740 => []
+        reject(target: address, amount: U256)
+            where target == 0x0000000000000000000000000000000000000000 && amount == 0 : throw 741 => []
+    }
+}
+test "prediction is setup not the rejected call" for Rejector with { owner: 0x01 } {
+    call constructor(1)
+    call reject(AddressPeer.address(7), 1)
+    expect throw 741
+}
+property "prediction in fuzz rejection" (amount: U256) for Rejector with { owner: 0x01 } {
+    call constructor(1)
+    call reject(AddressPeer.address(amount), 1)
+    expect throw 741
+}
+test "prediction in peer constructor identity" for Rejector with { owner: 0x01 } {
+    deploy rejected = Rejector(0) with { owner: AddressPeer.address(7) }
+    expect throw 740
+}
+test "prediction in failing main constructor identity" for Rejector with { owner: AddressPeer.address(7) } {
+    call constructor(0)
+    expect throw 740
+}

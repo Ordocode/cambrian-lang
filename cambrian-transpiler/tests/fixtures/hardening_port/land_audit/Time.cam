@@ -1,0 +1,36 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Land audit E (fbdb0b1d), owner ruling: `advanceTime(secs)` moves the Lean
+// block as Foundry's `vm.warp` + `vm.roll` do (timestamp + secs, number + 1),
+// in action bodies (in source order around `skip if`) and in the synthetic
+// `#[with_time]` action. ProofsTime.lean observes the step functions.
+entity Clock {
+    routes {
+        #[factory_only] constructor() => []
+        touch() => []
+        wait(d: U256) => []
+        pause(d: U256) => []
+    }
+    m_last: U256 { in touch() => sys::now }
+}
+entity Box {
+    routes {
+        #[factory_only] constructor() => []
+        put(v: U256) => []
+    }
+    m_value: U256 { in put(v) => v }
+}
+invariant "single" #[with_time] for Clock {
+    action touch() { advanceTime(17) }
+    action wait(d: U256) { advanceTime(d) skip if d > 5 advanceTime(1) }
+    // Time between two `skip if`s persists when the second one skips.
+    action pause(d: U256) { advanceTime(2) skip if d > 5 advanceTime(3) skip if d > 1 advanceTime(7) }
+    check m_last == 0 || m_last >= 18
+}
+invariant "multi" for { c: Clock, b: Box } {
+    action c.touch() { advanceTime(17) }
+    action c.pause(d: U256) { advanceTime(2) skip if d > 5 advanceTime(3) skip if d > 1 advanceTime(7) }
+    action b.put(v: U256) {}
+    check c.m_last == 0 || c.m_last >= 18
+}

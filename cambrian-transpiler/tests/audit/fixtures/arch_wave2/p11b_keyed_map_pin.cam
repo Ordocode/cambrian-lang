@@ -1,0 +1,64 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// P11b-6f-8, test-contract typing: a map-literal pin seeds the sidecars the
+// contract keeps for the member (`_exists`, and `_keys` / `_keys_index` for an
+// iterated map); a pin of a member declared after such a map lands in that
+// member's slot; a test `let` takes its checked type (an entity's own enum is
+// `Entity.Name` in the test contract) and an enum result compares as `uint256`.
+entity KeyedPin {
+    routes {
+        #[factory_only] constructor() => []
+        view total() -> U256 => [ return(m.keys().fold(0 as U256, |acc, x| acc + m[x])) ]
+        view count() -> U256 => [ return(m.len()) ]
+        view has(a: address) -> bool => [ return(e.exists(a)) ]
+        view n() -> u64 => [ return(m_n) ]
+    }
+    m: HashMap<address, U256> { in constructor() => {} }
+    e: HashMap<address, u64> { in constructor() => {} }
+    m_n: u64 { in constructor() => 0 }
+}
+
+test "keys fold over a pinned map, repeated key once" for KeyedPin with {
+    m: { 0x0000000000000000000000000000000000000001 => 5, 0x0000000000000000000000000000000000000002 => 7, 0x0000000000000000000000000000000000000001 => 9 }
+} {
+    call total()
+    expect return 16
+}
+
+test "length of a pinned map" for KeyedPin with {
+    m: { 0x0000000000000000000000000000000000000001 => 5, 0x0000000000000000000000000000000000000002 => 7 }
+} {
+    call count()
+    expect return 2
+}
+
+test "exists flag of a pinned row" for KeyedPin with { e: { 0x0000000000000000000000000000000000000003 => 1 } } {
+    call has(0x0000000000000000000000000000000000000003)
+    expect return true
+}
+
+test "member after a keyed map" for KeyedPin with { m_n: 9 } {
+    call n()
+    expect return 9
+}
+
+entity ModeBox {
+    enum Mode { Off, On }
+    routes {
+        #[factory_only] constructor() => []
+        flip() => []
+        view get() -> Mode => [ return(m_mode) ]
+    }
+    m_mode: Mode {
+        in constructor() => Mode::Off
+        in flip() => Mode::On
+    }
+}
+
+test "enum let against an enum result" for ModeBox {
+    let tag = Mode::On
+    call flip()
+    call get()
+    expect return tag
+}

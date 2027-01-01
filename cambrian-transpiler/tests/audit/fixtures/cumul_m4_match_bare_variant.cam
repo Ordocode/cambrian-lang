@@ -1,0 +1,84 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// PoC M4: a bare-identifier match arm is a variant pattern when it names a
+// variant of the scrutinee's enum, otherwise a catch-all binder. EVM and Lean
+// must agree (route param, member and transform-param scrutinees).
+enum Tag { A, B, C }
+
+entity MatchParity {
+    routes {
+        #[factory_only]
+        constructor() => []
+
+        classify(t: Tag) -> U256 => [
+            let r = match t {
+                A => 1,
+                B => 2,
+                other => 3,
+            };
+            return(r)
+        ]
+
+        setTag(t: Tag) => []
+
+        view readTag() -> U256 => [
+            let r = match m_tag {
+                C => 30,
+                _ => 40,
+            };
+            return(r)
+        ]
+
+        view bump(v: U256) -> U256 => [
+            let r = match v {
+                0 => 100,
+                n => n + 1,
+            };
+            return(r)
+        ]
+    }
+
+    m_tag: Tag {
+        in constructor() => Tag::A
+        in setTag(x) => {
+            let next = match x {
+                B => Tag::C,
+                other => other,
+            };
+            next
+        }
+    }
+}
+
+test "bare variants select their arm" for MatchParity {
+    call classify(Tag::A)
+    expect return 1
+}
+
+test "second bare variant" for MatchParity {
+    call classify(Tag::B)
+    expect return 2
+}
+
+test "binder catches the rest" for MatchParity {
+    call classify(Tag::C)
+    expect return 3
+}
+
+test "transform variant arm" for MatchParity {
+    call setTag(Tag::B)
+    call readTag()
+    expect return 30
+}
+
+test "transform binder keeps the value" for MatchParity {
+    call setTag(Tag::A)
+    call readTag()
+    expect return 40
+}
+
+test "int binder is bound" for MatchParity {
+    call bump(41)
+    expect return 42
+}

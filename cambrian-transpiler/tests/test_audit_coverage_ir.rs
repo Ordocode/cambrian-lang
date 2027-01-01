@@ -4,7 +4,7 @@
 //! Phase N4 — targeted coverage slices under `src/ir/` (execution tests).
 
 use cambrian_transpiler::analysis::ProgramGraphs;
-use cambrian_transpiler::ast::{normalize_program_types, Expr, Type};
+use cambrian_transpiler::ast::{normalize_program_types, Expr, ExprKind, Type};
 use cambrian_core::U256;
 use cambrian_transpiler::ir::{
     lower_expr, lower_program, lower_route, IrStmt, LowerCtx, ResolvedType, TypedExprKind,
@@ -422,51 +422,51 @@ fn n4_ir_lower_expr_literals_cast_field_temporal_and_passthrough() {
     let (entity, route) = entity_route(&program, "E", "go");
     let ctx = LowerCtx::new(&program, entity, route);
 
-    let hex = lower_expr(&Expr::IntLiteral(U256::from_hex_digits("10").unwrap()), &ctx);
+    let hex = lower_expr(&Expr::new(ExprKind::IntLiteral(U256::from_hex_digits("10").unwrap())), &ctx);
     assert!(matches!(hex.kind, TypedExprKind::IntLiteral(_)));
 
-    let bin = lower_expr(&Expr::IntLiteral(U256::from_u128(5)), &ctx);
+    let bin = lower_expr(&Expr::new(ExprKind::IntLiteral(U256::from_u128(5))), &ctx);
     assert!(matches!(bin.kind, TypedExprKind::IntLiteral(_)));
 
-    let bl = lower_expr(&Expr::BoolLiteral(true), &ctx);
+    let bl = lower_expr(&Expr::new(ExprKind::BoolLiteral(true)), &ctx);
     assert!(matches!(bl.kind, TypedExprKind::BoolLiteral(true)));
 
-    let sl = lower_expr(&Expr::StringLiteral("hi".to_string()), &ctx);
+    let sl = lower_expr(&Expr::new(ExprKind::StringLiteral("hi".to_string())), &ctx);
     assert!(matches!(sl.kind, TypedExprKind::StringLiteral(_)));
 
     let cast = lower_expr(
-        &Expr::Cast(
-            Box::new(Expr::Ident("x".to_string())),
+        &Expr::new(ExprKind::Cast(
+            Box::new(Expr::new(ExprKind::Ident("x".to_string()))),
             Type::Simple("Amt".to_string()),
-        ),
+        )),
         &ctx,
     );
     assert!(matches!(cast.kind, TypedExprKind::Cast { .. }));
     assert_eq!(cast.ty, ResolvedType::Simple("u64".to_string()));
 
-    let msg = lower_expr(&Expr::MsgField("sender".to_string()), &ctx);
+    let msg = lower_expr(&Expr::new(ExprKind::MsgField("sender".to_string())), &ctx);
     assert!(matches!(msg.kind, TypedExprKind::MsgField(_)));
 
-    let sys = lower_expr(&Expr::SysField("now".to_string()), &ctx);
+    let sys = lower_expr(&Expr::new(ExprKind::SysField("now".to_string())), &ctx);
     assert!(matches!(sys.kind, TypedExprKind::SysField(_)));
 
-    let temporal = lower_expr(&Expr::TemporalRef("m_amt".to_string()), &ctx);
+    let temporal = lower_expr(&Expr::new(ExprKind::TemporalRef("m_amt".to_string())), &ctx);
     assert!(matches!(temporal.kind, TypedExprKind::TemporalRef(_)));
 
     let field = lower_expr(
-        &Expr::FieldAccess(
-            Box::new(Expr::Ident("m_amt".to_string())),
+        &Expr::new(ExprKind::FieldAccess(
+            Box::new(Expr::new(ExprKind::Ident("m_amt".to_string()))),
             "clone".to_string(),
-        ),
+        )),
         &ctx,
     );
     assert!(matches!(field.kind, TypedExprKind::FieldAccess { .. }));
 
     let passthrough = lower_expr(
-        &Expr::FnCall(
+        &Expr::new(ExprKind::FnCall(
             "min".to_string(),
-            vec![Expr::IntLiteral(U256::from_u128(1)), Expr::IntLiteral(U256::from_u128(2))],
-        ),
+            vec![Expr::new(ExprKind::IntLiteral(U256::from_u128(1))), Expr::new(ExprKind::IntLiteral(U256::from_u128(2)))],
+        )),
         &ctx,
     );
     assert!(matches!(passthrough.kind, TypedExprKind::AstPassthrough(_)));

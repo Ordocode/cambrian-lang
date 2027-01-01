@@ -3,9 +3,9 @@
 
 //! P0 — invariant `deploy { }` surface (parse, merge, validation).
 
-use cambrian_transpiler::ast::Expr;
+use cambrian_transpiler::ast::{Expr, ExprKind};
 use cambrian_transpiler::merge_catalog::merge_catalog_instantiations;
-use cambrian_transpiler::validate::validate;
+use cambrian_transpiler::validate::{validate, Severity};
 use cambrian_core::U256;
 
 const ENTITY: &str = r"
@@ -54,7 +54,7 @@ invariant "deploy surface" for Token {{
     let program = parse(&src);
     let inv = &program.invariants[0];
     assert_eq!(inv.deploy.len(), 1);
-    assert!(matches!(inv.deploy[0], Expr::IntLiteral(v) if v == U256::from(0xd01u64)));
+    assert!(matches!(inv.deploy[0], Expr { kind: ExprKind::IntLiteral(v), .. } if v == U256::from(0xd01u64)));
     assert_eq!(inv.senders.len(), 2);
 }
 
@@ -152,6 +152,54 @@ invariant "transfer does not move supply" for T {
     assert!(!codes(src).contains(&"W15".to_string()));
 }
 
+/// A check on a phased view: W15 reads the value the view returns, in whichever
+/// phase returns it. It used to panic on any phased view.
+#[test]
+fn w15_reads_through_a_phased_view() {
+    let source = |action: &str| {
+        format!(
+            r#"
+entity T {{
+    routes {{
+        #[factory_only]
+        constructor() => []
+        burn(amount: u64) => []
+        bump(amount: u64) => []
+        view supply() -> u64 => [
+            first: []
+            done where m_count <= 10 : throw 2: [ return(m_total_supply) ]
+        ]
+    }}
+    m_total_supply: u64 {{ in constructor() => 100 in burn(amount) => m_total_supply - amount }}
+    m_count: u64 {{ in constructor() => 0 in bump(amount) => amount }}
+}}
+invariant "supply" for T {{
+    action {action}(amount: u64) {{ bound amount in 1..10 }}
+    check supply() == 100
+}}
+"#
+        )
+    };
+    assert!(codes(&source("burn")).contains(&"W15".to_string()));
+    let silent = validate(&parse(&source("bump")));
+    assert!(!silent.iter().any(|d| d.code == "W15" || d.severity == Severity::Error), "{silent:?}");
+}
+
+/// The fixture compares a phased view with an action parameter, which a check
+/// cannot name: each target reports that one error, where validation panicked.
+#[test]
+fn check_naming_an_action_parameter_is_refused() {
+    use cambrian_transpiler::{target::Target, validate::check_target_compat};
+    let program = parse(include_str!("fixtures/lean-framed-invariant-observation/branches.cam"));
+    for target in [Target::Evm, Target::Lean] {
+        let mut diags = validate(&program);
+        diags.extend(check_target_compat(&program, target, true));
+        let errors: Vec<_> = diags.iter().filter(|d| d.severity == Severity::Error).collect();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].code == "Y02" && errors[0].message.contains("unknown name `amount`"), "{errors:?}");
+    }
+}
+
 #[test]
 fn w15_silent_on_view_supply_sum_equality() {
     let src = format!(
@@ -221,6 +269,6 @@ invariant "CP overlay" #[instantiates("INV")] for Token {
     assert_eq!(merged.deploy.len(), 1);
     assert!(matches!(
         merged.deploy[0],
-        Expr::IntLiteral(v) if v == U256::from(0xd01u64)
+        Expr { kind: ExprKind::IntLiteral(v), .. } if v == U256::from(0xd01u64)
     ));
 }

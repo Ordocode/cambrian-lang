@@ -1,8 +1,9 @@
 // Copyright (C) 2025-2026 The Cambrian Authors
 // SPDX-License-Identifier: GPL-3.0-only
 
-// Audit hypothesis LEAN-H11: `inst.address` must lower to `Pair.address inst`
-// (same CREATE2 helper as `Entity.address(args)` / `sys::address`).
+// Audit hypothesis LEAN-H11: the entity's own address must lower to
+// `Pair.address inst` (same CREATE2 helper as `Entity.address(args)`). The
+// original spelling `inst.address` is not Cambrian (V8); `sys::address` is.
 
 entity Pair {
     identity token0: address
@@ -13,7 +14,7 @@ entity Pair {
         init create() => []
 
         getAddr() -> address => [
-            return(inst.address)
+            return(sys::address)
         ]
     }
 

@@ -1,0 +1,51 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Entities whose module files differ only by case (`P` / `p`), whose
+// `World.Storage` fields would collide (`P` / `p` / `P_deployed`), named like
+// the structure constructor (`Mk`) or like a generated module (`World`).
+entity P {
+ routes {#[factory_only] constructor()=>[] set(value:u64)=>[] view read()->u64=>[return(m_value)]}
+ m_value:u64 {in constructor()=>0 in set(value)=>value}
+}
+entity p {
+ routes {#[factory_only] constructor()=>[] set(value:u64)=>[] view read()->u64=>[return(m_value)]}
+ m_value:u64 {in constructor()=>0 in set(value)=>value}
+}
+entity P_deployed {
+ routes {#[factory_only] constructor()=>[] set(value:u64)=>[] view read()->u64=>[return(m_value)]}
+ m_value:u64 {in constructor()=>0 in set(value)=>value}
+}
+entity Mk {
+ routes {#[factory_only] constructor()=>[] set(value:u64)=>[] view read()->u64=>[return(m_value)]}
+ m_value:u64 {in constructor()=>0 in set(value)=>value}
+}
+entity Host {routes{#[factory_only] constructor()=>[]}}
+test "separate storage" for Host {
+ deploy upper=P()
+ deploy lower=p()
+ deploy suffix=P_deployed()
+ deploy reserved=Mk()
+ call upper.set(7)
+ call lower.set(11)
+ call suffix.set(13)
+ call reserved.set(17)
+ call upper.read()
+ expect return 7
+ call lower.read()
+ expect return 11
+ call suffix.read()
+ expect return 13
+ call reserved.read()
+ expect return 17
+ call lower.set(19)
+ call upper.read()
+ expect return 7
+ call lower.read()
+ expect return 19
+ call suffix.read()
+ expect return 13
+ call reserved.read()
+ expect return 17
+}
+entity World {routes{#[factory_only] constructor()=>[] view read()->u64=>[return(m_value)]} m_value:u64 {in constructor()=>3}}

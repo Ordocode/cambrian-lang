@@ -3,6 +3,7 @@
 
 entity Spender {
     routes {
+        #[factory_only]
         constructor(token: address) => []
         view tokenAddr() -> address => [ return(m_token) ]
     }

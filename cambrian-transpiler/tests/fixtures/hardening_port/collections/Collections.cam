@@ -1,0 +1,208 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Collection forms the hardening port lifted, each with its observed result.
+
+// `m[k].fold(..)` over a map entry's `Vec`.
+entity EntryFold {
+    routes {
+        #[factory_only] constructor() => []
+        install(key: u64, xs: Vec<u64>) => []
+        sumRow(outer: u64) => []
+    }
+    m_sum: u64 {
+        in constructor() => 0
+        in sumRow(outer) => m_boxes[outer].fold(m_sum, |acc, value| acc + value + 1)
+    }
+    m_boxes: HashMap<u64, Vec<u64>> {
+        in constructor() => HashMap::new()
+        in install(key, xs) => m_boxes.insert(key, xs)
+    }
+}
+
+// A `Vec<Vec<_>>` member.
+entity NestedRows {
+    routes {
+        #[factory_only] constructor() => []
+        set(xs: Vec<Vec<U256>>) => []
+        view at(o: U256, i: U256) -> U256 => [return(m_rows[o][i])]
+        view rows() -> U256 => [return(m_rows.len())]
+    }
+    m_rows: Vec<Vec<U256>> {
+        in constructor() => array(array(13))
+        in set(xs) => xs
+    }
+}
+
+// `let inner = <map entry>` in a scalar transform names the entry.
+entity EntryAlias {
+    routes {
+        #[factory_only] constructor() => []
+        put(outer: u64, key: u64, value: u64) => []
+    }
+    owned: HashMap<u64, HashMap<u64, u64>> {
+        in constructor() => {}
+        in put(outer, key, value) => {
+            let inner = if owned.exists(outer) { owned[outer] } else { {} };
+            owned.update(outer, inner.update(key, value))
+        }
+    }
+    flag: u64 {
+        in constructor() => 0
+        in put(outer, key, value) => {
+            let inner = if owned.exists(outer) { owned[outer] } else { {} };
+            let live = inner.exists(key);
+            if live { 1 } else { 0 }
+        }
+    }
+}
+
+// `.len()` / `.is_empty()` of a map parameter of a pure fn.
+pure fn counted(values: HashMap<u64, u64>) -> U256 { values.len() }
+pure fn empty(values: HashMap<u64, u64>) -> bool { values.is_empty() }
+entity MapCount {
+    routes {
+        #[factory_only] constructor() => []
+        put(k: u64, v: u64) => []
+        drop(k: u64) => []
+        view n() -> U256 => [return(counted(m))]
+        view e() -> bool => [return(empty(m))]
+    }
+    m: HashMap<u64, u64> {
+        in constructor() => {}
+        in put(k, v) => m.insert(k, v)
+        in drop(k) => m.remove(k)
+    }
+}
+
+// An action loop over a map the phase writes iterates its entry value.
+entity EntryIteration {
+    routes {
+        #[factory_only] constructor() => []
+        scan(k: u64) => [
+            for (key, val) in m_book.iter() => [
+                emit Seen(key, val);
+            ]
+        ]
+    }
+    event Seen(key: u64, val: u64);
+    m_book: HashMap<u64, u64> {
+        in constructor() => {}
+        in scan(k) => {
+            if m_book.exists(k) {
+                m_book.update(k, m_book[k] + 1)
+            } else {
+                m_book.insert(k, 1)
+            }
+        }
+    }
+}
+
+// Entry reads keyed by the loop variable, after the commit and a call.
+entity LoopEntry {
+    routes {
+        #[factory_only] constructor() => []
+        seed(k: u64, v: u64) => []
+        bump(ids: Vec<u64>) => [
+            for i in 0..ids.len() => [
+                emit Seen(ids[i], m_book[ids[i]]);
+                call ping()
+            ]
+        ]
+        private ping() => []
+    }
+    event Seen(key: u64, val: u64);
+    m_book: HashMap<u64, u64> {
+        in constructor() => {}
+        in seed(k, v) => m_book.insert(k, v)
+        in bump(ids) => m_book.update(ids[0], m_book[ids[0]] + 10)
+    }
+}
+
+// A `Vec` of records replaced whole by a pure fn's result.
+record Bid { who: address, qty: u64 }
+pure fn halved(bids: Vec<Bid>) -> Vec<Bid> { bids.iter().map(|b| Bid { who: b.who, qty: b.qty / 2 }).collect() }
+entity Book {
+    routes {
+        #[factory_only] constructor() => []
+        bid(qty: u64) => []
+        halve() => []
+        view qtyAt(i: U256) -> u64 => [return(m_bids[i].qty)]
+        view count() -> U256 => [return(m_bids.len())]
+    }
+    m_bids: Vec<Bid> {
+        in bid(qty) => m_bids.push(Bid { who: msg::sender, qty: qty })
+        in halve() => halved(m_bids)
+    }
+}
+
+test "Vec of records replaced whole" for Book {
+    call bid(10)
+    call bid(7)
+    call halve()
+    call count()
+    expect return 2
+    call qtyAt(0)
+    expect return 5
+    call qtyAt(1)
+    expect return 3
+}
+
+test "fold over a map entry's Vec" for EntryFold {
+    call install(3, array(10, 20))
+    call sumRow(3)
+    expect state { m_sum: 32 }
+    call sumRow(4)
+    expect state { m_sum: 32 }
+}
+
+test "nested Vec member" for NestedRows {
+    call at(0, 0)
+    expect return 13
+    call set(array(array(1, 2), array(3)))
+    call at(1, 0)
+    expect return 3
+    call rows()
+    expect return 2
+    call at(0, 1)
+    expect return 2
+}
+
+test "entry alias reads the entry value" for EntryAlias {
+    call put(1, 2, 3)
+    expect state { flag: 0 }
+    call put(1, 2, 4)
+    expect state { flag: 1 }
+    call put(1, 5, 4)
+    expect state { flag: 0 }
+}
+
+test "map parameter length" for MapCount {
+    call n()
+    expect return 0
+    call put(1, 2)
+    call put(3, 4)
+    call put(1, 5)
+    call n()
+    expect return 2
+    call drop(1)
+    call n()
+    expect return 1
+    call e()
+    expect return false
+}
+
+test "loop over a written map sees its entry value" for EntryIteration {
+    call scan(4)
+    expect emit Seen(4, 1)
+    call scan(4)
+}
+
+test "loop entry reads keep their entry value" for LoopEntry {
+    call seed(1, 5)
+    call seed(2, 7)
+    expect emit Seen(1, 5)
+    expect emit Seen(2, 7)
+    call bump(array(1, 2))
+    expect state { m_book[1]: 15 }
+}

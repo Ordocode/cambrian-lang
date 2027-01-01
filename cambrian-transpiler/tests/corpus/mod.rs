@@ -70,6 +70,18 @@ pub const REJECTED_ON: &[(&str, Domain, &str, &str)] = &[
         "E26",
         "rescue/recover — TVM bounce; no EVM try/catch",
     ),
+    (
+        "wallet",
+        Domain::Evm,
+        "E16",
+        "`flags: 128` send option — TVM send mode",
+    ),
+    (
+        "batch1_an",
+        Domain::Evm,
+        "E16",
+        "`flags: 128` send option — TVM send mode",
+    ),
 ];
 
 /// Fixtures accepted by a domain but rejected by one core's language / pair

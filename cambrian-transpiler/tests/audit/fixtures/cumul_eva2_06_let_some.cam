@@ -1,0 +1,16 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// PoC EVA2-06: let some(x) on EVM lowers to revert stub (Lean uses get!).
+entity LetSome {
+    routes {
+        #[factory_only]
+        constructor() => []
+        take(opt: Option<U256>) -> U256 => [
+            let some(x) = opt;
+            return(x)
+        ]
+    }
+
+    m_v: U256 { in constructor() => 0 }
+}

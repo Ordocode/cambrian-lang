@@ -8,7 +8,6 @@ test "constructor sets Created state" for EscrowV2 {
     let seller = 0x0000000000000000000000000000000000000000000000000000000000000002
     let arbiter = 0x0000000000000000000000000000000000000000000000000000000000000003
 
-    msg { sender: buyer }
     call constructor(buyer, seller, arbiter, 1000, 9999)
     expect state { m_state: State::Created, m_resolution: none }
 }
@@ -18,8 +17,8 @@ test "fund transitions to Funded" for EscrowV2 {
     let seller = 0x0000000000000000000000000000000000000000000000000000000000000002
     let arbiter = 0x0000000000000000000000000000000000000000000000000000000000000003
 
-    msg { sender: buyer }
     call constructor(buyer, seller, arbiter, 1000, 9999)
+    msg { sender: buyer }
 
     msg { sender: buyer }
     call fund()
@@ -31,8 +30,8 @@ test "fund from non-buyer throws" for EscrowV2 {
     let seller = 0x0000000000000000000000000000000000000000000000000000000000000002
     let arbiter = 0x0000000000000000000000000000000000000000000000000000000000000003
 
-    msg { sender: buyer }
     call constructor(buyer, seller, arbiter, 1000, 9999)
+    msg { sender: buyer }
 
     msg { sender: seller }
     call fund()
@@ -44,8 +43,8 @@ test "release sends to seller" for EscrowV2 {
     let seller = 0x0000000000000000000000000000000000000000000000000000000000000002
     let arbiter = 0x0000000000000000000000000000000000000000000000000000000000000003
 
-    msg { sender: buyer }
     call constructor(buyer, seller, arbiter, 1000, 9999)
+    msg { sender: buyer }
 
     msg { sender: buyer }
     call fund()
@@ -61,8 +60,8 @@ test "getStatus returns tuple" for EscrowV2 {
     let seller = 0x0000000000000000000000000000000000000000000000000000000000000002
     let arbiter = 0x0000000000000000000000000000000000000000000000000000000000000003
 
-    msg { sender: buyer }
     call constructor(buyer, seller, arbiter, 1000, 9999)
+    msg { sender: buyer }
 
     call getStatus()
     expect return.0 == 0
@@ -73,8 +72,8 @@ test "resolve sets some(resolution)" for EscrowV2 {
     let seller = 0x0000000000000000000000000000000000000000000000000000000000000002
     let arbiter = 0x0000000000000000000000000000000000000000000000000000000000000003
 
-    msg { sender: buyer }
     call constructor(buyer, seller, arbiter, 1000, 9999)
+    msg { sender: buyer }
 
     msg { sender: buyer }
     call fund()
@@ -92,8 +91,8 @@ test "claimTimeout after deadline works" for EscrowV2 {
     let seller = 0x0000000000000000000000000000000000000000000000000000000000000002
     let arbiter = 0x0000000000000000000000000000000000000000000000000000000000000003
 
-    msg { sender: buyer }
     call constructor(buyer, seller, arbiter, 1000, 5000)
+    msg { sender: buyer }
 
     msg { sender: buyer }
     call fund()
@@ -109,8 +108,8 @@ test "claimTimeout before deadline throws" for EscrowV2 {
     let seller = 0x0000000000000000000000000000000000000000000000000000000000000002
     let arbiter = 0x0000000000000000000000000000000000000000000000000000000000000003
 
-    msg { sender: buyer }
     call constructor(buyer, seller, arbiter, 1000, 5000)
+    msg { sender: buyer }
 
     msg { sender: buyer }
     call fund()

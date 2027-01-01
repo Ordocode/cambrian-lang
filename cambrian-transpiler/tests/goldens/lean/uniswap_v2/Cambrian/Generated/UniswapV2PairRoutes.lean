@@ -7,331 +7,311 @@ import Cambrian.Prelude
 import Cambrian.Generated.UniswapV2Pair
 import Cambrian.Generated.World
 import Cambrian.Generated.ERC20Routes
-import Cambrian.Generated.Dispatch
+import Cambrian.Generated.Host
 
 set_option linter.unusedVariables false
-
-namespace UniswapV2Pair.Local
-
-def constructor (s : UniswapV2Pair.State) (ctx : Cambrian.MsgCtx) (inst : UniswapV2Pair.Identity) : UniswapV2Pair.State :=
-  s
-
-attribute [cambrian_route_simp] constructor
-
-def mint_tally_pre_0 (s : UniswapV2Pair.State) (ctx : Cambrian.MsgCtx) (inst : UniswapV2Pair.Identity) (to : Cambrian.Address) (bal0 : Nat) (bal1 : Nat) : Bool :=
-  ((bal0 > s.m_reserve0) && (bal1 > s.m_reserve1))
-
-attribute [cambrian_pre_simp] mint_tally_pre_0
-
-def burn_payout_pre_0 (s : UniswapV2Pair.State) (ctx : Cambrian.MsgCtx) (inst : UniswapV2Pair.Identity) (to : Cambrian.Address) (bal0 : Nat) (bal1 : Nat) : Bool :=
-  ((Cambrian.AddressMap.lookup s.m_balances (UniswapV2Pair.address inst) |>.get!) > 0)
-
-attribute [cambrian_pre_simp] burn_payout_pre_0
-
-def swap_pre_0 (s : UniswapV2Pair.State) (ctx : Cambrian.MsgCtx) (inst : UniswapV2Pair.Identity) (amount0_out : Nat) (amount1_out : Nat) (to : Cambrian.Address) (data : Cambrian.Bytes) : Bool :=
-  ((amount0_out > 0) || (amount1_out > 0))
-
-def swap_pre_1 (s : UniswapV2Pair.State) (ctx : Cambrian.MsgCtx) (inst : UniswapV2Pair.Identity) (amount0_out : Nat) (amount1_out : Nat) (to : Cambrian.Address) (data : Cambrian.Bytes) : Bool :=
-  (amount0_out < s.m_reserve0)
-
-def swap_pre_2 (s : UniswapV2Pair.State) (ctx : Cambrian.MsgCtx) (inst : UniswapV2Pair.Identity) (amount0_out : Nat) (amount1_out : Nat) (to : Cambrian.Address) (data : Cambrian.Bytes) : Bool :=
-  (amount1_out < s.m_reserve1)
-
-def swap_check_pre_0 (s : UniswapV2Pair.State) (ctx : Cambrian.MsgCtx) (inst : UniswapV2Pair.Identity) (amount0_out : Nat) (amount1_out : Nat) (to : Cambrian.Address) (data : Cambrian.Bytes) (bal0 : Nat) (bal1 : Nat) : Bool :=
-  (Cambrian.Generated.Pure.k_holds bal0 bal1 s.m_reserve0 s.m_reserve1 amount0_out amount1_out)
-
-attribute [cambrian_pre_simp] swap_pre_0 swap_pre_1 swap_pre_2 swap_check_pre_0
-
-def skim_sweep_pre_0 (s : UniswapV2Pair.State) (ctx : Cambrian.MsgCtx) (inst : UniswapV2Pair.Identity) (to : Cambrian.Address) (bal0 : Nat) (bal1 : Nat) : Bool :=
-  ((bal0 ≥ s.m_reserve0) && (bal1 ≥ s.m_reserve1))
-
-attribute [cambrian_pre_simp] skim_sweep_pre_0
-
-def getReserves (s : UniswapV2Pair.State) (ctx : Cambrian.MsgCtx) (inst : UniswapV2Pair.Identity) : UniswapV2Pair.State × (Nat × Nat × Nat) :=
-  (s, (s.m_reserve0, s.m_reserve1, s.m_block_timestamp_last))
-
-attribute [cambrian_route_simp] getReserves
-
-def balanceOf (s : UniswapV2Pair.State) (ctx : Cambrian.MsgCtx) (inst : UniswapV2Pair.Identity) (owner : Cambrian.Address) : UniswapV2Pair.State × Nat :=
-  (s, (Cambrian.Generated.Pure.lp_balance s.m_balances owner))
-
-attribute [cambrian_route_simp] balanceOf
-
-def totalSupply (s : UniswapV2Pair.State) (ctx : Cambrian.MsgCtx) (inst : UniswapV2Pair.Identity) : UniswapV2Pair.State × Nat :=
-  (s, s.m_total_supply)
-
-attribute [cambrian_route_simp] totalSupply
-
-def token0 (s : UniswapV2Pair.State) (ctx : Cambrian.MsgCtx) (inst : UniswapV2Pair.Identity) : UniswapV2Pair.State × Cambrian.Address :=
-  (s, inst.m_token0)
-
-attribute [cambrian_route_simp] token0
-
-def token1 (s : UniswapV2Pair.State) (ctx : Cambrian.MsgCtx) (inst : UniswapV2Pair.Identity) : UniswapV2Pair.State × Cambrian.Address :=
-  (s, inst.m_token1)
-
-attribute [cambrian_route_simp] token1
-
-def kLast (s : UniswapV2Pair.State) (ctx : Cambrian.MsgCtx) (inst : UniswapV2Pair.Identity) : UniswapV2Pair.State × Nat :=
-  (s, s.m_k_last)
-
-attribute [cambrian_route_simp] kLast
-
-def price0CumulativeLast (s : UniswapV2Pair.State) (ctx : Cambrian.MsgCtx) (inst : UniswapV2Pair.Identity) : UniswapV2Pair.State × Nat :=
-  (s, s.m_price0_cumulative_last)
-
-attribute [cambrian_route_simp] price0CumulativeLast
-
-def price1CumulativeLast (s : UniswapV2Pair.State) (ctx : Cambrian.MsgCtx) (inst : UniswapV2Pair.Identity) : UniswapV2Pair.State × Nat :=
-  (s, s.m_price1_cumulative_last)
-
-attribute [cambrian_route_simp] price1CumulativeLast
-
-end UniswapV2Pair.Local
 
 namespace UniswapV2Pair.Routes
 
 def constructor (w : Cambrian.Generated.World) (inst : UniswapV2Pair.Identity) (ctx : Cambrian.MsgCtx) : Cambrian.Generated.World :=
-  let s := w.storage.uniswapV2Pair inst
-  let s := UniswapV2Pair.Local.constructor s ctx inst
-  Cambrian.Generated.World.withUniswapV2Pair w inst s
-
+  Id.run do
+    let ctx := { ctx with timestamp := w.block.timestamp }
+    pure w
 
 
 attribute [cambrian_route_simp] constructor
 
-def mint (w : Cambrian.Generated.World) (inst : UniswapV2Pair.Identity) (ctx : Cambrian.MsgCtx) (to : Cambrian.Address) : Cambrian.RouteResult (Cambrian.Generated.World) :=
+def mint (host : Cambrian.Generated.Host) (w : Cambrian.Generated.World) (inst : UniswapV2Pair.Identity) (ctx : Cambrian.MsgCtx) (to : Cambrian.Address) : Cambrian.RouteResult (Cambrian.Generated.World) :=
   do
-    let s := w.storage.uniswapV2Pair inst
-    let w := Cambrian.Generated.World.withUniswapV2Pair w inst s
-    let (w, bal0) ← Cambrian.Generated.Dispatch.ERC20.balanceOf w inst.m_token0 0#256 ctx (UniswapV2Pair.address inst)
-    let s := w.storage.uniswapV2Pair inst
-    let w := Cambrian.Generated.World.withUniswapV2Pair w inst s
-    let (w, bal1) ← Cambrian.Generated.Dispatch.ERC20.balanceOf w inst.m_token1 0#256 ctx (UniswapV2Pair.address inst)
-    let s := w.storage.uniswapV2Pair inst
-    if !(UniswapV2Pair.Local.mint_tally_pre_0 s ctx inst to bal0 bal1) then throw (Cambrian.ThrowCode.ofNat 100)
-    let s := { s with m_total_supply := UniswapV2Pair.Members.M_m_total_supply.mint_tally s ctx inst to bal0 bal1, m_reserve1 := UniswapV2Pair.Members.M_m_reserve1.mint_tally s ctx inst to bal0 bal1, m_reserve0 := UniswapV2Pair.Members.M_m_reserve0.mint_tally s ctx inst to bal0 bal1, m_price1_cumulative_last := UniswapV2Pair.Members.M_m_price1_cumulative_last.mint_tally s ctx inst to bal0 bal1, m_price0_cumulative_last := UniswapV2Pair.Members.M_m_price0_cumulative_last.mint_tally s ctx inst to bal0 bal1, m_k_last := UniswapV2Pair.Members.M_m_k_last.mint_tally s ctx inst to bal0 bal1, m_block_timestamp_last := UniswapV2Pair.Members.M_m_block_timestamp_last.mint_tally s ctx inst to bal0 bal1, m_balances := UniswapV2Pair.Members.M_m_balances.mint_tally s ctx inst to bal0 bal1 }
-    let w := Cambrian.Generated.World.withUniswapV2Pair w inst s
+    let ctx := { ctx with timestamp := w.block.timestamp }
+    let mut w := w
+    let s₀ := w.storage.uniswapV2Pair inst
+    w := Cambrian.WorldState.logCall w { depth := ctx.depth, source := UniswapV2Pair.address inst, target := inst.m_token0, value := 0#256, kind := (Cambrian.Generated.Call.ERC20_balanceOf (UniswapV2Pair.address inst)) }
+    let ctx' := { ctx with sender := UniswapV2Pair.address inst, value := 0#256, depth := ctx.depth + 1 }
+    let (_cam_w1, bal0) ← (match Cambrian.Generated.World.resolveERC20 w inst.m_token0 with
+      | some id' => (Except.ok (ERC20.Routes.balanceOf w id' ctx' (UniswapV2Pair.address inst)) : Except Cambrian.ThrowCode _)
+      | none => if Cambrian.Generated.World.claimed w inst.m_token0 then host.ERC20_balanceOf_inProgram w ctx' inst.m_token0 (UniswapV2Pair.address inst) else host.ERC20_balanceOf w ctx' inst.m_token0 (UniswapV2Pair.address inst))
+    w := _cam_w1
+    w := Cambrian.WorldState.logCall w { depth := ctx.depth, source := UniswapV2Pair.address inst, target := inst.m_token1, value := 0#256, kind := (Cambrian.Generated.Call.ERC20_balanceOf (UniswapV2Pair.address inst)) }
+    let ctx' := { ctx with sender := UniswapV2Pair.address inst, value := 0#256, depth := ctx.depth + 1 }
+    let (_cam_w2, bal1) ← (match Cambrian.Generated.World.resolveERC20 w inst.m_token1 with
+      | some id' => (Except.ok (ERC20.Routes.balanceOf w id' ctx' (UniswapV2Pair.address inst)) : Except Cambrian.ThrowCode _)
+      | none => if Cambrian.Generated.World.claimed w inst.m_token1 then host.ERC20_balanceOf_inProgram w ctx' inst.m_token1 (UniswapV2Pair.address inst) else host.ERC20_balanceOf w ctx' inst.m_token1 (UniswapV2Pair.address inst))
+    w := _cam_w2
+    let s₀ := w.storage.uniswapV2Pair inst
+    if !((bal0 > s₀.m_reserve0) && (bal1 > s₀.m_reserve1)) then throw (Cambrian.ThrowCode.ofNat 100)
+    let s := s₀
+    let s := { s with m_total_supply := UniswapV2Pair.Members.M_m_total_supply.mint_tally s ctx w.block inst to bal0 bal1, m_reserve1 := UniswapV2Pair.Members.M_m_reserve1.mint_tally s ctx w.block inst to bal0 bal1, m_reserve0 := UniswapV2Pair.Members.M_m_reserve0.mint_tally s ctx w.block inst to bal0 bal1, m_price1_cumulative_last := UniswapV2Pair.Members.M_m_price1_cumulative_last.mint_tally s ctx w.block inst to bal0 bal1, m_price0_cumulative_last := UniswapV2Pair.Members.M_m_price0_cumulative_last.mint_tally s ctx w.block inst to bal0 bal1, m_k_last := UniswapV2Pair.Members.M_m_k_last.mint_tally s ctx w.block inst to bal0 bal1, m_block_timestamp_last := UniswapV2Pair.Members.M_m_block_timestamp_last.mint_tally s ctx w.block inst to bal0 bal1, m_balances := UniswapV2Pair.Members.M_m_balances.mint_tally s ctx w.block inst to bal0 bal1 }
+    w := Cambrian.Generated.World.withUniswapV2Pair w inst s
     pure w
-
 
 
 attribute [cambrian_route_simp] mint
 
-def mint.Pre (w : Cambrian.Generated.World) (inst : UniswapV2Pair.Identity) (ctx : Cambrian.MsgCtx) (to : Cambrian.Address) : Prop :=
-  (mint w inst ctx to).isOk = true
+def mint.Pre (host : Cambrian.Generated.Host) (w : Cambrian.Generated.World) (inst : UniswapV2Pair.Identity) (ctx : Cambrian.MsgCtx) (to : Cambrian.Address) : Prop :=
+  (mint host w inst ctx to).isOk = true
 
-instance (w : Cambrian.Generated.World) (inst : UniswapV2Pair.Identity) (ctx : Cambrian.MsgCtx) (to : Cambrian.Address) : Decidable (mint.Pre w inst ctx to) := by
+instance (host : Cambrian.Generated.Host) (w : Cambrian.Generated.World) (inst : UniswapV2Pair.Identity) (ctx : Cambrian.MsgCtx) (to : Cambrian.Address) : Decidable (mint.Pre host w inst ctx to) := by
   unfold mint.Pre; infer_instance
 
-theorem mint_isOk_iff (w : Cambrian.Generated.World) (inst : UniswapV2Pair.Identity) (ctx : Cambrian.MsgCtx) (to : Cambrian.Address) :
-    (mint w inst ctx to).isOk = true ↔ mint.Pre w inst ctx to := Iff.rfl
+theorem mint_isOk_iff (host : Cambrian.Generated.Host) (w : Cambrian.Generated.World) (inst : UniswapV2Pair.Identity) (ctx : Cambrian.MsgCtx) (to : Cambrian.Address) :
+    (mint host w inst ctx to).isOk = true ↔ mint.Pre host w inst ctx to := Iff.rfl
 
-def burn (w : Cambrian.Generated.World) (inst : UniswapV2Pair.Identity) (ctx : Cambrian.MsgCtx) (to : Cambrian.Address) : Cambrian.RouteResult (Cambrian.Generated.World) :=
+def burn (host : Cambrian.Generated.Host) (w : Cambrian.Generated.World) (inst : UniswapV2Pair.Identity) (ctx : Cambrian.MsgCtx) (to : Cambrian.Address) : Cambrian.RouteResult (Cambrian.Generated.World) :=
   do
-    let s := w.storage.uniswapV2Pair inst
-    let w := Cambrian.Generated.World.withUniswapV2Pair w inst s
-    let (w, bal0) ← Cambrian.Generated.Dispatch.ERC20.balanceOf w inst.m_token0 0#256 ctx (UniswapV2Pair.address inst)
-    let s := w.storage.uniswapV2Pair inst
-    let w := Cambrian.Generated.World.withUniswapV2Pair w inst s
-    let (w, bal1) ← Cambrian.Generated.Dispatch.ERC20.balanceOf w inst.m_token1 0#256 ctx (UniswapV2Pair.address inst)
-    let s := w.storage.uniswapV2Pair inst
-    if !(UniswapV2Pair.Local.burn_payout_pre_0 s ctx inst to bal0 bal1) then throw (Cambrian.ThrowCode.ofNat 110)
-    let _pre_m_balances_0 := (Cambrian.AddressMap.lookup s.m_balances (UniswapV2Pair.address inst) |>.get!)
-    let _pre_m_total_supply_1 := s.m_total_supply
-    let s := { s with m_total_supply := UniswapV2Pair.Members.M_m_total_supply.burn_payout s ctx inst to bal0 bal1, m_reserve1 := UniswapV2Pair.Members.M_m_reserve1.burn_payout s ctx inst to bal0 bal1, m_reserve0 := UniswapV2Pair.Members.M_m_reserve0.burn_payout s ctx inst to bal0 bal1, m_price1_cumulative_last := UniswapV2Pair.Members.M_m_price1_cumulative_last.burn_payout s ctx inst to bal0 bal1, m_price0_cumulative_last := UniswapV2Pair.Members.M_m_price0_cumulative_last.burn_payout s ctx inst to bal0 bal1, m_k_last := UniswapV2Pair.Members.M_m_k_last.burn_payout s ctx inst to bal0 bal1, m_block_timestamp_last := UniswapV2Pair.Members.M_m_block_timestamp_last.burn_payout s ctx inst to bal0 bal1, m_balances := UniswapV2Pair.Members.M_m_balances.burn_payout s ctx inst to bal0 bal1 }
-    let w := Cambrian.Generated.World.withUniswapV2Pair w inst s
-    let w ← Cambrian.Generated.Dispatch.ERC20.transfer w inst.m_token0 0#256 ctx to (Cambrian.Generated.Pure.mul_div _pre_m_balances_0 bal0 _pre_m_total_supply_1)
-    let s := w.storage.uniswapV2Pair inst
-    let w := Cambrian.Generated.World.withUniswapV2Pair w inst s
-    let w ← Cambrian.Generated.Dispatch.ERC20.transfer w inst.m_token1 0#256 ctx to (Cambrian.Generated.Pure.mul_div _pre_m_balances_0 bal1 _pre_m_total_supply_1)
-    let s := w.storage.uniswapV2Pair inst
-    let w := Cambrian.Generated.World.withUniswapV2Pair w inst s
+    let ctx := { ctx with timestamp := w.block.timestamp }
+    let mut w := w
+    let s₀ := w.storage.uniswapV2Pair inst
+    w := Cambrian.WorldState.logCall w { depth := ctx.depth, source := UniswapV2Pair.address inst, target := inst.m_token0, value := 0#256, kind := (Cambrian.Generated.Call.ERC20_balanceOf (UniswapV2Pair.address inst)) }
+    let ctx' := { ctx with sender := UniswapV2Pair.address inst, value := 0#256, depth := ctx.depth + 1 }
+    let (_cam_w1, bal0) ← (match Cambrian.Generated.World.resolveERC20 w inst.m_token0 with
+      | some id' => (Except.ok (ERC20.Routes.balanceOf w id' ctx' (UniswapV2Pair.address inst)) : Except Cambrian.ThrowCode _)
+      | none => if Cambrian.Generated.World.claimed w inst.m_token0 then host.ERC20_balanceOf_inProgram w ctx' inst.m_token0 (UniswapV2Pair.address inst) else host.ERC20_balanceOf w ctx' inst.m_token0 (UniswapV2Pair.address inst))
+    w := _cam_w1
+    w := Cambrian.WorldState.logCall w { depth := ctx.depth, source := UniswapV2Pair.address inst, target := inst.m_token1, value := 0#256, kind := (Cambrian.Generated.Call.ERC20_balanceOf (UniswapV2Pair.address inst)) }
+    let ctx' := { ctx with sender := UniswapV2Pair.address inst, value := 0#256, depth := ctx.depth + 1 }
+    let (_cam_w2, bal1) ← (match Cambrian.Generated.World.resolveERC20 w inst.m_token1 with
+      | some id' => (Except.ok (ERC20.Routes.balanceOf w id' ctx' (UniswapV2Pair.address inst)) : Except Cambrian.ThrowCode _)
+      | none => if Cambrian.Generated.World.claimed w inst.m_token1 then host.ERC20_balanceOf_inProgram w ctx' inst.m_token1 (UniswapV2Pair.address inst) else host.ERC20_balanceOf w ctx' inst.m_token1 (UniswapV2Pair.address inst))
+    w := _cam_w2
+    let s₀ := w.storage.uniswapV2Pair inst
+    if !((Cambrian.AddressMap.lookup s₀.m_balances (UniswapV2Pair.address inst) |>.get!) > 0) then throw (Cambrian.ThrowCode.ofNat 110)
+    let s := s₀
+    let s := { s with m_total_supply := UniswapV2Pair.Members.M_m_total_supply.burn_payout s ctx w.block inst to bal0 bal1, m_reserve1 := UniswapV2Pair.Members.M_m_reserve1.burn_payout s ctx w.block inst to bal0 bal1, m_reserve0 := UniswapV2Pair.Members.M_m_reserve0.burn_payout s ctx w.block inst to bal0 bal1, m_price1_cumulative_last := UniswapV2Pair.Members.M_m_price1_cumulative_last.burn_payout s ctx w.block inst to bal0 bal1, m_price0_cumulative_last := UniswapV2Pair.Members.M_m_price0_cumulative_last.burn_payout s ctx w.block inst to bal0 bal1, m_k_last := UniswapV2Pair.Members.M_m_k_last.burn_payout s ctx w.block inst to bal0 bal1, m_block_timestamp_last := UniswapV2Pair.Members.M_m_block_timestamp_last.burn_payout s ctx w.block inst to bal0 bal1, m_balances := UniswapV2Pair.Members.M_m_balances.burn_payout s ctx w.block inst to bal0 bal1 }
+    w := Cambrian.Generated.World.withUniswapV2Pair w inst s
+    w := Cambrian.WorldState.logCall w { depth := ctx.depth, source := UniswapV2Pair.address inst, target := inst.m_token0, value := 0#256, kind := (Cambrian.Generated.Call.ERC20_transfer to (Cambrian.Generated.Pure.mul_div (Cambrian.AddressMap.lookup s₀.m_balances (UniswapV2Pair.address inst) |>.get!) bal0 s₀.m_total_supply)) }
+    let ctx' := { ctx with sender := UniswapV2Pair.address inst, value := 0#256, depth := ctx.depth + 1 }
+    let (_cam_w3, _) ← (match Cambrian.Generated.World.resolveERC20 w inst.m_token0 with
+      | some id' => (ERC20.Routes.transfer w id' ctx' to (Cambrian.Generated.Pure.mul_div (Cambrian.AddressMap.lookup s₀.m_balances (UniswapV2Pair.address inst) |>.get!) bal0 s₀.m_total_supply)).map (fun w' => (w', ()))
+      | none => if Cambrian.Generated.World.claimed w inst.m_token0 then (host.ERC20_transfer_inProgram w ctx' inst.m_token0 to (Cambrian.Generated.Pure.mul_div (Cambrian.AddressMap.lookup s₀.m_balances (UniswapV2Pair.address inst) |>.get!) bal0 s₀.m_total_supply)).map (fun w' => (w', ())) else (host.ERC20_transfer w ctx' inst.m_token0 to (Cambrian.Generated.Pure.mul_div (Cambrian.AddressMap.lookup s₀.m_balances (UniswapV2Pair.address inst) |>.get!) bal0 s₀.m_total_supply)).map (fun w' => (w', ())))
+    w := _cam_w3
+    w := Cambrian.WorldState.logCall w { depth := ctx.depth, source := UniswapV2Pair.address inst, target := inst.m_token1, value := 0#256, kind := (Cambrian.Generated.Call.ERC20_transfer to (Cambrian.Generated.Pure.mul_div (Cambrian.AddressMap.lookup s₀.m_balances (UniswapV2Pair.address inst) |>.get!) bal1 s₀.m_total_supply)) }
+    let ctx' := { ctx with sender := UniswapV2Pair.address inst, value := 0#256, depth := ctx.depth + 1 }
+    let (_cam_w4, _) ← (match Cambrian.Generated.World.resolveERC20 w inst.m_token1 with
+      | some id' => (ERC20.Routes.transfer w id' ctx' to (Cambrian.Generated.Pure.mul_div (Cambrian.AddressMap.lookup s₀.m_balances (UniswapV2Pair.address inst) |>.get!) bal1 s₀.m_total_supply)).map (fun w' => (w', ()))
+      | none => if Cambrian.Generated.World.claimed w inst.m_token1 then (host.ERC20_transfer_inProgram w ctx' inst.m_token1 to (Cambrian.Generated.Pure.mul_div (Cambrian.AddressMap.lookup s₀.m_balances (UniswapV2Pair.address inst) |>.get!) bal1 s₀.m_total_supply)).map (fun w' => (w', ())) else (host.ERC20_transfer w ctx' inst.m_token1 to (Cambrian.Generated.Pure.mul_div (Cambrian.AddressMap.lookup s₀.m_balances (UniswapV2Pair.address inst) |>.get!) bal1 s₀.m_total_supply)).map (fun w' => (w', ())))
+    w := _cam_w4
     pure w
-
 
 
 attribute [cambrian_route_simp] burn
 
-def burn.Pre (w : Cambrian.Generated.World) (inst : UniswapV2Pair.Identity) (ctx : Cambrian.MsgCtx) (to : Cambrian.Address) : Prop :=
-  (burn w inst ctx to).isOk = true
+def burn.Pre (host : Cambrian.Generated.Host) (w : Cambrian.Generated.World) (inst : UniswapV2Pair.Identity) (ctx : Cambrian.MsgCtx) (to : Cambrian.Address) : Prop :=
+  (burn host w inst ctx to).isOk = true
 
-instance (w : Cambrian.Generated.World) (inst : UniswapV2Pair.Identity) (ctx : Cambrian.MsgCtx) (to : Cambrian.Address) : Decidable (burn.Pre w inst ctx to) := by
+instance (host : Cambrian.Generated.Host) (w : Cambrian.Generated.World) (inst : UniswapV2Pair.Identity) (ctx : Cambrian.MsgCtx) (to : Cambrian.Address) : Decidable (burn.Pre host w inst ctx to) := by
   unfold burn.Pre; infer_instance
 
-theorem burn_isOk_iff (w : Cambrian.Generated.World) (inst : UniswapV2Pair.Identity) (ctx : Cambrian.MsgCtx) (to : Cambrian.Address) :
-    (burn w inst ctx to).isOk = true ↔ burn.Pre w inst ctx to := Iff.rfl
+theorem burn_isOk_iff (host : Cambrian.Generated.Host) (w : Cambrian.Generated.World) (inst : UniswapV2Pair.Identity) (ctx : Cambrian.MsgCtx) (to : Cambrian.Address) :
+    (burn host w inst ctx to).isOk = true ↔ burn.Pre host w inst ctx to := Iff.rfl
 
-def swap (w : Cambrian.Generated.World) (inst : UniswapV2Pair.Identity) (ctx : Cambrian.MsgCtx) (amount0_out : Nat) (amount1_out : Nat) (to : Cambrian.Address) (data : Cambrian.Bytes) : Cambrian.RouteResult (Cambrian.Generated.World) :=
+def swap (host : Cambrian.Generated.Host) (w : Cambrian.Generated.World) (inst : UniswapV2Pair.Identity) (ctx : Cambrian.MsgCtx) (amount0_out : Nat) (amount1_out : Nat) (to : Cambrian.Address) (data : Cambrian.Bytes) : Cambrian.RouteResult (Cambrian.Generated.World) :=
   do
-    let s := w.storage.uniswapV2Pair inst
-    if !(UniswapV2Pair.Local.swap_pre_0 s ctx inst amount0_out amount1_out to data) then throw (Cambrian.ThrowCode.ofNat 200)
-    if !(UniswapV2Pair.Local.swap_pre_1 s ctx inst amount0_out amount1_out to data) then throw (Cambrian.ThrowCode.ofNat 201)
-    if !(UniswapV2Pair.Local.swap_pre_2 s ctx inst amount0_out amount1_out to data) then throw (Cambrian.ThrowCode.ofNat 202)
-    let w := Cambrian.Generated.World.withUniswapV2Pair w inst s
-    let w ← Cambrian.Generated.Dispatch.ERC20.transfer w inst.m_token0 0#256 ctx to amount0_out
-    let s := w.storage.uniswapV2Pair inst
-    let w := Cambrian.Generated.World.withUniswapV2Pair w inst s
-    let w ← Cambrian.Generated.Dispatch.ERC20.transfer w inst.m_token1 0#256 ctx to amount1_out
-    let s := w.storage.uniswapV2Pair inst
-    let w := Cambrian.Generated.World.withUniswapV2Pair w inst s
-    let w ← (match Cambrian.WorldState.transfer w (UniswapV2Pair.address inst) (to) ((BitVec.ofNat 256 (0))) with
-    | .ok w' => Except.ok w'
-    | .error _ => throw (Cambrian.ThrowCode.ofNat 90))
-    let s := w.storage.uniswapV2Pair inst
-    let w := Cambrian.Generated.World.withUniswapV2Pair w inst s
-    let (w, bal0) ← Cambrian.Generated.Dispatch.ERC20.balanceOf w inst.m_token0 0#256 ctx (UniswapV2Pair.address inst)
-    let s := w.storage.uniswapV2Pair inst
-    let w := Cambrian.Generated.World.withUniswapV2Pair w inst s
-    let (w, bal1) ← Cambrian.Generated.Dispatch.ERC20.balanceOf w inst.m_token1 0#256 ctx (UniswapV2Pair.address inst)
-    let s := w.storage.uniswapV2Pair inst
-    if !(UniswapV2Pair.Local.swap_check_pre_0 s ctx inst amount0_out amount1_out to data bal0 bal1) then throw (Cambrian.ThrowCode.ofNat 203)
-    let s := { s with m_reserve1 := UniswapV2Pair.Members.M_m_reserve1.swap_check s ctx inst amount0_out amount1_out to data bal0 bal1, m_reserve0 := UniswapV2Pair.Members.M_m_reserve0.swap_check s ctx inst amount0_out amount1_out to data bal0 bal1, m_price1_cumulative_last := UniswapV2Pair.Members.M_m_price1_cumulative_last.swap_check s ctx inst amount0_out amount1_out to data bal0 bal1, m_price0_cumulative_last := UniswapV2Pair.Members.M_m_price0_cumulative_last.swap_check s ctx inst amount0_out amount1_out to data bal0 bal1, m_k_last := UniswapV2Pair.Members.M_m_k_last.swap_check s ctx inst amount0_out amount1_out to data bal0 bal1, m_block_timestamp_last := UniswapV2Pair.Members.M_m_block_timestamp_last.swap_check s ctx inst amount0_out amount1_out to data bal0 bal1 }
-    let w := Cambrian.Generated.World.withUniswapV2Pair w inst s
+    let ctx := { ctx with timestamp := w.block.timestamp }
+    let mut w := w
+    let s₀ := w.storage.uniswapV2Pair inst
+    if !((amount0_out > 0) || (amount1_out > 0)) then throw (Cambrian.ThrowCode.ofNat 200)
+    if !(amount0_out < s₀.m_reserve0) then throw (Cambrian.ThrowCode.ofNat 201)
+    if !(amount1_out < s₀.m_reserve1) then throw (Cambrian.ThrowCode.ofNat 202)
+    w := Cambrian.WorldState.logCall w { depth := ctx.depth, source := UniswapV2Pair.address inst, target := inst.m_token0, value := 0#256, kind := (Cambrian.Generated.Call.ERC20_transfer to amount0_out) }
+    let ctx' := { ctx with sender := UniswapV2Pair.address inst, value := 0#256, depth := ctx.depth + 1 }
+    let (_cam_w1, _) ← (match Cambrian.Generated.World.resolveERC20 w inst.m_token0 with
+      | some id' => (ERC20.Routes.transfer w id' ctx' to amount0_out).map (fun w' => (w', ()))
+      | none => if Cambrian.Generated.World.claimed w inst.m_token0 then (host.ERC20_transfer_inProgram w ctx' inst.m_token0 to amount0_out).map (fun w' => (w', ())) else (host.ERC20_transfer w ctx' inst.m_token0 to amount0_out).map (fun w' => (w', ())))
+    w := _cam_w1
+    w := Cambrian.WorldState.logCall w { depth := ctx.depth, source := UniswapV2Pair.address inst, target := inst.m_token1, value := 0#256, kind := (Cambrian.Generated.Call.ERC20_transfer to amount1_out) }
+    let ctx' := { ctx with sender := UniswapV2Pair.address inst, value := 0#256, depth := ctx.depth + 1 }
+    let (_cam_w2, _) ← (match Cambrian.Generated.World.resolveERC20 w inst.m_token1 with
+      | some id' => (ERC20.Routes.transfer w id' ctx' to amount1_out).map (fun w' => (w', ()))
+      | none => if Cambrian.Generated.World.claimed w inst.m_token1 then (host.ERC20_transfer_inProgram w ctx' inst.m_token1 to amount1_out).map (fun w' => (w', ())) else (host.ERC20_transfer w ctx' inst.m_token1 to amount1_out).map (fun w' => (w', ())))
+    w := _cam_w2
+    let s₀ := w.storage.uniswapV2Pair inst
+    -- calldata is not modelled on Lean
+    w := Cambrian.WorldState.logCall w { depth := ctx.depth, source := UniswapV2Pair.address inst, target := to, value := (BitVec.ofNat 256 0), kind := Cambrian.Generated.Call.raw }
+    let ctx' := { ctx with sender := UniswapV2Pair.address inst, value := (BitVec.ofNat 256 0), depth := ctx.depth + 1 }
+    w ← (if Cambrian.Generated.World.claimed w to then (match Cambrian.WorldState.transfer w (UniswapV2Pair.address inst) to (BitVec.ofNat 256 0) with | .ok w' => host.rawInProgram w' ctx' to | .error e => .error (Cambrian.WorldState.transferThrowCode e)) else (match Cambrian.WorldState.transfer w (UniswapV2Pair.address inst) to (BitVec.ofNat 256 0) with | .ok w' => host.raw w' ctx' to | .error e => .error (Cambrian.WorldState.transferThrowCode e)))
+    w := Cambrian.WorldState.logCall w { depth := ctx.depth, source := UniswapV2Pair.address inst, target := inst.m_token0, value := 0#256, kind := (Cambrian.Generated.Call.ERC20_balanceOf (UniswapV2Pair.address inst)) }
+    let ctx' := { ctx with sender := UniswapV2Pair.address inst, value := 0#256, depth := ctx.depth + 1 }
+    let (_cam_w3, bal0) ← (match Cambrian.Generated.World.resolveERC20 w inst.m_token0 with
+      | some id' => (Except.ok (ERC20.Routes.balanceOf w id' ctx' (UniswapV2Pair.address inst)) : Except Cambrian.ThrowCode _)
+      | none => if Cambrian.Generated.World.claimed w inst.m_token0 then host.ERC20_balanceOf_inProgram w ctx' inst.m_token0 (UniswapV2Pair.address inst) else host.ERC20_balanceOf w ctx' inst.m_token0 (UniswapV2Pair.address inst))
+    w := _cam_w3
+    w := Cambrian.WorldState.logCall w { depth := ctx.depth, source := UniswapV2Pair.address inst, target := inst.m_token1, value := 0#256, kind := (Cambrian.Generated.Call.ERC20_balanceOf (UniswapV2Pair.address inst)) }
+    let ctx' := { ctx with sender := UniswapV2Pair.address inst, value := 0#256, depth := ctx.depth + 1 }
+    let (_cam_w4, bal1) ← (match Cambrian.Generated.World.resolveERC20 w inst.m_token1 with
+      | some id' => (Except.ok (ERC20.Routes.balanceOf w id' ctx' (UniswapV2Pair.address inst)) : Except Cambrian.ThrowCode _)
+      | none => if Cambrian.Generated.World.claimed w inst.m_token1 then host.ERC20_balanceOf_inProgram w ctx' inst.m_token1 (UniswapV2Pair.address inst) else host.ERC20_balanceOf w ctx' inst.m_token1 (UniswapV2Pair.address inst))
+    w := _cam_w4
+    let s₀ := w.storage.uniswapV2Pair inst
+    if !(Cambrian.Generated.Pure.k_holds bal0 bal1 s₀.m_reserve0 s₀.m_reserve1 amount0_out amount1_out) then throw (Cambrian.ThrowCode.ofNat 203)
+    let s := s₀
+    let s := { s with m_reserve1 := UniswapV2Pair.Members.M_m_reserve1.swap_check s ctx w.block inst amount0_out amount1_out to data bal0 bal1, m_reserve0 := UniswapV2Pair.Members.M_m_reserve0.swap_check s ctx w.block inst amount0_out amount1_out to data bal0 bal1, m_price1_cumulative_last := UniswapV2Pair.Members.M_m_price1_cumulative_last.swap_check s ctx w.block inst amount0_out amount1_out to data bal0 bal1, m_price0_cumulative_last := UniswapV2Pair.Members.M_m_price0_cumulative_last.swap_check s ctx w.block inst amount0_out amount1_out to data bal0 bal1, m_k_last := UniswapV2Pair.Members.M_m_k_last.swap_check s ctx w.block inst amount0_out amount1_out to data bal0 bal1, m_block_timestamp_last := UniswapV2Pair.Members.M_m_block_timestamp_last.swap_check s ctx w.block inst amount0_out amount1_out to data bal0 bal1 }
+    w := Cambrian.Generated.World.withUniswapV2Pair w inst s
     pure w
-
 
 
 attribute [cambrian_route_simp] swap
 
-def swap.Pre (w : Cambrian.Generated.World) (inst : UniswapV2Pair.Identity) (ctx : Cambrian.MsgCtx) (amount0_out : Nat) (amount1_out : Nat) (to : Cambrian.Address) (data : Cambrian.Bytes) : Prop :=
-  (swap w inst ctx amount0_out amount1_out to data).isOk = true
+def swap.Pre (host : Cambrian.Generated.Host) (w : Cambrian.Generated.World) (inst : UniswapV2Pair.Identity) (ctx : Cambrian.MsgCtx) (amount0_out : Nat) (amount1_out : Nat) (to : Cambrian.Address) (data : Cambrian.Bytes) : Prop :=
+  (swap host w inst ctx amount0_out amount1_out to data).isOk = true
 
-instance (w : Cambrian.Generated.World) (inst : UniswapV2Pair.Identity) (ctx : Cambrian.MsgCtx) (amount0_out : Nat) (amount1_out : Nat) (to : Cambrian.Address) (data : Cambrian.Bytes) : Decidable (swap.Pre w inst ctx amount0_out amount1_out to data) := by
+instance (host : Cambrian.Generated.Host) (w : Cambrian.Generated.World) (inst : UniswapV2Pair.Identity) (ctx : Cambrian.MsgCtx) (amount0_out : Nat) (amount1_out : Nat) (to : Cambrian.Address) (data : Cambrian.Bytes) : Decidable (swap.Pre host w inst ctx amount0_out amount1_out to data) := by
   unfold swap.Pre; infer_instance
 
-theorem swap_isOk_iff (w : Cambrian.Generated.World) (inst : UniswapV2Pair.Identity) (ctx : Cambrian.MsgCtx) (amount0_out : Nat) (amount1_out : Nat) (to : Cambrian.Address) (data : Cambrian.Bytes) :
-    (swap w inst ctx amount0_out amount1_out to data).isOk = true ↔ swap.Pre w inst ctx amount0_out amount1_out to data := Iff.rfl
+theorem swap_isOk_iff (host : Cambrian.Generated.Host) (w : Cambrian.Generated.World) (inst : UniswapV2Pair.Identity) (ctx : Cambrian.MsgCtx) (amount0_out : Nat) (amount1_out : Nat) (to : Cambrian.Address) (data : Cambrian.Bytes) :
+    (swap host w inst ctx amount0_out amount1_out to data).isOk = true ↔ swap.Pre host w inst ctx amount0_out amount1_out to data := Iff.rfl
 
-def sync (w : Cambrian.Generated.World) (inst : UniswapV2Pair.Identity) (ctx : Cambrian.MsgCtx) : Cambrian.RouteResult (Cambrian.Generated.World) :=
+def sync (host : Cambrian.Generated.Host) (w : Cambrian.Generated.World) (inst : UniswapV2Pair.Identity) (ctx : Cambrian.MsgCtx) : Cambrian.RouteResult (Cambrian.Generated.World) :=
   do
-    let s := w.storage.uniswapV2Pair inst
-    let w := Cambrian.Generated.World.withUniswapV2Pair w inst s
-    let (w, bal0) ← Cambrian.Generated.Dispatch.ERC20.balanceOf w inst.m_token0 0#256 ctx (UniswapV2Pair.address inst)
-    let s := w.storage.uniswapV2Pair inst
-    let w := Cambrian.Generated.World.withUniswapV2Pair w inst s
-    let (w, bal1) ← Cambrian.Generated.Dispatch.ERC20.balanceOf w inst.m_token1 0#256 ctx (UniswapV2Pair.address inst)
-    let s := w.storage.uniswapV2Pair inst
-    let s := { s with m_reserve1 := UniswapV2Pair.Members.M_m_reserve1.sync_commit s ctx inst bal0 bal1, m_reserve0 := UniswapV2Pair.Members.M_m_reserve0.sync_commit s ctx inst bal0 bal1, m_price1_cumulative_last := UniswapV2Pair.Members.M_m_price1_cumulative_last.sync_commit s ctx inst bal0 bal1, m_price0_cumulative_last := UniswapV2Pair.Members.M_m_price0_cumulative_last.sync_commit s ctx inst bal0 bal1, m_k_last := UniswapV2Pair.Members.M_m_k_last.sync_commit s ctx inst bal0 bal1, m_block_timestamp_last := UniswapV2Pair.Members.M_m_block_timestamp_last.sync_commit s ctx inst bal0 bal1 }
-    let w := Cambrian.Generated.World.withUniswapV2Pair w inst s
+    let ctx := { ctx with timestamp := w.block.timestamp }
+    let mut w := w
+    let s₀ := w.storage.uniswapV2Pair inst
+    w := Cambrian.WorldState.logCall w { depth := ctx.depth, source := UniswapV2Pair.address inst, target := inst.m_token0, value := 0#256, kind := (Cambrian.Generated.Call.ERC20_balanceOf (UniswapV2Pair.address inst)) }
+    let ctx' := { ctx with sender := UniswapV2Pair.address inst, value := 0#256, depth := ctx.depth + 1 }
+    let (_cam_w1, bal0) ← (match Cambrian.Generated.World.resolveERC20 w inst.m_token0 with
+      | some id' => (Except.ok (ERC20.Routes.balanceOf w id' ctx' (UniswapV2Pair.address inst)) : Except Cambrian.ThrowCode _)
+      | none => if Cambrian.Generated.World.claimed w inst.m_token0 then host.ERC20_balanceOf_inProgram w ctx' inst.m_token0 (UniswapV2Pair.address inst) else host.ERC20_balanceOf w ctx' inst.m_token0 (UniswapV2Pair.address inst))
+    w := _cam_w1
+    w := Cambrian.WorldState.logCall w { depth := ctx.depth, source := UniswapV2Pair.address inst, target := inst.m_token1, value := 0#256, kind := (Cambrian.Generated.Call.ERC20_balanceOf (UniswapV2Pair.address inst)) }
+    let ctx' := { ctx with sender := UniswapV2Pair.address inst, value := 0#256, depth := ctx.depth + 1 }
+    let (_cam_w2, bal1) ← (match Cambrian.Generated.World.resolveERC20 w inst.m_token1 with
+      | some id' => (Except.ok (ERC20.Routes.balanceOf w id' ctx' (UniswapV2Pair.address inst)) : Except Cambrian.ThrowCode _)
+      | none => if Cambrian.Generated.World.claimed w inst.m_token1 then host.ERC20_balanceOf_inProgram w ctx' inst.m_token1 (UniswapV2Pair.address inst) else host.ERC20_balanceOf w ctx' inst.m_token1 (UniswapV2Pair.address inst))
+    w := _cam_w2
+    let s₀ := w.storage.uniswapV2Pair inst
+    let s := s₀
+    let s := { s with m_reserve1 := UniswapV2Pair.Members.M_m_reserve1.sync_commit s ctx w.block inst bal0 bal1, m_reserve0 := UniswapV2Pair.Members.M_m_reserve0.sync_commit s ctx w.block inst bal0 bal1, m_price1_cumulative_last := UniswapV2Pair.Members.M_m_price1_cumulative_last.sync_commit s ctx w.block inst bal0 bal1, m_price0_cumulative_last := UniswapV2Pair.Members.M_m_price0_cumulative_last.sync_commit s ctx w.block inst bal0 bal1, m_k_last := UniswapV2Pair.Members.M_m_k_last.sync_commit s ctx w.block inst bal0 bal1, m_block_timestamp_last := UniswapV2Pair.Members.M_m_block_timestamp_last.sync_commit s ctx w.block inst bal0 bal1 }
+    w := Cambrian.Generated.World.withUniswapV2Pair w inst s
     pure w
-
 
 
 attribute [cambrian_route_simp] sync
 
-def sync.Pre (w : Cambrian.Generated.World) (inst : UniswapV2Pair.Identity) (ctx : Cambrian.MsgCtx) : Prop :=
-  (sync w inst ctx).isOk = true
+def sync.Pre (host : Cambrian.Generated.Host) (w : Cambrian.Generated.World) (inst : UniswapV2Pair.Identity) (ctx : Cambrian.MsgCtx) : Prop :=
+  (sync host w inst ctx).isOk = true
 
-instance (w : Cambrian.Generated.World) (inst : UniswapV2Pair.Identity) (ctx : Cambrian.MsgCtx) : Decidable (sync.Pre w inst ctx) := by
+instance (host : Cambrian.Generated.Host) (w : Cambrian.Generated.World) (inst : UniswapV2Pair.Identity) (ctx : Cambrian.MsgCtx) : Decidable (sync.Pre host w inst ctx) := by
   unfold sync.Pre; infer_instance
 
-theorem sync_isOk_iff (w : Cambrian.Generated.World) (inst : UniswapV2Pair.Identity) (ctx : Cambrian.MsgCtx) :
-    (sync w inst ctx).isOk = true ↔ sync.Pre w inst ctx := Iff.rfl
+theorem sync_isOk_iff (host : Cambrian.Generated.Host) (w : Cambrian.Generated.World) (inst : UniswapV2Pair.Identity) (ctx : Cambrian.MsgCtx) :
+    (sync host w inst ctx).isOk = true ↔ sync.Pre host w inst ctx := Iff.rfl
 
-def skim (w : Cambrian.Generated.World) (inst : UniswapV2Pair.Identity) (ctx : Cambrian.MsgCtx) (to : Cambrian.Address) : Cambrian.RouteResult (Cambrian.Generated.World) :=
+def skim (host : Cambrian.Generated.Host) (w : Cambrian.Generated.World) (inst : UniswapV2Pair.Identity) (ctx : Cambrian.MsgCtx) (to : Cambrian.Address) : Cambrian.RouteResult (Cambrian.Generated.World) :=
   do
-    let s := w.storage.uniswapV2Pair inst
-    let w := Cambrian.Generated.World.withUniswapV2Pair w inst s
-    let (w, bal0) ← Cambrian.Generated.Dispatch.ERC20.balanceOf w inst.m_token0 0#256 ctx (UniswapV2Pair.address inst)
-    let s := w.storage.uniswapV2Pair inst
-    let w := Cambrian.Generated.World.withUniswapV2Pair w inst s
-    let (w, bal1) ← Cambrian.Generated.Dispatch.ERC20.balanceOf w inst.m_token1 0#256 ctx (UniswapV2Pair.address inst)
-    let s := w.storage.uniswapV2Pair inst
-    if !(UniswapV2Pair.Local.skim_sweep_pre_0 s ctx inst to bal0 bal1) then throw (Cambrian.ThrowCode.ofNat 130)
-    let _pre_m_reserve0_0 := s.m_reserve0
-    let _pre_m_reserve1_1 := s.m_reserve1
-    let s := { s with m_reserve1 := UniswapV2Pair.Members.M_m_reserve1.skim_sweep s ctx inst to bal0 bal1, m_reserve0 := UniswapV2Pair.Members.M_m_reserve0.skim_sweep s ctx inst to bal0 bal1 }
-    let w := Cambrian.Generated.World.withUniswapV2Pair w inst s
-    let w ← Cambrian.Generated.Dispatch.ERC20.transfer w inst.m_token0 0#256 ctx to (bal0 - _pre_m_reserve0_0)
-    let s := w.storage.uniswapV2Pair inst
-    let w := Cambrian.Generated.World.withUniswapV2Pair w inst s
-    let w ← Cambrian.Generated.Dispatch.ERC20.transfer w inst.m_token1 0#256 ctx to (bal1 - _pre_m_reserve1_1)
-    let s := w.storage.uniswapV2Pair inst
-    let w := Cambrian.Generated.World.withUniswapV2Pair w inst s
+    let ctx := { ctx with timestamp := w.block.timestamp }
+    let mut w := w
+    let s₀ := w.storage.uniswapV2Pair inst
+    w := Cambrian.WorldState.logCall w { depth := ctx.depth, source := UniswapV2Pair.address inst, target := inst.m_token0, value := 0#256, kind := (Cambrian.Generated.Call.ERC20_balanceOf (UniswapV2Pair.address inst)) }
+    let ctx' := { ctx with sender := UniswapV2Pair.address inst, value := 0#256, depth := ctx.depth + 1 }
+    let (_cam_w1, bal0) ← (match Cambrian.Generated.World.resolveERC20 w inst.m_token0 with
+      | some id' => (Except.ok (ERC20.Routes.balanceOf w id' ctx' (UniswapV2Pair.address inst)) : Except Cambrian.ThrowCode _)
+      | none => if Cambrian.Generated.World.claimed w inst.m_token0 then host.ERC20_balanceOf_inProgram w ctx' inst.m_token0 (UniswapV2Pair.address inst) else host.ERC20_balanceOf w ctx' inst.m_token0 (UniswapV2Pair.address inst))
+    w := _cam_w1
+    w := Cambrian.WorldState.logCall w { depth := ctx.depth, source := UniswapV2Pair.address inst, target := inst.m_token1, value := 0#256, kind := (Cambrian.Generated.Call.ERC20_balanceOf (UniswapV2Pair.address inst)) }
+    let ctx' := { ctx with sender := UniswapV2Pair.address inst, value := 0#256, depth := ctx.depth + 1 }
+    let (_cam_w2, bal1) ← (match Cambrian.Generated.World.resolveERC20 w inst.m_token1 with
+      | some id' => (Except.ok (ERC20.Routes.balanceOf w id' ctx' (UniswapV2Pair.address inst)) : Except Cambrian.ThrowCode _)
+      | none => if Cambrian.Generated.World.claimed w inst.m_token1 then host.ERC20_balanceOf_inProgram w ctx' inst.m_token1 (UniswapV2Pair.address inst) else host.ERC20_balanceOf w ctx' inst.m_token1 (UniswapV2Pair.address inst))
+    w := _cam_w2
+    let s₀ := w.storage.uniswapV2Pair inst
+    if !((bal0 ≥ s₀.m_reserve0) && (bal1 ≥ s₀.m_reserve1)) then throw (Cambrian.ThrowCode.ofNat 130)
+    let s := s₀
+    let s := { s with m_reserve1 := UniswapV2Pair.Members.M_m_reserve1.skim_sweep s ctx w.block inst to bal0 bal1, m_reserve0 := UniswapV2Pair.Members.M_m_reserve0.skim_sweep s ctx w.block inst to bal0 bal1 }
+    w := Cambrian.Generated.World.withUniswapV2Pair w inst s
+    w := Cambrian.WorldState.logCall w { depth := ctx.depth, source := UniswapV2Pair.address inst, target := inst.m_token0, value := 0#256, kind := (Cambrian.Generated.Call.ERC20_transfer to (bal0 - s₀.m_reserve0)) }
+    let ctx' := { ctx with sender := UniswapV2Pair.address inst, value := 0#256, depth := ctx.depth + 1 }
+    let (_cam_w3, _) ← (match Cambrian.Generated.World.resolveERC20 w inst.m_token0 with
+      | some id' => (ERC20.Routes.transfer w id' ctx' to (bal0 - s₀.m_reserve0)).map (fun w' => (w', ()))
+      | none => if Cambrian.Generated.World.claimed w inst.m_token0 then (host.ERC20_transfer_inProgram w ctx' inst.m_token0 to (bal0 - s₀.m_reserve0)).map (fun w' => (w', ())) else (host.ERC20_transfer w ctx' inst.m_token0 to (bal0 - s₀.m_reserve0)).map (fun w' => (w', ())))
+    w := _cam_w3
+    w := Cambrian.WorldState.logCall w { depth := ctx.depth, source := UniswapV2Pair.address inst, target := inst.m_token1, value := 0#256, kind := (Cambrian.Generated.Call.ERC20_transfer to (bal1 - s₀.m_reserve1)) }
+    let ctx' := { ctx with sender := UniswapV2Pair.address inst, value := 0#256, depth := ctx.depth + 1 }
+    let (_cam_w4, _) ← (match Cambrian.Generated.World.resolveERC20 w inst.m_token1 with
+      | some id' => (ERC20.Routes.transfer w id' ctx' to (bal1 - s₀.m_reserve1)).map (fun w' => (w', ()))
+      | none => if Cambrian.Generated.World.claimed w inst.m_token1 then (host.ERC20_transfer_inProgram w ctx' inst.m_token1 to (bal1 - s₀.m_reserve1)).map (fun w' => (w', ())) else (host.ERC20_transfer w ctx' inst.m_token1 to (bal1 - s₀.m_reserve1)).map (fun w' => (w', ())))
+    w := _cam_w4
     pure w
-
 
 
 attribute [cambrian_route_simp] skim
 
-def skim.Pre (w : Cambrian.Generated.World) (inst : UniswapV2Pair.Identity) (ctx : Cambrian.MsgCtx) (to : Cambrian.Address) : Prop :=
-  (skim w inst ctx to).isOk = true
+def skim.Pre (host : Cambrian.Generated.Host) (w : Cambrian.Generated.World) (inst : UniswapV2Pair.Identity) (ctx : Cambrian.MsgCtx) (to : Cambrian.Address) : Prop :=
+  (skim host w inst ctx to).isOk = true
 
-instance (w : Cambrian.Generated.World) (inst : UniswapV2Pair.Identity) (ctx : Cambrian.MsgCtx) (to : Cambrian.Address) : Decidable (skim.Pre w inst ctx to) := by
+instance (host : Cambrian.Generated.Host) (w : Cambrian.Generated.World) (inst : UniswapV2Pair.Identity) (ctx : Cambrian.MsgCtx) (to : Cambrian.Address) : Decidable (skim.Pre host w inst ctx to) := by
   unfold skim.Pre; infer_instance
 
-theorem skim_isOk_iff (w : Cambrian.Generated.World) (inst : UniswapV2Pair.Identity) (ctx : Cambrian.MsgCtx) (to : Cambrian.Address) :
-    (skim w inst ctx to).isOk = true ↔ skim.Pre w inst ctx to := Iff.rfl
+theorem skim_isOk_iff (host : Cambrian.Generated.Host) (w : Cambrian.Generated.World) (inst : UniswapV2Pair.Identity) (ctx : Cambrian.MsgCtx) (to : Cambrian.Address) :
+    (skim host w inst ctx to).isOk = true ↔ skim.Pre host w inst ctx to := Iff.rfl
 
 def getReserves (w : Cambrian.Generated.World) (inst : UniswapV2Pair.Identity) (ctx : Cambrian.MsgCtx) : Cambrian.Generated.World × (Nat × Nat × Nat) :=
-  let s := w.storage.uniswapV2Pair inst
-  let (s, payload) := UniswapV2Pair.Local.getReserves s ctx inst
-  (Cambrian.Generated.World.withUniswapV2Pair w inst s, payload)
-
+  Id.run do
+    let ctx := { ctx with timestamp := w.block.timestamp }
+    let s₀ := w.storage.uniswapV2Pair inst
+    return (w, (s₀.m_reserve0, s₀.m_reserve1, s₀.m_block_timestamp_last))
 
 
 attribute [cambrian_route_simp] getReserves
 
 def balanceOf (w : Cambrian.Generated.World) (inst : UniswapV2Pair.Identity) (ctx : Cambrian.MsgCtx) (owner : Cambrian.Address) : Cambrian.Generated.World × Nat :=
-  let s := w.storage.uniswapV2Pair inst
-  let (s, payload) := UniswapV2Pair.Local.balanceOf s ctx inst owner
-  (Cambrian.Generated.World.withUniswapV2Pair w inst s, payload)
-
+  Id.run do
+    let ctx := { ctx with timestamp := w.block.timestamp }
+    let s₀ := w.storage.uniswapV2Pair inst
+    return (w, (Cambrian.Generated.Pure.lp_balance s₀.m_balances owner))
 
 
 attribute [cambrian_route_simp] balanceOf
 
 def totalSupply (w : Cambrian.Generated.World) (inst : UniswapV2Pair.Identity) (ctx : Cambrian.MsgCtx) : Cambrian.Generated.World × Nat :=
-  let s := w.storage.uniswapV2Pair inst
-  let (s, payload) := UniswapV2Pair.Local.totalSupply s ctx inst
-  (Cambrian.Generated.World.withUniswapV2Pair w inst s, payload)
-
+  Id.run do
+    let ctx := { ctx with timestamp := w.block.timestamp }
+    let s₀ := w.storage.uniswapV2Pair inst
+    return (w, s₀.m_total_supply)
 
 
 attribute [cambrian_route_simp] totalSupply
 
 def token0 (w : Cambrian.Generated.World) (inst : UniswapV2Pair.Identity) (ctx : Cambrian.MsgCtx) : Cambrian.Generated.World × Cambrian.Address :=
-  let s := w.storage.uniswapV2Pair inst
-  let (s, payload) := UniswapV2Pair.Local.token0 s ctx inst
-  (Cambrian.Generated.World.withUniswapV2Pair w inst s, payload)
-
+  Id.run do
+    let ctx := { ctx with timestamp := w.block.timestamp }
+    let s₀ := w.storage.uniswapV2Pair inst
+    return (w, inst.m_token0)
 
 
 attribute [cambrian_route_simp] token0
 
 def token1 (w : Cambrian.Generated.World) (inst : UniswapV2Pair.Identity) (ctx : Cambrian.MsgCtx) : Cambrian.Generated.World × Cambrian.Address :=
-  let s := w.storage.uniswapV2Pair inst
-  let (s, payload) := UniswapV2Pair.Local.token1 s ctx inst
-  (Cambrian.Generated.World.withUniswapV2Pair w inst s, payload)
-
+  Id.run do
+    let ctx := { ctx with timestamp := w.block.timestamp }
+    let s₀ := w.storage.uniswapV2Pair inst
+    return (w, inst.m_token1)
 
 
 attribute [cambrian_route_simp] token1
 
 def kLast (w : Cambrian.Generated.World) (inst : UniswapV2Pair.Identity) (ctx : Cambrian.MsgCtx) : Cambrian.Generated.World × Nat :=
-  let s := w.storage.uniswapV2Pair inst
-  let (s, payload) := UniswapV2Pair.Local.kLast s ctx inst
-  (Cambrian.Generated.World.withUniswapV2Pair w inst s, payload)
-
+  Id.run do
+    let ctx := { ctx with timestamp := w.block.timestamp }
+    let s₀ := w.storage.uniswapV2Pair inst
+    return (w, s₀.m_k_last)
 
 
 attribute [cambrian_route_simp] kLast
 
 def price0CumulativeLast (w : Cambrian.Generated.World) (inst : UniswapV2Pair.Identity) (ctx : Cambrian.MsgCtx) : Cambrian.Generated.World × Nat :=
-  let s := w.storage.uniswapV2Pair inst
-  let (s, payload) := UniswapV2Pair.Local.price0CumulativeLast s ctx inst
-  (Cambrian.Generated.World.withUniswapV2Pair w inst s, payload)
-
+  Id.run do
+    let ctx := { ctx with timestamp := w.block.timestamp }
+    let s₀ := w.storage.uniswapV2Pair inst
+    return (w, s₀.m_price0_cumulative_last)
 
 
 attribute [cambrian_route_simp] price0CumulativeLast
 
 def price1CumulativeLast (w : Cambrian.Generated.World) (inst : UniswapV2Pair.Identity) (ctx : Cambrian.MsgCtx) : Cambrian.Generated.World × Nat :=
-  let s := w.storage.uniswapV2Pair inst
-  let (s, payload) := UniswapV2Pair.Local.price1CumulativeLast s ctx inst
-  (Cambrian.Generated.World.withUniswapV2Pair w inst s, payload)
-
+  Id.run do
+    let ctx := { ctx with timestamp := w.block.timestamp }
+    let s₀ := w.storage.uniswapV2Pair inst
+    return (w, s₀.m_price1_cumulative_last)
 
 
 attribute [cambrian_route_simp] price1CumulativeLast

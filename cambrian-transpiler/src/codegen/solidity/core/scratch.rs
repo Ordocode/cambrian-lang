@@ -3,9 +3,8 @@
 
 //! EVM codegen — per-emission scratch state (temp names, let-binding stack).
 
-use crate::ast::{Expr, Type};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 thread_local! {
     /// Test-codegen bridge: `generate_evm_tests` resets this once per program.
@@ -14,68 +13,112 @@ thread_local! {
 
 /// Per-program emission scratch: temp counter and let-binding type stack.
 pub struct EmitScratch {
-    pub tmp_cnt: u32,
     let_binding_types: HashMap<String, Vec<String>>,
-    /// Stack of component local names for `let name = (a, b, …)` bindings.
-    tuple_binding_components: HashMap<String, Vec<Vec<String>>>,
-    /// Stack of `(enum_name, variant_name)` for payload-enum `let` bindings.
-    payload_enum_bindings: HashMap<String, Vec<(String, String)>>,
-    hoisted_locals: HashMap<String, String>,
-    /// Stack of inlined HashMap expressions for route-level `let`
-    /// bindings that cannot become Solidity locals.
-    hashmap_alias_exprs: HashMap<String, Vec<Expr>>,
     /// Set when a route action emits `revert(...)` without binding locals
     /// (e.g. unsupported `let v = evm::unknown(...)`). Later `return` actions
     /// in the same route are skipped to avoid undeclared identifiers.
     route_unreachable: bool,
-    /// Member transform currently being lowered (`emit_transforms_sol`).
-    transform_member_name: Vec<String>,
-    transform_member_ty: Vec<Type>,
+    /// Entity member Solidity types for the active route (named-send sig inference).
+    entity_member_types: HashMap<String, String>,
+    /// `(op tag, Solidity type)` of every wrapping helper referenced so far;
+    /// emitted once at file scope after the program body is generated.
+    wrapping_helpers: BTreeSet<(u8, String)>,
+    /// `(owning entity, Solidity type)` of every structural-equality helper
+    /// referenced so far; `None` owner means file scope.
+    eq_helpers: BTreeSet<(Option<String>, String)>,
+    /// `(owning entity, function name)` of every outlined `@macro` function,
+    /// with its text; emitted in the entity's contract.
+    macro_fns: std::collections::BTreeMap<(String, String), String>,
+    /// The signatures seen for each `(entity, macro function base name)`.
+    macro_sigs: HashMap<(String, String), Vec<String>>,
 }
 
 impl EmitScratch {
     pub fn new() -> Self {
         Self {
-            tmp_cnt: 0,
             let_binding_types: HashMap::new(),
-            tuple_binding_components: HashMap::new(),
-            payload_enum_bindings: HashMap::new(),
-            hoisted_locals: HashMap::new(),
-            hashmap_alias_exprs: HashMap::new(),
             route_unreachable: false,
-            transform_member_name: Vec::new(),
-            transform_member_ty: Vec::new(),
+            entity_member_types: HashMap::new(),
+            wrapping_helpers: BTreeSet::new(),
+            eq_helpers: BTreeSet::new(),
+            macro_fns: std::collections::BTreeMap::new(),
+            macro_sigs: HashMap::new(),
         }
+    }
+
+    /// The function name for macro `base` with signature `sig` in `entity`,
+    /// and whether its text is still to be recorded: each distinct signature
+    /// of one macro gets its own function (`base`, `base_2`, ...).
+    pub fn macro_fn_name(&mut self, entity: &str, base: &str, sig: &str) -> (String, bool) {
+        let sigs = self.macro_sigs.entry((entity.to_owned(), base.to_owned())).or_default();
+        if let Some(i) = sigs.iter().position(|s| s == sig) {
+            let name = if i == 0 { base.to_owned() } else { format!("{base}_{}", i + 1) };
+            return (name, false);
+        }
+        sigs.push(sig.to_owned());
+        let i = sigs.len() - 1;
+        (if i == 0 { base.to_owned() } else { format!("{base}_{}", i + 1) }, true)
+    }
+
+    pub fn record_macro_fn(&mut self, entity: &str, name: &str, text: String) {
+        self.macro_fns.entry((entity.to_owned(), name.to_owned())).or_insert(text);
+    }
+
+    /// The outlined macro functions of `entity`, by name.
+    pub fn take_macro_fns(&mut self, entity: &str) -> Vec<String> {
+        let keys: Vec<_> = self.macro_fns.keys().filter(|(e, _)| e == entity).cloned().collect();
+        keys.into_iter().filter_map(|k| self.macro_fns.remove(&k)).collect()
+    }
+
+    pub fn record_wrapping_helper(&mut self, tag: u8, sol_ty: &str) {
+        self.wrapping_helpers.insert((tag, sol_ty.to_string()));
+    }
+
+    pub fn record_eq_helper(&mut self, owner: Option<String>, sol_ty: String) {
+        self.eq_helpers.insert((owner, sol_ty));
+    }
+
+    pub fn take_eq_helpers(&mut self, owner: &Option<String>) -> BTreeSet<String> {
+        let (mine, rest): (BTreeSet<_>, BTreeSet<_>) = std::mem::take(&mut self.eq_helpers)
+            .into_iter()
+            .partition(|(o, _)| o == owner);
+        self.eq_helpers = rest;
+        mine.into_iter().map(|(_, t)| t).collect()
+    }
+
+    pub fn take_wrapping_helpers(&mut self) -> BTreeSet<(u8, String)> {
+        std::mem::take(&mut self.wrapping_helpers)
+    }
+
+    /// The structural-equality helper types recorded for `owner`, kept.
+    pub fn eq_helper_types(&self, owner: &Option<String>) -> BTreeSet<String> {
+        self.eq_helpers.iter().filter(|(o, _)| o == owner).map(|(_, t)| t.clone()).collect()
+    }
+
+    /// The wrapping helpers recorded so far, kept.
+    pub fn wrapping_helper_set(&self) -> BTreeSet<(u8, String)> {
+        self.wrapping_helpers.clone()
+    }
+
+    /// Adds the helper records of a scratch another printer used.
+    pub fn absorb_helpers(&mut self, other: &EmitScratch) {
+        self.wrapping_helpers.extend(other.wrapping_helpers.iter().cloned());
+        self.eq_helpers.extend(other.eq_helpers.iter().cloned());
+        for (k, v) in &other.macro_fns {
+            self.macro_fns.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+    }
+
+    pub fn set_entity_member_types(&mut self, types: HashMap<String, String>) {
+        self.entity_member_types = types;
+    }
+
+    pub fn clear_entity_member_types(&mut self) {
+        self.entity_member_types.clear();
     }
 
     pub fn clear_route_unreachable(&mut self) {
         self.route_unreachable = false;
-    }
-
-    pub fn mark_route_unreachable(&mut self) {
-        self.route_unreachable = true;
-    }
-
-    pub fn is_route_unreachable(&self) -> bool {
-        self.route_unreachable
-    }
-
-    pub fn next_tmp(&mut self) -> String {
-        let n = self.tmp_cnt;
-        self.tmp_cnt += 1;
-        format!("_cam_tmp{}", n)
-    }
-
-    pub fn set_hoisted_locals(&mut self, locals: HashMap<String, String>) {
-        self.hoisted_locals = locals;
-    }
-
-    pub fn clear_hoisted_locals(&mut self) {
-        self.hoisted_locals.clear();
-    }
-
-    pub fn is_hoisted_local(&self, name: &str) -> bool {
-        self.hoisted_locals.contains_key(name)
     }
 
     pub fn push_let_binding(&mut self, name: &str, ty: &str) {
@@ -91,92 +134,6 @@ impl EmitScratch {
         }
     }
 
-    pub fn lookup_let_binding(&self, name: &str) -> Option<String> {
-        self.let_binding_types
-            .get(name)
-            .and_then(|stack| stack.last().cloned())
-    }
-
-    pub fn push_tuple_binding(&mut self, name: &str, components: Vec<String>) {
-        self.tuple_binding_components
-            .entry(name.to_string())
-            .or_default()
-            .push(components);
-    }
-
-    pub fn pop_tuple_binding(&mut self, name: &str) {
-        if let Some(stack) = self.tuple_binding_components.get_mut(name) {
-            stack.pop();
-        }
-    }
-
-    pub fn lookup_tuple_component(&self, name: &str, idx: usize) -> Option<String> {
-        self.tuple_binding_components
-            .get(name)
-            .and_then(|stack| stack.last())
-            .and_then(|comps| comps.get(idx).cloned())
-    }
-
-    pub fn push_payload_enum_binding(&mut self, name: &str, enum_name: &str, variant: &str) {
-        self.payload_enum_bindings
-            .entry(name.to_string())
-            .or_default()
-            .push((enum_name.to_string(), variant.to_string()));
-    }
-
-    pub fn pop_payload_enum_binding(&mut self, name: &str) {
-        if let Some(stack) = self.payload_enum_bindings.get_mut(name) {
-            stack.pop();
-        }
-    }
-
-    pub fn lookup_payload_enum_binding(&self, name: &str) -> Option<(String, String)> {
-        self.payload_enum_bindings
-            .get(name)
-            .and_then(|stack| stack.last().cloned())
-    }
-
-    pub fn push_hashmap_alias(&mut self, name: &str, expr: Expr) {
-        self.hashmap_alias_exprs
-            .entry(name.to_string())
-            .or_default()
-            .push(expr);
-    }
-
-    pub fn pop_hashmap_alias(&mut self, name: &str) {
-        if let Some(stack) = self.hashmap_alias_exprs.get_mut(name) {
-            stack.pop();
-        }
-    }
-
-    pub fn lookup_hashmap_alias(&self, name: &str) -> Option<Expr> {
-        self.hashmap_alias_exprs
-            .get(name)
-            .and_then(|stack| stack.last().cloned())
-    }
-
-    pub fn push_transform_member(&mut self, name: &str, ty: &Type) {
-        self.transform_member_name.push(name.to_string());
-        self.transform_member_ty.push(ty.clone());
-    }
-
-    pub fn pop_transform_member(&mut self) {
-        self.transform_member_name.pop();
-        self.transform_member_ty.pop();
-    }
-
-    pub fn lookup_transform_member_record(&self) -> Option<String> {
-        self.transform_member_ty
-            .last()
-            .and_then(|ty| match ty {
-                Type::Simple(rec) => Some(rec.clone()),
-                _ => None,
-            })
-    }
-
-    pub fn lookup_transform_member_name(&self) -> Option<String> {
-        self.transform_member_name.last().cloned()
-    }
 }
 
 pub(crate) fn reset_active_scratch() {

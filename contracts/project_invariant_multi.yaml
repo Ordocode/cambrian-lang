@@ -15,6 +15,3 @@ invariant:
   fail_on_revert: false
   seed: 1
   max_local_rejects: 256
-
-revm_tests:
-  enabled: true

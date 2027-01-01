@@ -1,0 +1,91 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+entity EmptyContext {
+    routes {
+        #[factory_only]
+        constructor() => []
+        view caller() -> address => [ return(msg::sender) ]
+    }
+}
+
+entity ArgumentContext {
+    routes {
+        #[factory_only]
+        constructor(owner: address, seed: U256) where seed > 0 : throw 501 => []
+        view caller() -> address => [ return(msg::sender) ]
+        view seed() -> U256 => [ return(m_seed) ]
+    }
+    m_seed: U256 { in constructor(_, seed) => seed }
+}
+
+test "argument constructor preserves sender" for ArgumentContext {
+    call constructor(0x0000000000000000000000000000000000000064, 7)
+    msg { sender: 0x0000000000000000000000000000000000000064 }
+    call caller()
+    expect return 0x0000000000000000000000000000000000000064
+    call seed()
+    expect return 7
+}
+
+property "argument constructor preserves fuzz sender and value" (sender: address, seed: U256) for ArgumentContext {
+    let value: U256 = 1 + seed % 10000
+    call constructor(sender, value)
+    msg { sender: sender }
+    call caller()
+    expect return sender
+    call seed()
+    expect return value
+}
+
+test "constructor rejection remains observable" for ArgumentContext {
+    call constructor(0x0000000000000000000000000000000000000064, 0)
+    expect throw 501
+}
+
+property "constructor rejection preserves fuzz assertion" (sender: address) for ArgumentContext {
+    call constructor(sender, 0)
+    expect throw 501
+}
+
+entity HoistedContext {
+    routes {
+        #[factory_only]
+        constructor(owner: address, auditor: address) => []
+        view caller() -> address => [ return(msg::sender) ]
+    }
+}
+
+test "hoisted constructor retains preceding context" for HoistedContext {
+    call constructor(0x0000000000000000000000000000000000000064, 0x0000000000000000000000000000000000000065)
+    msg { sender: 0x0000000000000000000000000000000000000064 }
+    call caller()
+    expect return 0x0000000000000000000000000000000000000064
+}
+
+test "hoisted constructor retains subsequent context" for HoistedContext {
+    call constructor(0x0000000000000000000000000000000000000064, 0x0000000000000000000000000000000000000065)
+    msg { sender: 0x0000000000000000000000000000000000000064 }
+    call caller()
+    expect return 0x0000000000000000000000000000000000000064
+}
+
+entity MixedContext {
+    routes {
+        #[factory_only]
+        constructor(owner: address, seed: U256) where seed > 0 : throw 501 => []
+        view caller() -> address => [ return(msg::sender) ]
+    }
+}
+
+test "positive constructor mixed with rejection" for MixedContext {
+    call constructor(0x0000000000000000000000000000000000000064, 7)
+    msg { sender: 0x0000000000000000000000000000000000000064 }
+    call caller()
+    expect return 0x0000000000000000000000000000000000000064
+}
+
+test "mixed suite must execute rejected constructor" for MixedContext {
+    call constructor(0x0000000000000000000000000000000000000064, 0)
+    expect throw 501
+}

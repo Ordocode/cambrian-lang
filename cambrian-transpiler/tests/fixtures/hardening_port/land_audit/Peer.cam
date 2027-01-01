@@ -1,0 +1,18 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Lean gold-vesting regression (fbdb0b1d): call arguments evaluate in the spec subject's context, not the callee's.
+entity Peer {
+    routes {
+        #[factory_only] constructor() => []
+        echo(a: address) -> address => [return(a)]
+    }
+}
+entity Caller {
+    routes { noop() => [] }
+}
+test "caller address" for Caller {
+    deploy p = Peer()
+    call p.echo(sys::address)
+    expect return sys::address
+}

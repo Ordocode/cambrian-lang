@@ -1,0 +1,21 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// PoC EVA-06 (effect arguments): constructor effects read the pre-commit
+// snapshot (Lean: `_pre_m_n` = default 5), so `deploy Child(m_n)` deploys
+// Child(5), not Child(y).
+entity Child {
+    routes {
+        #[factory_only]
+        constructor() => []
+    }
+    identity m_x: U256
+}
+
+entity P {
+    routes {
+        #[factory_only]
+        constructor(y: U256) => [ deploy Child(m_n) ]
+    }
+    m_n: U256 = 5 { in constructor(y) => y }
+}

@@ -1,0 +1,15 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+pure fn _wadd(a: U256, b: U256) -> U256 {
+    a + b + 7
+}
+
+entity Probe {
+    routes {
+        #[factory_only]
+        constructor() => []
+        view wrap(a: U256, b: U256) -> U256 => [ return(a +% b) ]
+        view authored(a: U256, b: U256) -> U256 => [ return(_wadd(a, b)) ]
+    }
+}

@@ -3,41 +3,34 @@
 
 //! Lean-EVM adapter: world, sends, deploy, dispatch, specs, tests.
 
+pub(crate) mod abi_encoding;
 pub mod address;
 #[cfg(feature = "plausible")]
 pub mod bounds;
-pub mod deploy;
+pub(crate) mod deployment_authority;
 pub mod dispatch;
 pub mod domain;
 #[cfg(feature = "predictable-profile")]
 pub mod predictable;
 #[path = "extern.rs"]
 pub mod extern_;
+pub mod host;
 pub mod invariant;
 pub mod invariant_shape;
 #[cfg(feature = "plausible")]
 pub mod plausible;
 pub mod property;
+pub mod resolution;
 pub mod send;
 pub mod spec;
+pub mod spec_addresses;
+pub mod spec_frame;
 pub mod spec_prefix;
 pub mod spec_steps;
 pub mod test;
 pub mod world;
 
 pub use domain::{EvmDomain, LeanDomain, SysFieldCtx};
-
-pub(crate) fn rewrite_route_body(body: &str, predictable: bool) -> String {
-    #[cfg(feature = "predictable-profile")]
-    {
-        predictable::rewrite_route_body(body, predictable)
-    }
-    #[cfg(not(feature = "predictable-profile"))]
-    {
-        let _ = predictable;
-        body.to_string()
-    }
-}
 
 pub(crate) fn rewrite_member_body(body: &str, predictable: bool) -> String {
     #[cfg(feature = "predictable-profile")]

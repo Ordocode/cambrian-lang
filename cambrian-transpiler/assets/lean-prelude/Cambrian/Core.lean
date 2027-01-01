@@ -74,10 +74,34 @@ abbrev Pubkey : Type := BitVec 256
 
 /-! ## Errors and route results (P1.4) -/
 
-/-- Throw codes raised from Cambrian routes (`throw N`, `where … : throw N`).
-P3+ may extend this with named error variants. -/
+/-- One position of a custom-error payload, by its declared type. Aggregates
+are flattened into a prefix encoding: a record emits `record` with its field
+count and then its fields, a `Vec` emits `list` with its length and then its
+items, an enum value emits `variant` with its index and then its payload, an
+`Option` emits `optionNone` or `optionSome` and then its value. For one error
+declaration the encoding is injective, so payload equality is value equality. -/
+inductive ErrorArg where
+  | unsigned (width : Nat) (value : Nat)
+  | signed (width : Nat) (value : Int)
+  | fixedBytes (size : Nat) (value : Nat)
+  | address (value : Nat)
+  | boolean (value : Bool)
+  | text (value : String)
+  | bytes (value : List (BitVec 8))
+  | record (name : String) (fields : Nat)
+  | list (length : Nat)
+  | variant (enum : String) (index : Nat)
+  | optionNone
+  | optionSome
+  deriving Repr, DecidableEq
+
+/-- Why a route failed: a numeric `throw N` (and the platform codes), a
+Solidity `Panic(code)` (`0x11` arithmetic, `0x12` division by zero, `0x32`
+index out of range), or a declared custom error with its exact payload. -/
 inductive ThrowCode where
   | ofNat (n : Nat)
+  | panic (code : Nat)
+  | custom (name : String) (arguments : List ErrorArg)
   deriving Repr, DecidableEq
 
 /-- Result type for routes that *can* fail. Per the P1.4 return-type
@@ -177,10 +201,13 @@ carries no raw `match … | .error _ => True/False` (Phase N / PN-104).
 Predictable emission historically spliced these into `Prelude`; they live in
 `Core` so legacy theorems can call them too. -/
 
-/-- The route call `r` failed with exactly throw-code `n`. -/
+/-- The route call `r` failed with exactly numeric throw-code `n` (not a
+panic or a custom error). -/
 def errCodeIs {α : Type} (r : Cambrian.RouteResult α) (n : Nat) : Prop :=
   match r with
   | .error (Cambrian.ThrowCode.ofNat m) => m = n
+  | .error (Cambrian.ThrowCode.panic _) => False
+  | .error (Cambrian.ThrowCode.custom _ _) => False
   | .ok _ => False
 
 @[simp] theorem errCodeIs_ok {α : Type} (a : α) (n : Nat) :
@@ -196,6 +223,8 @@ instance instDecidableErrCodeIs {α : Type} (r : Cambrian.RouteResult α) (n : N
     Decidable (errCodeIs r n) :=
   match r with
   | .error (Cambrian.ThrowCode.ofNat m) => (inferInstance : Decidable (m = n))
+  | .error (Cambrian.ThrowCode.panic _) => (inferInstance : Decidable False)
+  | .error (Cambrian.ThrowCode.custom _ _) => (inferInstance : Decidable False)
   | .ok _ => (inferInstance : Decidable False)
 
 /-- The route call `r` succeeded and its payload satisfies `P`.
@@ -252,26 +281,26 @@ Used when `lean.numerics: overflow-panic`. Solidity 0.8 panic code `0x11`
 (arithmetic overflow/underflow). Wrapping ops (`+%` / `-%` / `*%`) stay
 plain BitVec `+` / `-` / `*`. -/
 
-/-- Checked addition: overflow → `ThrowCode.ofNat 0x11`. -/
+/-- Checked addition: overflow → `ThrowCode.panic 0x11`. -/
 def checkedAdd {n : Nat} (a b : BitVec n) : RouteResult (BitVec n) :=
   let sum := a.toNat + b.toNat
   if sum ≥ 2 ^ n then
-    Except.error (ThrowCode.ofNat 0x11)
+    Except.error (ThrowCode.panic 0x11)
   else
     Except.ok (BitVec.ofNat n sum)
 
-/-- Checked subtraction: underflow → `ThrowCode.ofNat 0x11`. -/
+/-- Checked subtraction: underflow → `ThrowCode.panic 0x11`. -/
 def checkedSub {n : Nat} (a b : BitVec n) : RouteResult (BitVec n) :=
   if a.toNat < b.toNat then
-    Except.error (ThrowCode.ofNat 0x11)
+    Except.error (ThrowCode.panic 0x11)
   else
     Except.ok (BitVec.ofNat n (a.toNat - b.toNat))
 
-/-- Checked multiplication: overflow → `ThrowCode.ofNat 0x11`. -/
+/-- Checked multiplication: overflow → `ThrowCode.panic 0x11`. -/
 def checkedMul {n : Nat} (a b : BitVec n) : RouteResult (BitVec n) :=
   let prod := a.toNat * b.toNat
   if prod ≥ 2 ^ n then
-    Except.error (ThrowCode.ofNat 0x11)
+    Except.error (ThrowCode.panic 0x11)
   else
     Except.ok (BitVec.ofNat n prod)
 
@@ -286,7 +315,7 @@ def maxInt (n : Nat) : Int :=
 def checkedSAdd {n : Nat} (a b : BitVec n) : RouteResult (BitVec n) :=
   let s := a.toInt + b.toInt
   if s < minInt n ∨ s > maxInt n then
-    Except.error (ThrowCode.ofNat 0x11)
+    Except.error (ThrowCode.panic 0x11)
   else
     Except.ok (BitVec.ofInt n s)
 
@@ -294,7 +323,7 @@ def checkedSAdd {n : Nat} (a b : BitVec n) : RouteResult (BitVec n) :=
 def checkedSSub {n : Nat} (a b : BitVec n) : RouteResult (BitVec n) :=
   let s := a.toInt - b.toInt
   if s < minInt n ∨ s > maxInt n then
-    Except.error (ThrowCode.ofNat 0x11)
+    Except.error (ThrowCode.panic 0x11)
   else
     Except.ok (BitVec.ofInt n s)
 
@@ -302,36 +331,36 @@ def checkedSSub {n : Nat} (a b : BitVec n) : RouteResult (BitVec n) :=
 def checkedSMul {n : Nat} (a b : BitVec n) : RouteResult (BitVec n) :=
   let s := a.toInt * b.toInt
   if s < minInt n ∨ s > maxInt n then
-    Except.error (ThrowCode.ofNat 0x11)
+    Except.error (ThrowCode.panic 0x11)
   else
     Except.ok (BitVec.ofInt n s)
 
 /-- Division by zero → Panic `0x12` (Solidity 0.8). Independent of `lean.numerics`. -/
 def checkedDiv {n : Nat} (a b : BitVec n) : RouteResult (BitVec n) :=
-  if b = 0#n then Except.error (ThrowCode.ofNat 0x12)
+  if b = 0#n then Except.error (ThrowCode.panic 0x12)
   else Except.ok (a / b)
 
 /-- Modulo by zero → Panic `0x12`. -/
 def checkedMod {n : Nat} (a b : BitVec n) : RouteResult (BitVec n) :=
-  if b = 0#n then Except.error (ThrowCode.ofNat 0x12)
+  if b = 0#n then Except.error (ThrowCode.panic 0x12)
   else Except.ok (a % b)
 
 /-- Signed division by zero → Panic `0x12`. -/
 def checkedSDiv {n : Nat} (a b : BitVec n) : RouteResult (BitVec n) :=
-  if b = 0#n then Except.error (ThrowCode.ofNat 0x12)
+  if b = 0#n then Except.error (ThrowCode.panic 0x12)
   else Except.ok (a.sdiv b)
 
 /-- Signed remainder by zero → Panic `0x12`. -/
 def checkedSRem {n : Nat} (a b : BitVec n) : RouteResult (BitVec n) :=
-  if b = 0#n then Except.error (ThrowCode.ofNat 0x12)
+  if b = 0#n then Except.error (ThrowCode.panic 0x12)
   else Except.ok (a.srem b)
 
 def checkedDivNat (a b : Nat) : RouteResult Nat :=
-  if b = 0 then Except.error (ThrowCode.ofNat 0x12)
+  if b = 0 then Except.error (ThrowCode.panic 0x12)
   else Except.ok (a / b)
 
 def checkedModNat (a b : Nat) : RouteResult Nat :=
-  if b = 0 then Except.error (ThrowCode.ofNat 0x12)
+  if b = 0 then Except.error (ThrowCode.panic 0x12)
   else Except.ok (a % b)
 
 /-- Out-of-bounds list index → Panic `0x32` (EVM array OOB). -/
@@ -339,49 +368,143 @@ def checkedListGet {α : Type} (xs : List α) (i : Nat) : RouteResult α :=
   if h : i < xs.length then
     Except.ok (xs.get ⟨i, h⟩)
   else
-    Except.error (ThrowCode.ofNat 0x32)
+    Except.error (ThrowCode.panic 0x32)
 
-/-- Ceiling division by zero → Panic `0x12`. -/
+/-- `⌈x / y⌉`; the sum is exact, so it never wraps. By zero → Panic `0x12`. -/
 def checkedDivc {n : Nat} (x y : BitVec n) : RouteResult (BitVec n) :=
-  if y = 0#n then Except.error (ThrowCode.ofNat 0x12)
-  else Except.ok ((x + y - 1#n) / y)
+  if y = 0#n then Except.error (ThrowCode.panic 0x12)
+  else Except.ok (BitVec.ofNat n ((x.toNat + y.toNat - 1) / y.toNat))
 
+/-- `x / y` to the nearest, ties up; the sum is exact. By zero → Panic `0x12`. -/
 def checkedDivr {n : Nat} (x y : BitVec n) : RouteResult (BitVec n) :=
-  if y = 0#n then Except.error (ThrowCode.ofNat 0x12)
-  else Except.ok ((x + y / 2#n) / y)
+  if y = 0#n then Except.error (ThrowCode.panic 0x12)
+  else Except.ok (BitVec.ofNat n ((x.toNat + y.toNat / 2) / y.toNat))
 
 def checkedDivcNat (x y : Nat) : RouteResult Nat :=
-  if y = 0 then Except.error (ThrowCode.ofNat 0x12)
+  if y = 0 then Except.error (ThrowCode.panic 0x12)
   else Except.ok ((x + y - 1) / y)
 
 def checkedDivrNat (x y : Nat) : RouteResult Nat :=
-  if y = 0 then Except.error (ThrowCode.ofNat 0x12)
+  if y = 0 then Except.error (ThrowCode.panic 0x12)
   else Except.ok ((x + y / 2) / y)
 
 def checkedDivmod {n : Nat} (a b : BitVec n) : RouteResult (BitVec n × BitVec n) :=
-  if b = 0#n then Except.error (ThrowCode.ofNat 0x12)
+  if b = 0#n then Except.error (ThrowCode.panic 0x12)
   else Except.ok (a / b, a % b)
 
 def checkedDivmodNat (a b : Nat) : RouteResult (Nat × Nat) :=
-  if b = 0 then Except.error (ThrowCode.ofNat 0x12)
+  if b = 0 then Except.error (ThrowCode.panic 0x12)
   else Except.ok (a / b, a % b)
 
+/-- `⌊x * y / z⌋` over the exact product. By zero → `0x12`; a quotient outside
+`n` bits wraps (`overflow-wrap`). -/
 def checkedMuldiv {n : Nat} (x y z : BitVec n) : RouteResult (BitVec n) :=
-  if z = 0#n then Except.error (ThrowCode.ofNat 0x12)
-  else Except.ok ((x * y) / z)
+  if z = 0#n then Except.error (ThrowCode.panic 0x12)
+  else Except.ok (BitVec.ofNat n (x.toNat * y.toNat / z.toNat))
+
+/-- `checkedMuldiv` where a quotient outside `n` bits → `0x11` (`overflow-panic`). -/
+def checkedMuldivO {n : Nat} (x y z : BitVec n) : RouteResult (BitVec n) :=
+  if z = 0#n then Except.error (ThrowCode.panic 0x12)
+  else if x.toNat * y.toNat / z.toNat ≥ 2 ^ n then Except.error (ThrowCode.panic 0x11)
+  else Except.ok (BitVec.ofNat n (x.toNat * y.toNat / z.toNat))
+
+/-- `checkedMuldiv` with the remainder of the exact product. -/
+def checkedMuldivmod {n : Nat} (x y z : BitVec n) : RouteResult (BitVec n × BitVec n) :=
+  if z = 0#n then Except.error (ThrowCode.panic 0x12)
+  else Except.ok (BitVec.ofNat n (x.toNat * y.toNat / z.toNat), BitVec.ofNat n (x.toNat * y.toNat % z.toNat))
+
+/-- `checkedMuldivO` with the remainder of the exact product. -/
+def checkedMuldivmodO {n : Nat} (x y z : BitVec n) : RouteResult (BitVec n × BitVec n) :=
+  if z = 0#n then Except.error (ThrowCode.panic 0x12)
+  else if x.toNat * y.toNat / z.toNat ≥ 2 ^ n then Except.error (ThrowCode.panic 0x11)
+  else Except.ok (BitVec.ofNat n (x.toNat * y.toNat / z.toNat), BitVec.ofNat n (x.toNat * y.toNat % z.toNat))
 
 def checkedMuldivNat (x y z : Nat) : RouteResult Nat :=
-  if z = 0 then Except.error (ThrowCode.ofNat 0x12)
+  if z = 0 then Except.error (ThrowCode.panic 0x12)
   else Except.ok ((x * y) / z)
+
+/-- `base ^ exp`; a power outside `n` bits → `0x11` (`overflow-panic`). An
+exponent above `n` acts as `n`: a base of 0 or 1 gives the same power, and
+`2 ^ n` is already outside. A large exponent is then never computed. -/
+def checkedPowO {n : Nat} (base exp : BitVec n) : RouteResult (BitVec n) :=
+  if base.toNat ^ min exp.toNat n ≥ 2 ^ n then Except.error (ThrowCode.panic 0x11)
+  else Except.ok (BitVec.ofNat n (base.toNat ^ min exp.toNat n))
 
 /-- Narrowing bit-width cast: out of range → Panic `0x11`. Widening stays `castWidth`. -/
 def checkedCastWidth (n : Nat) {m : Nat} (x : BitVec m) : RouteResult (BitVec n) :=
   if n ≥ m then
     Except.ok (BitVec.ofNat n x.toNat)
   else if x.toNat ≥ 2 ^ n then
-    Except.error (ThrowCode.ofNat 0x11)
+    Except.error (ThrowCode.panic 0x11)
   else
     Except.ok (BitVec.ofNat n x.toNat)
+
+/-- Explicit integer cast by value: outside the `n`-bit target range → Panic `0x11`. -/
+def checkedCastInt (n : Nat) (signed : Bool) (v : Int) : RouteResult (BitVec n) :=
+  if (if signed then v < minInt n ∨ v > maxInt n else v < 0 ∨ v ≥ Int.ofNat (2 ^ n)) then
+    Except.error (ThrowCode.panic 0x11)
+  else
+    Except.ok (BitVec.ofInt n v)
+
+/-- Explicit cast to `usize` (256 bits on EVM, `Nat` on Lean) by value. -/
+def checkedCastNat (v : Int) : RouteResult Nat :=
+  if v < 0 ∨ v ≥ Int.ofNat (2 ^ 256) then
+    Except.error (ThrowCode.panic 0x11)
+  else
+    Except.ok v.toNat
+
+/-- Signed division: by zero → `0x12`, `min / -1` → `0x11` (checked arithmetic). -/
+def checkedSDivO {n : Nat} (a b : BitVec n) : RouteResult (BitVec n) :=
+  if b = 0#n then Except.error (ThrowCode.panic 0x12)
+  else if a.toInt = minInt n ∧ b.toInt = -1 then Except.error (ThrowCode.panic 0x11)
+  else Except.ok (a.sdiv b)
+
+/-- `|x|`; the smallest value has no counterpart in `n` bits → `0x11`
+(`overflow-panic`). -/
+def checkedAbsO {n : Nat} (x : BitVec n) : RouteResult (BitVec n) :=
+  if x.toInt = minInt n then Except.error (ThrowCode.panic 0x11)
+  else Except.ok (if x.slt 0#n then -x else x)
+
+/-- `lo..hi` over signed values, empty when `lo ≥ hi`. -/
+def rangeInt (lo hi : Int) : List Int :=
+  (List.range' 0 (hi - lo).toNat).map (fun i => lo + Int.ofNat i)
+
+/-! `usize` is `Nat` on Lean and 256 bits on EVM. -/
+
+def checkedAddUsize (a b : Nat) : RouteResult Nat :=
+  if a + b ≥ 2 ^ 256 then Except.error (ThrowCode.panic 0x11) else Except.ok (a + b)
+
+def checkedSubUsize (a b : Nat) : RouteResult Nat :=
+  if a < b then Except.error (ThrowCode.panic 0x11) else Except.ok (a - b)
+
+def checkedMulUsize (a b : Nat) : RouteResult Nat :=
+  if a * b ≥ 2 ^ 256 then Except.error (ThrowCode.panic 0x11) else Except.ok (a * b)
+
+def wrapAddUsize (a b : Nat) : Nat := (a + b) % 2 ^ 256
+
+def wrapSubUsize (a b : Nat) : Nat := (a + (2 ^ 256 - b % 2 ^ 256)) % 2 ^ 256
+
+def wrapMulUsize (a b : Nat) : Nat := (a * b) % 2 ^ 256
+
+/-! Two's-complement bitwise operators on `Int` (`nat` numerics). -/
+
+def intAnd : Int → Int → Int
+  | .ofNat x, .ofNat y => .ofNat (x &&& y)
+  | .ofNat x, .negSucc y => .ofNat (x - (x &&& y))
+  | .negSucc x, .ofNat y => .ofNat (y - (y &&& x))
+  | .negSucc x, .negSucc y => .negSucc (x ||| y)
+
+def intOr : Int → Int → Int
+  | .ofNat x, .ofNat y => .ofNat (x ||| y)
+  | .ofNat x, .negSucc y => .negSucc (y - (y &&& x))
+  | .negSucc x, .ofNat y => .negSucc (x - (x &&& y))
+  | .negSucc x, .negSucc y => .negSucc (x &&& y)
+
+def intXor : Int → Int → Int
+  | .ofNat x, .ofNat y => .ofNat (x ^^^ y)
+  | .ofNat x, .negSucc y => .negSucc (x ^^^ y)
+  | .negSucc x, .ofNat y => .negSucc (x ^^^ y)
+  | .negSucc x, .negSucc y => .ofNat (x ^^^ y)
 
 /-! ## Built-in helpers (P1 + `std::`)
 
@@ -471,6 +594,19 @@ def formatNat (fmt : String) (a : Nat) : String :=
 def format {n : Nat} (fmt : String) (a : BitVec n) : String :=
   formatNat fmt a.toNat
 
+/-- An integer `std::str::format` placeholder, as in Rust: right-aligned to
+`width` with spaces, or zero-padded after the sign (`{:0w}`). -/
+def formatDec (width : Nat) (zero : Bool) (i : Int) : String :=
+  let d := toString i.natAbs
+  let sign := if i < 0 then "-" else ""
+  let pad (c : Char) := String.ofList (List.replicate (width - sign.length - d.length) c)
+  if zero then sign ++ pad '0' ++ d else pad ' ' ++ sign ++ d
+
+/-- A string `std::str::format` placeholder: left-aligned to `width`
+characters with spaces. -/
+def formatStr (width : Nat) (s : String) : String :=
+  s ++ String.ofList (List.replicate (width - s.length) ' ')
+
 def powBits {n : Nat} : BitVec n → Nat → BitVec n
   | base, 0 => 1#n
   | base, exp + 1 => base * powBits base exp
@@ -478,6 +614,7 @@ def powBits {n : Nat} : BitVec n → Nat → BitVec n
 def powNat (base exp : Nat) : Nat :=
   Nat.pow base exp
 
+/-- `base ^ exp`; a power outside `n` bits wraps (`overflow-wrap`). -/
 def pow {n : Nat} (base : BitVec n) (exp : BitVec n) : BitVec n :=
   powBits base exp.toNat
 
@@ -487,7 +624,8 @@ def absNat (x : Nat) : Nat := x
 def absInt (x : Int) : Int :=
   if x < 0 then -x else x
 
-/-- Signed absolute value on `BitVec` (two's complement via `slt`). -/
+/-- Signed absolute value on `BitVec` (two's complement via `slt`); the
+smallest value wraps to itself (`overflow-wrap`). -/
 def abs {n : Nat} (x : BitVec n) : BitVec n :=
   if x.slt 0#n then (-x) else x
 
@@ -510,8 +648,9 @@ def clampS {n : Nat} (x lo hi : BitVec n) : BitVec n :=
 def muldivNat (x y z : Nat) : Nat :=
   (x * y) / z
 
+/-- `⌊x * y / z⌋` over the exact product; a quotient outside `n` bits wraps. -/
 def muldiv {n : Nat} (x y z : BitVec n) : BitVec n :=
-  (x * y) / z
+  BitVec.ofNat n (x.toNat * y.toNat / z.toNat)
 
 def signNat (x : Nat) : Nat :=
   if x = 0 then 0 else 1
@@ -537,14 +676,16 @@ def divmod {n : Nat} (a b : BitVec n) : BitVec n × BitVec n :=
 def divcNat (x y : Nat) : Nat :=
   (x + y - 1) / y
 
+/-- `⌈x / y⌉`; the sum is exact, so it never wraps. -/
 def divc {n : Nat} (x y : BitVec n) : BitVec n :=
-  (x + y - 1#n) / y
+  BitVec.ofNat n ((x.toNat + y.toNat - 1) / y.toNat)
 
 def divrNat (x y : Nat) : Nat :=
   (x + y / 2) / y
 
+/-- `x / y` to the nearest, ties up; the sum is exact. -/
 def divr {n : Nat} (x y : BitVec n) : BitVec n :=
-  (x + y / 2#n) / y
+  BitVec.ofNat n ((x.toNat + y.toNat / 2) / y.toNat)
 
 def minmaxNat (a b : Nat) : Nat × Nat :=
   if a < b then (a, b) else (b, a)
@@ -637,9 +778,15 @@ namespace AddressMap
   def pushKeyIfNew {K : Type} [DecidableEq K] (ks : List K) (k : K) : List K :=
     if ks.contains k then ks else ks ++ [k]
 
-  /-- Remove one occurrence of `k` from the ghost key index. -/
+  /-- Remove `k` from the ghost key index by swap-pop, as the EVM key array
+  does: the last key takes the removed key's slot. -/
   def removeKey {K : Type} [DecidableEq K] (ks : List K) (k : K) : List K :=
-    ks.filter fun x => x ≠ k
+    match ks.idxOf? k with
+    | none => ks
+    | some i =>
+      match ks.getLast? with
+      | none => ks
+      | some last => (ks.set i last).dropLast
 end AddressMap
 
 end Cambrian

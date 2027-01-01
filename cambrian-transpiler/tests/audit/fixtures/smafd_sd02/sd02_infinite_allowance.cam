@@ -8,8 +8,8 @@ property "PROP-CORE-008 InfiniteAllowance" () for Sd02AllowanceToken {
     let spender: address  = 0x0000000000000000000000000000000000000000000000000000000000000a03
     let carol: address    = 0x0000000000000000000000000000000000000000000000000000000000000a04
 
-    msg { sender: deployer }
     call constructor(deployer)
+    msg { sender: deployer }
     call approve(spender, U256::MAX)
     msg { sender: spender }
     let amount: U256 = 1000000000000000000000
@@ -26,8 +26,8 @@ test "finite allowance still decrements" for Sd02AllowanceToken {
     let approved = 5000000000000000000000
     let amount   = 1000000000000000000000
 
-    msg { sender: deployer }
     call constructor(deployer)
+    msg { sender: deployer }
     call approve(spender, approved)
     msg { sender: spender }
     call transferFrom(deployer, carol, amount)

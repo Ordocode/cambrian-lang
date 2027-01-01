@@ -1,0 +1,16 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// `std::str::parse_*` folds digits most significant first (the Lean prelude
+// read them last-first: "12" parsed as 21, "255" overflowed u8).
+pure fn parse8(s: String) -> u8 { match std::str::parse_u8(s, 10) { some(x) => x, none => 0 } }
+pure fn parse16(s: String) -> u16 { match std::str::parse_u16(s, 10) { some(x) => x, none => 0 } }
+pure fn parse16hex(s: String) -> u16 { match std::str::parse_u16(s, 16) { some(x) => x, none => 0 } }
+entity ParseProbe {
+    routes {
+        #[factory_only] constructor() => []
+        view eight(s: String) -> u8 => [return(parse8(s))]
+        view sixteen(s: String) -> u16 => [return(parse16(s))]
+        view hex(s: String) -> u16 => [return(parse16hex(s))]
+    }
+}

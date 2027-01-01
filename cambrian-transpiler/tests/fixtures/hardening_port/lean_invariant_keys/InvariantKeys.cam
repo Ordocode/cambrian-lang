@@ -1,0 +1,32 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// An invariant that iterates a member map the entity itself never iterates:
+// the map keeps a key list in the Lean state too, which the check reads.
+entity Ledger {
+    identity id: u8
+    routes {
+        #[factory_only] constructor() => []
+        put(k: u8, v: u64) where v <= 100 : throw 1 => []
+        view read(k: u8) -> u64 => [ return(m_values[k]) ]
+    }
+    m_values: HashMap<u8, u64> {
+        in put(k, v) => m_values.update(k, v)
+    }
+}
+
+invariant "every stored value is bounded" for Ledger {
+    init { id: 1 }
+    action put(k: u8, v: u64) { bound v in 0..101 }
+    check m_values.keys().fold(true, |acc, k| acc && m_values[k] <= 100)
+    check m_values.keys().len() <= 256
+}
+
+invariant "two ledgers stay bounded" for { a: Ledger, b: Ledger } {
+    init a { id: 2 }
+    init b { id: 3 }
+    action a.put(k: u8, v: u64) { bound v in 0..101 }
+    action b.put(k: u8, v: u64) { bound v in 0..101 }
+    check a.m_values.keys().fold(true, |acc, k| acc && a.m_values[k] <= 100)
+    check b.m_values.keys().len() <= 256
+}

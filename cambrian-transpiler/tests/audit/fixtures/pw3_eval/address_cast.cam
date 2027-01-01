@@ -1,0 +1,36 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// C37 / C49: `x as Address<I>` for an `extern entity I`, checked against the
+// entity of `x` (every route of `I` with the same name, parameter types,
+// return type and `view`ness). The cast keeps the address; a send through it
+// calls `I`'s interface. The Lean oracle decides the EVM results of
+// `P11bAddressCast.t.sol` that do not cross the extern call.
+
+extern entity Asset {
+    view route balanceOf(owner: address) -> U256;
+    route transfer(to: address, amount: U256) -> bool;
+}
+
+entity Token {
+    routes {
+        #[factory_only]
+        constructor() => []
+        view balanceOf(owner: address) -> U256 => [ return(77) ]
+        transfer(to: address, amount: U256) -> bool => [ return(true) ]
+    }
+    m_n: u64 { in constructor() => 0 }
+}
+
+entity Vault {
+    identity m_token: Address<Token>
+    routes {
+        #[factory_only]
+        constructor() => []
+        view asset() -> Address<Asset> => [ return(m_token as Address<Asset>) ]
+        view held() -> U256 => [
+            var b = balanceOf(sys::address) ~> (m_token as Address<Asset>);
+            return(b)
+        ]
+    }
+}

@@ -1,0 +1,87 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// `^member` may name a member declared later (LANGUAGE.md, Temporal
+// References: the transpiler orders the computation). Lean calls the later
+// member's transform from the earlier one's, so the transform definitions are
+// emitted callee first. Found on hardening_adapted savings-circle, whose
+// `m_state` reads `^m_funded_count` in `deposit`'s `lock` phase.
+entity Forward {
+    routes {
+        #[factory_only] constructor() => []
+        bump() => []
+        step() => [
+            lock: []
+            settle: []
+        ]
+    }
+    // Declared before the members it reads.
+    m_full: bool {
+        in bump() => ^m_count >= 2
+    }
+    // A chain in reverse declaration order: m_a reads ^m_b reads ^m_c.
+    m_a: u64 {
+        in bump() => ^m_b + 1
+    }
+    m_b: u64 {
+        in bump() => ^m_c * 2
+    }
+    m_c: u64 {
+        in bump() => m_c + 1
+    }
+    m_count: u64 {
+        in bump() => m_count + 1
+    }
+    // A phased route: the lock phase reads a later member's lock value.
+    m_ready: bool {
+        in step() => lock: ^m_steps == 1
+    }
+    m_steps: u64 {
+        in step() => lock: m_steps + 1
+    }
+}
+
+// Members reading each other through different routes: no member order
+// works, so the definitions themselves are ordered.
+entity Cross {
+    routes {
+        #[factory_only] constructor() => []
+        left() => []
+        right() => []
+    }
+    m_x: u64 {
+        in left() => ^m_y + 1
+        in right() => m_x + 10
+    }
+    m_y: u64 {
+        in left() => m_y + 1
+        in right() => ^m_x * 2
+    }
+}
+
+test "forward read" for Forward {
+    call constructor()
+    call bump()
+    call bump()
+    expect state { m_full: true, m_count: 2 }
+}
+test "chain" for Forward {
+    call constructor()
+    call bump()
+    expect state { m_c: 1, m_b: 2, m_a: 3 }
+}
+test "phased forward read" for Forward {
+    call constructor()
+    call step()
+    expect state { m_ready: true, m_steps: 1 }
+}
+test "cross left" for Cross {
+    call constructor()
+    call left()
+    expect state { m_y: 1, m_x: 2 }
+}
+test "cross right" for Cross {
+    call constructor()
+    call right()
+    expect state { m_x: 10, m_y: 20 }
+}

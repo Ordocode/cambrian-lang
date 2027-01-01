@@ -174,10 +174,40 @@ pub fn emit_state_default(
     out.push_str("  {");
     let iterated_maps = hashmap_members_needing_keys(entity);
     let mut parts: Vec<String> = Vec::new();
+    // P11b-6f: member defaults print from the checked IR on the default
+    // profile (the predictable profile is frozen, R1).
+    let typed = (!profile.predictable)
+        .then(|| super::super::checked::typed_program(program).expect("the default Lean profile prints from the checked IR"));
+    let failing_pures: HashSet<String> = program
+        .pure_fns
+        .iter()
+        .filter(|g| super::super::expr::pure_fn_forces_fail(g, &program.pure_fns))
+        .map(|g| g.name.clone())
+        .collect();
     for m in &entity.members {
-        parts.push(match &m.default_value {
-            Some(expr) => format!(" {} := {}", m.name, gen_expr(expr, &expr_ctx)),
-            None => format!(" {} := {}", m.name, default_for_type(&m.ty, &type_ctx)),
+        parts.push(match (&m.default_value, &typed) {
+            (Some(expr), Some(t)) => match t.default(&entity.name, &m.name) {
+                Some(d) => {
+                    let term = super::super::checked::print_closed_term(
+                        program,
+                        &entity.name,
+                        &d.bindings,
+                        &d.value,
+                        profile.nat_numerics,
+                        profile.overflow_panic,
+                        &failing_pures,
+                    )
+                    .unwrap_or_else(|e| panic!("default of `{}.{}`: {e}", entity.name, m.name));
+                    format!(" {} := {}", m.name, term)
+                }
+                // An empty map (`{}`) is the map's zero value.
+                None if matches!(expr.kind, crate::ast::ExprKind::EmptyCollection) => {
+                    format!(" {} := {}", m.name, default_for_type(&m.ty, &type_ctx))
+                }
+                None => panic!("default of `{}.{}` is not checked", entity.name, m.name),
+            },
+            (Some(expr), None) => format!(" {} := {}", m.name, gen_expr(expr, &expr_ctx)),
+            (None, _) => format!(" {} := {}", m.name, default_for_type(&m.ty, &type_ctx)),
         });
         if let Type::Generic(name, params) = &m.ty {
             if name == "HashMap" && params.len() == 2 && iterated_maps.contains(&m.name) {

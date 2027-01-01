@@ -1,7 +1,7 @@
 # Copyright (C) 2025-2026 The Cambrian Authors
 # SPDX-License-Identifier: GPL-3.0-only
 
-# Run #7b-shaped RHT fixture — nullary constructor + sumBalances + CP-002 overlay.
+# Run #7b-shaped RHT fixture — holder-argument constructor + sumBalances + CP-002 overlay.
 target: lean
 output_dir: build-lean/
 sources:

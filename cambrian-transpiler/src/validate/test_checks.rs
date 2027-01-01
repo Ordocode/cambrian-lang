@@ -1,6 +1,7 @@
 // Copyright (C) 2025-2026 The Cambrian Authors
 // SPDX-License-Identifier: GPL-3.0-only
 
+use crate::ast::ExprKind;
 use super::entity;
 use super::Diagnostic;
 use crate::ast::*;
@@ -139,6 +140,18 @@ fn validate_peer_steps<'a>(
                             ),
                         ));
                     }
+                    Some(r) if is_init_route(r) => {
+                        diags.push(Diagnostic::error(
+                            "V73",
+                            format!(
+                                "{}: `deploy {binding} = {}(...)` already runs the factory init route — \
+                                    remove `call {binding}.{}(...)` (duplicate init under deterministic deploy)",
+                                what,
+                                peer.name,
+                                route,
+                            ),
+                        ));
+                    }
                     Some(_) => {}
                     None => {
                         diags.push(Diagnostic::error(
@@ -168,6 +181,31 @@ fn lookup_event_decl<'a>(
         .iter()
         .find(|e| e.name == name)
         .or_else(|| program.events.iter().find(|e| e.name == name))
+}
+
+/// V34 / V35 for `expect emit` in `test` and `fuzz` bodies. Run from the
+/// events rule family, which owns those codes.
+pub(crate) fn check_expect_emits(program: &crate::ast::Program, diags: &mut Vec<Diagnostic>) {
+    let bodies = program
+        .tests
+        .iter()
+        .map(|t| (format!("test \"{}\"", t.name), &t.entity_name, &t.body))
+        .chain(
+            program
+                .fuzz_tests
+                .iter()
+                .map(|f| (format!("fuzz \"{}\"", f.name), &f.entity_name, &f.body)),
+        );
+    for (scope, entity_name, body) in bodies {
+        let Some(entity) = program.entities.iter().find(|e| e.name == *entity_name) else {
+            continue;
+        };
+        for step in body {
+            if let TestStep::ExpectEmit { event_name, args } = step {
+                validate_expect_emit(&scope, event_name, args, entity, program, diags);
+            }
+        }
+    }
 }
 
 fn validate_expect_emit(
@@ -258,8 +296,10 @@ pub(super) fn validate_test(test: &TestDecl, program: &crate::ast::Program, diag
             } => {
                 has_call = true;
             }
-            // Already checked by validate_peer_steps above.
-            TestStep::DeployPeer { .. } => {}
+            // Deploy is an effect step (Q14): post-deploy expects are well-formed.
+            TestStep::DeployPeer { .. } => {
+                has_call = true;
+            }
             TestStep::Call {
                 target: None,
                 route,
@@ -314,15 +354,8 @@ pub(super) fn validate_test(test: &TestDecl, program: &crate::ast::Program, diag
                     }
                 }
             }
-            TestStep::ExpectEmit { event_name, args } => {
-                validate_expect_emit(
-                    &format!("test \"{}\"", test.name),
-                    event_name,
-                    args,
-                    entity,
-                    program,
-                    diags,
-                );
+            TestStep::ExpectEmit { .. } => {
+                // V34 / V35: check_expect_emits (the events rule family).
             }
             TestStep::ExpectThrow { .. }
             | TestStep::ExpectReturn { .. }
@@ -410,6 +443,7 @@ pub(super) fn validate_test(test: &TestDecl, program: &crate::ast::Program, diag
         &format!("test \"{}\"", test.name),
         &test.body,
         &HashSet::new(),
+        &spec_aliases(Some(entity), &program.type_aliases),
         diags,
     );
     validate_expect_preds(
@@ -420,24 +454,145 @@ pub(super) fn validate_test(test: &TestDecl, program: &crate::ast::Program, diag
         &HashSet::new(),
         diags,
     );
+    check_expect_return_after_deploy(&format!("test \"{}\"", test.name), &test.body, diags);
+}
+
+/// T5: `expect return` must follow a `call`; a `deploy` has no return value.
+fn check_expect_return_after_deploy(label: &str, body: &[TestStep], diags: &mut Vec<Diagnostic>) {
+    let mut after_deploy = false;
+    for step in body {
+        match step {
+            TestStep::DeployPeer { .. } => after_deploy = true,
+            TestStep::Call { .. } => after_deploy = false,
+            TestStep::ExpectReturn { .. }
+            | TestStep::ExpectReturnTuple { .. }
+            | TestStep::ExpectReturnLens { .. }
+                if after_deploy =>
+            {
+                diags.push(Diagnostic::error(
+                    "T5",
+                    format!("{label}: 'expect return' after 'deploy' (a deploy has no return value)"),
+                ));
+            }
+            _ => {}
+        }
+    }
 }
 
 fn expr_is_non_boolean(expr: &Expr) -> bool {
     matches!(
-        expr,
-        Expr::Tuple(_)
-            | Expr::RecordConstruct(..)
-            | Expr::RecordUpdate(..)
-            | Expr::EmptyCollection
-            | Expr::ArrayLit(_)
+        &expr.kind,
+        ExprKind::Tuple(_)
+            | ExprKind::RecordConstruct(..)
+            | ExprKind::RecordUpdate(..)
+            | ExprKind::EmptyCollection
+            | ExprKind::ArrayLit(_)
     )
 }
 
-/// T5 (predicate before any call) and T38 for `expect <bool>`.
+/// `name` occurs free in `expr` (not bound by a nested `let`, `for`, closure,
+/// or match arm).
+fn free_ident(expr: &Expr, name: &str) -> bool {
+    fn binds(pat: &Pattern, name: &str) -> bool {
+        let mut names = HashSet::new();
+        super::collect_pattern_names(pat, &mut names);
+        names.contains(name)
+    }
+    match &expr.kind {
+        ExprKind::Ident(id) => id == name,
+        ExprKind::Let(pat, value, body) | ExprKind::For(pat, value, body) => {
+            free_ident(value, name) || (!binds(pat, name) && free_ident(body, name))
+        }
+        ExprKind::Closure(params, body) => !params.iter().any(|p| binds(p, name)) && free_ident(body, name),
+        ExprKind::Match(subject, arms) => {
+            free_ident(subject, name)
+                || arms.iter().any(|arm| {
+                    let mut names = HashSet::new();
+                    super::collect_match_pattern_names(&arm.pattern, &mut names);
+                    !names.contains(name) && free_ident(&arm.body, name)
+                })
+        }
+        _ => {
+            let mut found = false;
+            entity::walk_subexprs(expr, &mut |child| found |= free_ident(child, name));
+            found
+        }
+    }
+}
+
+/// Every expression in one test step, including index expressions in field
+/// paths. Exhaustive so new test syntax must decide its `result` scoping.
+pub(crate) fn step_expressions(step: &TestStep) -> Vec<&Expr> {
+    fn path_exprs<'a>(path: &'a FieldPath, out: &mut Vec<&'a Expr>) {
+        for segment in path {
+            if let PathSegment::Index(e) = segment {
+                out.push(e);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    match step {
+        TestStep::SetContext { fields, .. } => out.extend(fields.iter().map(|(_, e)| e)),
+        TestStep::SetRegistry { code_hash, code_depth, wasm_hash, .. } => {
+            out.extend([code_hash, code_depth, wasm_hash])
+        }
+        TestStep::Let { value, .. }
+        | TestStep::ExpectReturn { value }
+        | TestStep::AdvanceTime { secs: value } => out.push(value),
+        TestStep::Call { args, .. }
+        | TestStep::ExpectEmit { args, .. }
+        | TestStep::ExpectReturnTuple { values: args } => out.extend(args),
+        TestStep::DeployPeer { args, init_state, .. } => {
+            out.extend(args);
+            out.extend(init_state.iter().map(|(_, e)| e));
+        }
+        TestStep::ExpectState { fields } => {
+            for (path, value) in fields {
+                path_exprs(path, &mut out);
+                out.push(value);
+            }
+        }
+        TestStep::ExpectReturnLens { path, value } => {
+            path_exprs(path, &mut out);
+            out.push(value);
+        }
+        TestStep::ExpectThrow { target } => match target {
+            ExpectThrowRef::Panic(code) => out.push(code),
+            ExpectThrowRef::Custom { args, .. } => out.extend(args),
+            ExpectThrowRef::Numeric(_) | ExpectThrowRef::Platform(_) => {}
+        },
+        TestStep::ExpectEffects { elements } => {
+            for element in elements {
+                if let TestEffectElement::Effect(effect) = element {
+                    match effect {
+                        TestEffect::Send { args, dest, send_options, .. } => {
+                            out.extend(args);
+                            out.push(dest);
+                            out.extend(send_options.as_ref());
+                        }
+                        TestEffect::Deploy { args, send_options, .. } => {
+                            out.extend(args);
+                            out.extend(send_options.as_ref());
+                        }
+                        TestEffect::PlatformEffect { args, .. } => out.extend(args),
+                    }
+                }
+            }
+        }
+        TestStep::ExpectPred { cond } | TestStep::Assume { cond } | TestStep::SkipIf { cond } => {
+            out.push(cond)
+        }
+        TestStep::Bound { lo, hi, .. } => out.extend([lo, hi]),
+    }
+    out
+}
+
+/// T5 (predicate before any call) and T38 for `expect <bool>` and `result`.
 ///
-/// `result` is the preceding call's return value. Mentioning it on a void
-/// route, or when a parameter, `let`, or member of the same name is in
-/// scope, is T38.
+/// `result` is the preceding call's return value, available only inside
+/// `expect <bool>`. Mentioning it on a void route, when a parameter, `let`,
+/// or member of the same name is in scope, or outside `expect <bool>`
+/// without such a declaration, is T38.
 pub(super) fn validate_expect_preds(
     label: &str,
     body: &[TestStep],
@@ -453,6 +608,22 @@ pub(super) fn validate_expect_preds(
     let mut last_route = String::new();
 
     for step in body {
+        let declared_result = param_names.contains(EXPECT_RESULT_NAME)
+            || lets.contains(EXPECT_RESULT_NAME)
+            || peers.contains_key(EXPECT_RESULT_NAME)
+            || entity.members.iter().any(|m| m.name == EXPECT_RESULT_NAME)
+            || entity.constants.iter().any(|c| c.name == EXPECT_RESULT_NAME);
+        if !matches!(step, TestStep::ExpectPred { .. })
+            && !declared_result
+            && step_expressions(step).iter().any(|e| free_ident(e, EXPECT_RESULT_NAME))
+        {
+            diags.push(Diagnostic::error(
+                "T38",
+                format!(
+                    "{label}: 'result' (the last call's return value) is only available inside 'expect <bool>'; assert it with 'expect <bool>' or 'expect return <value>'"
+                ),
+            ));
+        }
         match step {
             TestStep::DeployPeer {
                 binding,
@@ -638,6 +809,7 @@ pub(super) fn known_ctx_field(namespace: &str, field: &str) -> bool {
                 | "block_number"
                 | "blockNumber"
                 | "balance"
+                | "origin"
         ),
         _ => false,
     }
@@ -698,7 +870,7 @@ pub(super) fn validate_context_spec(
     for e in &spec.entries {
         if !known_ctx_field(&e.namespace, &e.field) {
             diags.push(Diagnostic::error("T20",
-                format!("{}: context param '{}::{}' is unknown (allowed: msg::{{sender,value}}, sys::{{now,timestamp,chainid,block_number,balance}})",
+                format!("{}: context param '{}::{}' is unknown (allowed: msg::{{sender,value}}, sys::{{now,timestamp,chainid,chain_id,block_number,blockNumber,balance,origin}})",
                     ctx_label, e.namespace, e.field)));
         }
         if !seen.insert((e.namespace.as_str(), e.field.as_str())) {
@@ -716,6 +888,7 @@ pub(super) fn validate_context_spec(
 pub(super) fn validate_property(
     prop: &PropertyDecl,
     entities: &[Entity],
+    program_aliases: &[crate::ast::TypeAlias],
     diags: &mut Vec<Diagnostic>,
 ) {
     // T1
@@ -794,8 +967,9 @@ pub(super) fn validate_property(
             } => {
                 has_call = true;
             }
-            // Already checked by validate_peer_steps above.
-            TestStep::DeployPeer { .. } => {}
+            TestStep::DeployPeer { .. } => {
+                has_call = true;
+            }
             TestStep::Call {
                 target: None,
                 route,
@@ -830,7 +1004,7 @@ pub(super) fn validate_property(
                     diags.push(Diagnostic::error(
                         "T5",
                         format!(
-                            "property \"{}\": 'expect state' before any 'call'",
+                            "property \"{}\": 'expect state' before any effect (`call` or `deploy`)",
                             prop.name
                         ),
                     ));
@@ -905,12 +1079,12 @@ pub(super) fn validate_property(
             }
             TestStep::Assume { cond } => {
                 // T12: lightweight boolean-ish check.
-                match cond {
-                    Expr::Tuple(_)
-                    | Expr::RecordConstruct(..)
-                    | Expr::RecordUpdate(..)
-                    | Expr::EmptyCollection
-                    | Expr::ArrayLit(_) => {
+                match &cond.kind {
+                    ExprKind::Tuple(_)
+                    | ExprKind::RecordConstruct(..)
+                    | ExprKind::RecordUpdate(..)
+                    | ExprKind::EmptyCollection
+                    | ExprKind::ArrayLit(_) => {
                         diags.push(Diagnostic::error("T12",
                             format!("property \"{}\": 'assume' expression must be a boolean, got non-scalar literal",
                                 prop.name)));
@@ -943,21 +1117,29 @@ pub(super) fn validate_property(
         }
     }
 
-    // T6
+    // T6 — linked `#[instantiates]` overlays may add assume-only deltas (catalog carries calls).
     if !has_call {
-        diags.push(Diagnostic::error(
-            "T6",
-            format!(
-                "property \"{}\": must contain at least one 'call'",
-                prop.name
-            ),
-        ));
+        let skip_t6 = prop.instantiates.is_some()
+            && prop
+                .body
+                .iter()
+                .all(|s| matches!(s, TestStep::Assume { .. } | TestStep::Bound { .. }));
+        if !skip_t6 {
+            diags.push(Diagnostic::error(
+                "T6",
+                format!(
+                    "property \"{}\": must contain at least one 'call'",
+                    prop.name
+                ),
+            ));
+        }
     }
 
     validate_typed_spec_lets(
         &format!("property \"{}\"", prop.name),
         &prop.body,
         &param_names,
+        &spec_aliases(Some(entity), program_aliases),
         diags,
     );
     validate_expect_preds(
@@ -968,6 +1150,7 @@ pub(super) fn validate_property(
         &param_names,
         diags,
     );
+    check_expect_return_after_deploy(&format!("property \"{}\"", prop.name), &prop.body, diags);
 
     let declared_params: Vec<&str> = prop.params.iter().map(|p| p.name.as_str()).collect();
     for inst in &prop.instances {
@@ -1101,6 +1284,7 @@ pub(super) fn validate_property(
 pub(super) fn validate_invariant(
     inv: &InvariantDecl,
     entities: &[Entity],
+    program_aliases: &[crate::ast::TypeAlias],
     diags: &mut Vec<Diagnostic>,
 ) {
     // I7 (multi-instance invariants unsupported on the TVM backend) lives in
@@ -1263,7 +1447,8 @@ pub(super) fn validate_invariant(
         }
     }
 
-    // W13: ctor-bootstrap invariants without explicit deploy use legacy harness rules.
+    // W13: ctor-bootstrap invariants without explicit deploy run the
+    // constructor as the factory, outside the trace's senders.
     if inv.deploy.is_empty() && inv.is_single_entity() {
         if let Some(entity) = entity_by_inst.get("_self") {
             let init_pins: std::collections::HashSet<String> =
@@ -1272,7 +1457,7 @@ pub(super) fn validate_invariant(
                 diags.push(Diagnostic::warning(
                     "W13",
                     format!(
-                        "invariant \"{}\": constructor bootstrap without explicit deploy {{ ... }} uses legacy harness semantics (Lean: senders[0]; EVM: address(this))",
+                        "invariant \"{}\": constructor bootstrap without explicit deploy {{ ... }}: the constructor runs as the factory and its unmatched address arguments get the harness address, neither of them a sender; add deploy {{ ... }} to choose the deployer",
                         inv.name
                     ),
                 ));
@@ -1383,12 +1568,12 @@ pub(super) fn validate_invariant(
         for step in &action.body {
             match step {
                 TestStep::Assume { cond } => {
-                    match cond {
-                        Expr::Tuple(_)
-                        | Expr::RecordConstruct(..)
-                        | Expr::RecordUpdate(..)
-                        | Expr::EmptyCollection
-                        | Expr::ArrayLit(_) => {
+                    match &cond.kind {
+                        ExprKind::Tuple(_)
+                        | ExprKind::RecordConstruct(..)
+                        | ExprKind::RecordUpdate(..)
+                        | ExprKind::EmptyCollection
+                        | ExprKind::ArrayLit(_) => {
                             diags.push(Diagnostic::error("T12",
                                 format!("invariant \"{}\": action '{}.{}': 'assume' expression must be a boolean",
                                     inv.name, action.instance, action.route)));
@@ -1458,12 +1643,12 @@ pub(super) fn validate_invariant(
 
     // I3: each check expression must look like a boolean.
     for c in &inv.checks {
-        match c {
-            Expr::Tuple(_)
-            | Expr::RecordConstruct(..)
-            | Expr::RecordUpdate(..)
-            | Expr::EmptyCollection
-            | Expr::ArrayLit(_) => {
+        match &c.kind {
+            ExprKind::Tuple(_)
+            | ExprKind::RecordConstruct(..)
+            | ExprKind::RecordUpdate(..)
+            | ExprKind::EmptyCollection
+            | ExprKind::ArrayLit(_) => {
                 diags.push(Diagnostic::error("I3",
                     format!("invariant \"{}\": 'check' expression must be a boolean, got non-scalar literal",
                         inv.name)));
@@ -1522,6 +1707,7 @@ pub(super) fn validate_invariant(
             &format!("invariant \"{}\": derived '{}'", inv.name, q.name),
             &q.body,
             &HashSet::new(),
+            program_aliases,
             diags,
         );
     }
@@ -1615,7 +1801,7 @@ pub(super) fn validate_invariant(
     }
 }
 
-/// Walk an expression looking for bare `Expr::Ident(name)` references whose
+/// Walk an expression looking for bare `ExprKind::Ident(name)` references whose
 /// `name` matches any entity member -- those must be qualified with
 /// `<inst>.<member>` in the multi-instance form (rule I11).
 fn check_qualified_members(
@@ -1651,7 +1837,7 @@ fn check_qualified_members_with_locals(
     diags: &mut Vec<Diagnostic>,
 ) {
     walk_expr_for_qualified(expr, &mut |e| {
-        if let Expr::Ident(name) = e {
+        if let ExprKind::Ident(name) = &e.kind {
             if entity_member_names.contains(name.as_str()) && !locals.contains(name.as_str()) {
                 let where_ = if inst.is_empty() {
                     format!("{}", ctx)
@@ -1671,93 +1857,93 @@ fn check_qualified_members_with_locals(
 /// `m_balance` itself.
 fn walk_expr_for_qualified(expr: &Expr, f: &mut impl FnMut(&Expr)) {
     f(expr);
-    match expr {
-        Expr::BinOp(l, _, r) => {
+    match &expr.kind {
+        ExprKind::BinOp(l, _, r) => {
             walk_expr_for_qualified(l, f);
             walk_expr_for_qualified(r, f);
         }
-        Expr::UnaryOp(_, inner) => walk_expr_for_qualified(inner, f),
-        Expr::FieldAccess(inner, _) => {
+        ExprKind::UnaryOp(_, inner) => walk_expr_for_qualified(inner, f),
+        ExprKind::FieldAccess(inner, _) => {
             // `<inner>.<field>` -- only the LHS is a normal expression. The
             // field name is part of the access path and must not be analysed
             // as a bare identifier.
             walk_expr_for_qualified(inner, f);
         }
-        Expr::Index(arr, idx) => {
+        ExprKind::Index(arr, idx) => {
             walk_expr_for_qualified(arr, f);
             walk_expr_for_qualified(idx, f);
         }
-        Expr::FnCall(_, args) => {
+        ExprKind::FnCall(_, args) => {
             for a in args {
                 walk_expr_for_qualified(a, f);
             }
         }
-        Expr::MethodCall(recv, _, args) => {
+        ExprKind::MethodCall(recv, _, args) => {
             walk_expr_for_qualified(recv, f);
             for a in args {
                 walk_expr_for_qualified(a, f);
             }
         }
-        Expr::If(c, t, e) => {
+        ExprKind::If(c, t, e) => {
             walk_expr_for_qualified(c, f);
             walk_expr_for_qualified(t, f);
             if let Some(e) = e {
                 walk_expr_for_qualified(e, f);
             }
         }
-        Expr::Let(_, value, body) => {
+        ExprKind::Let(_, value, body) => {
             walk_expr_for_qualified(value, f);
             walk_expr_for_qualified(body, f);
         }
-        Expr::Range(a, b) => {
+        ExprKind::Range(a, b) => {
             walk_expr_for_qualified(a, f);
             walk_expr_for_qualified(b, f);
         }
-        Expr::Cast(inner, _) => walk_expr_for_qualified(inner, f),
-        Expr::Tuple(items) | Expr::ArrayLit(items) => {
+        ExprKind::Cast(inner, _) => walk_expr_for_qualified(inner, f),
+        ExprKind::Tuple(items) | ExprKind::ArrayLit(items) => {
             for it in items {
                 walk_expr_for_qualified(it, f);
             }
         }
-        Expr::RecordConstruct(_, fields) => {
+        ExprKind::RecordConstruct(_, fields) => {
             for (_, v) in fields {
                 walk_expr_for_qualified(v, f);
             }
         }
-        Expr::RecordUpdate(base, fields) => {
+        ExprKind::RecordUpdate(base, fields) => {
             walk_expr_for_qualified(base, f);
             for (_, v) in fields {
                 walk_expr_for_qualified(v, f);
             }
         }
-        Expr::Block(stmts) => {
+        ExprKind::Block(stmts) => {
             for s in stmts {
                 walk_expr_for_qualified(s, f);
             }
         }
-        Expr::Match(subject, arms) => {
+        ExprKind::Match(subject, arms) => {
             walk_expr_for_qualified(subject, f);
             for arm in arms {
                 walk_expr_for_qualified(&arm.body, f);
             }
         }
-        Expr::Closure(_, body) => walk_expr_for_qualified(body, f),
-        Expr::For(_, iter, body) => {
+        ExprKind::Closure(_, body) => walk_expr_for_qualified(body, f),
+        ExprKind::For(_, iter, body) => {
             walk_expr_for_qualified(iter, f);
             walk_expr_for_qualified(body, f);
         }
-        Expr::Some(inner) => walk_expr_for_qualified(inner, f),
-        Expr::EnumVariantWithData(_, _, args) | Expr::MacroRef(_, args) => {
+        ExprKind::Some(inner) => walk_expr_for_qualified(inner, f),
+        ExprKind::EnumVariantWithData(_, _, args) | ExprKind::MacroRef(_, args) => {
             for a in args {
                 walk_expr_for_qualified(a, f);
             }
         }
-        Expr::NamespacedCall { args, .. } => {
+        ExprKind::NamespacedCall { args, .. } => {
             for a in args {
                 walk_expr_for_qualified(a, f);
             }
         }
-        Expr::AddressOf {
+        ExprKind::AddressOf {
             args, with_params, ..
         } => {
             for a in args {
@@ -1767,7 +1953,7 @@ fn walk_expr_for_qualified(expr: &Expr, f: &mut impl FnMut(&Expr)) {
                 walk_expr_for_qualified(v, f);
             }
         }
-        Expr::Encode { value, .. } => walk_expr_for_qualified(value, f),
+        ExprKind::Encode { value, .. } => walk_expr_for_qualified(value, f),
         _ => {}
     }
 }
@@ -1776,7 +1962,7 @@ fn walk_expr_for_qualified(expr: &Expr, f: &mut impl FnMut(&Expr)) {
 pub(super) fn expr_has_trace_ref(expr: &Expr) -> bool {
     let mut found = false;
     walk_expr_for_qualified(expr, &mut |e| {
-        if matches!(e, Expr::TraceField(_) | Expr::TraceCall { .. }) {
+        if matches!(&e.kind, ExprKind::TraceField(_) | ExprKind::TraceCall { .. }) {
             found = true;
         }
     });
@@ -1792,15 +1978,15 @@ fn check_trace_accessor_shapes(
     action_routes: &HashSet<&str>,
     diags: &mut Vec<Diagnostic>,
 ) {
-    walk_expr_for_qualified(expr, &mut |e| match e {
-        Expr::TraceField(field) => {
+    walk_expr_for_qualified(expr, &mut |e| match &e.kind {
+        ExprKind::TraceField(field) => {
             if field != "length" {
                 diags.push(Diagnostic::error("I15",
                     format!("invariant \"{}\": unknown trace accessor 'trace::{}' (expected 'trace::length')",
                         inv_name, field)));
             }
         }
-        Expr::TraceCall { name, route } => {
+        ExprKind::TraceCall { name, route } => {
             if name != "count" && name != "lastWas" {
                 diags.push(Diagnostic::error("I15",
                     format!("invariant \"{}\": unknown trace accessor 'trace::{}(...)' (expected 'count' or 'lastWas')",
@@ -1828,11 +2014,11 @@ fn forbid_trace_refs(inv_name: &str, expr: &Expr, position: &str, diags: &mut Ve
 
 fn is_sender_literal(e: &Expr) -> bool {
     matches!(
-        e,
-        Expr::IntLiteral(_)
-            | Expr::StringLiteral(_)
-            | Expr::BytesLiteral(_)
-            | Expr::Ident(_)
+        &e.kind,
+        ExprKind::IntLiteral(_)
+            | ExprKind::StringLiteral(_)
+            | ExprKind::BytesLiteral(_)
+            | ExprKind::Ident(_)
     )
 }
 
@@ -1878,8 +2064,8 @@ fn check_invariant_illposed_eq_const(
         .map(|s| s.as_str())
         .collect();
     for check in &inv.checks {
-        let (lhs, rhs) = match check {
-            Expr::BinOp(lhs, BinOp::Eq, rhs) => (lhs.as_ref(), rhs.as_ref()),
+        let (lhs, rhs) = match &check.kind {
+            ExprKind::BinOp(lhs, BinOp::Eq, rhs) => (lhs.as_ref(), rhs.as_ref()),
             _ => continue,
         };
         if !is_invariant_const_operand(rhs, entity) {
@@ -1909,33 +2095,33 @@ fn check_invariant_illposed_eq_const(
 }
 
 fn is_invariant_const_operand(expr: &Expr, entity: &Entity) -> bool {
-    match expr {
-        Expr::IntLiteral(_)
-        | Expr::StringLiteral(_)
-        | Expr::BytesLiteral(_)
-        | Expr::BoolLiteral(_) => true,
-        Expr::Ident(name) => !entity.members.iter().any(|m| m.name == *name),
+    match &expr.kind {
+        ExprKind::IntLiteral(_)
+        | ExprKind::StringLiteral(_)
+        | ExprKind::BytesLiteral(_)
+        | ExprKind::BoolLiteral(_) => true,
+        ExprKind::Ident(name) => !entity.members.iter().any(|m| m.name == *name),
         _ => false,
     }
 }
 
 fn invariant_check_scalar_member(lhs: &Expr, entity: &Entity) -> Option<String> {
-    if let Expr::Ident(name) = lhs {
+    if let ExprKind::Ident(name) = &lhs.kind {
         if entity.members.iter().any(|m| m.name == *name) {
             return Some(name.clone());
         }
         return None;
     }
-    if let Expr::FieldAccess(base, field) = lhs {
-        if matches!(base.as_ref(), Expr::Ident(_))
+    if let ExprKind::FieldAccess(base, field) = &lhs.kind {
+        if matches!(&base.as_ref().kind, ExprKind::Ident(_))
             && entity.members.iter().any(|m| m.name == *field)
         {
             return Some(field.clone());
         }
         return None;
     }
-    let (route_name, args) = match lhs {
-        Expr::FnCall(name, args) => (name.as_str(), args.as_slice()),
+    let (route_name, args) = match &lhs.kind {
+        ExprKind::FnCall(name, args) => (name.as_str(), args.as_slice()),
         _ => return None,
     };
     if !args.is_empty() {
@@ -1949,10 +2135,10 @@ fn invariant_check_scalar_member(lhs: &Expr, entity: &Entity) -> Option<String> 
 }
 
 fn route_returns_single_member(route: &Route) -> Option<String> {
-    for action in route.body.actions() {
+    for action in route.body.all_actions() {
         if let RouteAction::Return { values } = action {
             if values.len() == 1 {
-                if let Expr::Ident(name) = &values[0] {
+                if let ExprKind::Ident(name) = &values[0].kind {
                     return Some(name.clone());
                 }
             }
@@ -1971,39 +2157,39 @@ fn route_decreases_member(entity: &Entity, route: &str, member: &str) -> bool {
 }
 
 fn transform_expr_decreases_member(expr: &Expr, member: &str) -> bool {
-    match expr {
-        Expr::BinOp(lhs, BinOp::Sub, _) if member_ref(lhs, member) => true,
-        Expr::If(_, then_e, else_e) => {
+    match &expr.kind {
+        ExprKind::BinOp(lhs, BinOp::Sub, _) if member_ref(lhs, member) => true,
+        ExprKind::If(_, then_e, else_e) => {
             transform_expr_decreases_member(then_e, member)
                 || else_e
                     .as_ref()
                     .map_or(false, |e| transform_expr_decreases_member(e, member))
         }
-        Expr::Block(items) => items
+        ExprKind::Block(items) => items
             .iter()
             .any(|e| transform_expr_decreases_member(e, member)),
-        Expr::Let(_, value, body) => {
+        ExprKind::Let(_, value, body) => {
             transform_expr_decreases_member(value, member)
                 || transform_expr_decreases_member(body, member)
         }
-        Expr::Cast(inner, _) | Expr::UnaryOp(_, inner) => {
+        ExprKind::Cast(inner, _) | ExprKind::UnaryOp(_, inner) => {
             transform_expr_decreases_member(inner, member)
         }
-        Expr::BinOp(lhs, _, rhs) => {
+        ExprKind::BinOp(lhs, _, rhs) => {
             transform_expr_decreases_member(lhs, member)
                 || transform_expr_decreases_member(rhs, member)
         }
-        Expr::Tuple(items) | Expr::ArrayLit(items) => items
+        ExprKind::Tuple(items) | ExprKind::ArrayLit(items) => items
             .iter()
             .any(|e| transform_expr_decreases_member(e, member)),
-        Expr::MethodCall(base, _, args) => {
+        ExprKind::MethodCall(base, _, args) => {
             transform_expr_decreases_member(base, member)
                 || args.iter().any(|a| transform_expr_decreases_member(a, member))
         }
-        Expr::FieldAccess(base, _) | Expr::Index(base, _) => {
+        ExprKind::FieldAccess(base, _) | ExprKind::Index(base, _) => {
             transform_expr_decreases_member(base, member)
         }
-        Expr::Match(subject, arms) => {
+        ExprKind::Match(subject, arms) => {
             transform_expr_decreases_member(subject, member)
                 || arms
                     .iter()
@@ -2014,8 +2200,8 @@ fn transform_expr_decreases_member(expr: &Expr, member: &str) -> bool {
 }
 
 fn member_ref(expr: &Expr, member: &str) -> bool {
-    matches!(expr, Expr::Ident(n) if n == member)
-        || matches!(expr, Expr::TemporalRef(n) if n == member)
+    matches!(&expr.kind, ExprKind::Ident(n) if n == member)
+        || matches!(&expr.kind, ExprKind::TemporalRef(n) if n == member)
 }
 
 /// T31: reject empty literal fuzz / invariant ranges when both endpoints fold.
@@ -2051,12 +2237,23 @@ fn check_literal_range_endpoints(
     ));
 }
 
+/// Type aliases a spec body sees: its entity's, then the program's.
+fn spec_aliases(entity: Option<&Entity>, program: &[crate::ast::TypeAlias]) -> Vec<crate::ast::TypeAlias> {
+    entity
+        .map(|e| e.type_aliases.clone())
+        .unwrap_or_default()
+        .into_iter()
+        .chain(program.iter().cloned())
+        .collect()
+}
+
 /// T30: typed `let name: Type = value` in spec bodies — duplicate names,
 /// parameter shadowing, and assignability of the initializer to the annotation.
 pub(super) fn validate_typed_spec_lets(
     owner: &str,
     body: &[TestStep],
     param_names: &HashSet<&str>,
+    aliases: &[crate::ast::TypeAlias],
     diags: &mut Vec<Diagnostic>,
 ) {
     let mut seen: HashSet<&str> = HashSet::new();
@@ -2080,14 +2277,17 @@ pub(super) fn validate_typed_spec_lets(
                     format!("{owner}: `let {name}` shadows a parameter"),
                 ));
             }
-            if let Some(decl) = decl_ty {
+            if let Some(decl_ty) = decl_ty {
+                // `type Word = bytes32`: compare the types the aliases name.
+                let decl = &entity::unfold_alias(decl_ty, aliases, &[], 0);
                 if let Some(rhs_ty) = infer_spec_let_rhs_type(value, &env) {
+                    let rhs_ty = entity::unfold_alias(&rhs_ty, aliases, &[], 0);
                     if !spec_let_types_compatible(decl, &rhs_ty) {
                         diags.push(Diagnostic::error(
                             "T30",
                             format!(
                                 "{owner}: `let {name}: {decl}`: initializer is not assignable (got {rhs_ty})",
-                                decl = fmt_type(decl),
+                                decl = fmt_type(decl_ty),
                                 rhs_ty = fmt_type(&rhs_ty),
                             ),
                         ));
@@ -2117,13 +2317,13 @@ fn fmt_type(ty: &Type) -> String {
 }
 
 fn infer_spec_let_rhs_type(expr: &Expr, prior: &HashMap<String, Type>) -> Option<Type> {
-    match expr {
-        Expr::IntLiteral(_) => Some(Type::Simple("u64".to_string())),
-        Expr::BoolLiteral(_) => Some(Type::Simple("bool".to_string())),
-        Expr::StringLiteral(_) => Some(Type::Simple("string".to_string())),
-        Expr::BytesLiteral(_) => Some(Type::Simple("bytes".to_string())),
-        Expr::Cast(_, ty) => Some(ty.clone()),
-        Expr::Ident(name) => prior.get(name).cloned(),
+    match &expr.kind {
+        ExprKind::IntLiteral(_) => Some(Type::Simple("u64".to_string())),
+        ExprKind::BoolLiteral(_) => Some(Type::Simple("bool".to_string())),
+        ExprKind::StringLiteral(_) => Some(Type::Simple("string".to_string())),
+        ExprKind::BytesLiteral(_) => Some(Type::Simple("bytes".to_string())),
+        ExprKind::Cast(_, ty) => Some(ty.clone()),
+        ExprKind::Ident(name) => prior.get(name).cloned(),
         _ => None,
     }
 }
@@ -2139,10 +2339,9 @@ fn spec_let_types_compatible(decl: &Type, rhs: &Type) -> bool {
     if is_numeric_type(decl) && is_numeric_type(rhs) {
         return true;
     }
-    if is_string_type(decl) && is_string_type(rhs) {
-        return true;
-    }
-    false
+    // A string literal is typed `string`; the source type is `String`.
+    let text = |t: &Type| is_string_type(t) || matches!(t, Type::Simple(s) if s == "string");
+    text(decl) && text(rhs)
 }
 
 /// T39 (Solidity): `expect state` on a member position that has no public
@@ -2150,24 +2349,34 @@ fn spec_let_types_compatible(decl: &Type, rhs: &Type) -> bool {
 /// `Vec` / `HashMap`) without `public`, and a mapping-to-array getter
 /// takes an index the harness cannot supply.
 pub fn check_expect_state_getters_solidity(program: &Program, diags: &mut Vec<Diagnostic>) {
-    fn dynamic(entity: &Entity, program: &Program, ty: &Type, depth: usize) -> bool {
+    fn dynamic(entity: Option<&Entity>, program: &Program, ty: &Type, depth: usize) -> bool {
         if depth > 32 {
             return false;
         }
-        let ty = entity::unfold_alias(ty, &entity.type_aliases, &program.type_aliases, 0);
+        let ty = unfold(entity, program, ty);
         match &ty {
-            Type::Simple(n) => entity
-                .records
-                .iter()
-                .chain(program.records.iter())
-                .find(|r| &r.name == n)
-                .is_some_and(|r| r.fields.iter().any(|f| dynamic(entity, program, &f.ty, depth + 1))),
+            Type::Simple(n) => {
+                let entity = declares(entity, n);
+                let records = entity.map_or(&program.records, |e| &e.records);
+                records
+                    .iter()
+                    .find(|r| &r.name == n)
+                    .is_some_and(|r| r.fields.iter().any(|f| dynamic(entity, program, &f.ty, depth + 1)))
+            }
             Type::Generic(n, ps) => {
                 n == "Vec" || n == "HashMap" || ps.iter().any(|p| dynamic(entity, program, p, depth + 1))
             }
             Type::Tuple(items) => items.iter().any(|p| dynamic(entity, program, p, depth + 1)),
             _ => false,
         }
+    }
+    /// `entity` when it declares the type `n`; a program type's fields are
+    /// named in the program scope (`None`).
+    fn declares<'a>(entity: Option<&'a Entity>, n: &str) -> Option<&'a Entity> {
+        entity.filter(|e| e.records.iter().any(|r| r.name == n) || e.enums.iter().any(|x| x.name == n))
+    }
+    fn unfold(entity: Option<&Entity>, program: &Program, ty: &Type) -> Type {
+        entity::unfold_alias(ty, entity.map_or(&[], |e| &e.type_aliases), &program.type_aliases, 0)
     }
     let bodies = program
         .tests
@@ -2198,16 +2407,61 @@ pub fn check_expect_state_getters_solidity(program: &Program, diags: &mut Vec<Di
                             }
                         }
                     }
-                    other => dynamic(entity, program, other, 0),
+                    other => dynamic(Some(entity), program, other, 0),
                 };
+                // The getter of an enum member returns its payload slots one
+                // by one and leaves out a `Vec`.
+                let mut read = ty.clone();
+                while let Type::Generic(n, ps) = &read {
+                    if n != "HashMap" || ps.len() != 2 {
+                        break;
+                    }
+                    read = entity::unfold_alias(&ps[1], &entity.type_aliases, &program.type_aliases, 0);
+                }
+                let vec_payload = matches!(&read, Type::Simple(n) if {
+                    let scope = declares(Some(entity), n);
+                    scope.map_or(&program.enums, |e| &e.enums)
+                        .iter()
+                        .find(|e| &e.name == n)
+                        .is_some_and(|e| e.variants.iter().flat_map(|v| &v.fields).any(|f| {
+                            matches!(unfold(scope, program, f), Type::Generic(g, _) if g == "Vec" || g == "HashMap")
+                        }))
+                });
+                let unreadable = unreadable || vec_payload;
+                // The getter of a record or tuple member returns its fields one
+                // by one, not the value: only a field path reads it.
+                let whole_compound = path.len() == 1
+                    && match &ty {
+                        Type::Simple(n) => entity.records.iter().chain(program.records.iter()).any(|r| &r.name == n),
+                        Type::Tuple(_) => true,
+                        _ => false,
+                    };
+                if whole_compound && !unreadable {
+                    diags.push(Diagnostic::error(
+                        "T39",
+                        format!(
+                            "test \"{}\": 'expect state' compares the whole member '{}' of type `{}`, but its Solidity getter returns the fields one by one on the EVM target; assert each field (`{}.<field>: value`) or expose it through a `view` route and assert with `expect return`",
+                            name,
+                            m,
+                            crate::pretty::fmt_type(&member.ty),
+                            m
+                        ),
+                    ));
+                    continue;
+                }
                 if unreadable {
                     diags.push(Diagnostic::error(
                         "T39",
                         format!(
-                            "test \"{}\": 'expect state' reads member '{}' of type `{}`, which has no public Solidity getter on the EVM target; expose it through a `view` route and assert with `expect return`",
+                            "test \"{}\": 'expect state' reads member '{}' of type `{}`, which {} on the EVM target; expose it through a `view` route and assert with `expect return`",
                             name,
                             m,
-                            crate::pretty::fmt_type(&member.ty)
+                            crate::pretty::fmt_type(&member.ty),
+                            if vec_payload {
+                                "has a `Vec` payload its Solidity getter leaves out"
+                            } else {
+                                "has no public Solidity getter"
+                            }
                         ),
                     ));
                 }

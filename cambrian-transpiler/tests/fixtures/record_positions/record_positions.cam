@@ -1,0 +1,35 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Record construction and update in value positions without a block:
+// call arguments, field access on a literal, `return`, member transforms.
+
+record Meta { value: u64, flag: bool }
+
+pure fn base() -> Meta { Meta { value: 3, flag: true } }
+
+pure fn take(meta: Meta) -> u64 { meta.value }
+
+entity Probe {
+    routes {
+        #[factory_only]
+        constructor() => []
+        view arg(v: u64) -> u64 => [ return(take(Meta { value: v, flag: false })) ]
+        view field(v: u64) -> u64 => [ return(Meta { value: v, flag: true }.value + 1) ]
+        view ret(v: u64) -> Meta => [ let b = base(); return(b { value: v }) ]
+        set(v: u64) => []
+    }
+    m_meta: Meta {
+        in constructor() => Meta { value: 0, flag: false }
+        in set(v) => m_meta { value: v }
+    }
+}
+
+test "record positions" for Probe {
+    call constructor()
+    call set(5)
+    call arg(7)
+    expect return 7
+    call field(7)
+    expect return 8
+}

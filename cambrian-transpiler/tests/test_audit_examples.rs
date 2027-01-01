@@ -8,6 +8,9 @@
 #[path = "audit/examples_common.rs"]
 mod examples_common;
 
+#[path = "harness/tools.rs"]
+mod tools;
+use tools::has_forge;
 use examples_common::{
     audit_root, combined_output, run_timed, transpile_project, workspace_root,
 };
@@ -36,14 +39,6 @@ const UNISWAP_V2: ExampleForgeAnchor = ExampleForgeAnchor {
     build: "examples/uniswap-v2/build",
     repro_subdir: "uniswap_v2_forge",
 };
-
-fn has_forge() -> bool {
-    Command::new("forge")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
 
 fn has_git() -> bool {
     Command::new("git")

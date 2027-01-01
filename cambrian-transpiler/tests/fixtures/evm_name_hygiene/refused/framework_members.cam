@@ -1,0 +1,23 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Ported from cambrian-hardening `solidity-framework-hygiene/companions.cam`, which renames the framework's name; land refuses the source (E33).
+entity FlagProbe {
+    routes {
+        #[factory_only] constructor(seed: u64) => []
+        view read() -> u64 => [return(_initialized)]
+        view predicted(_factory: u64) -> address where (_factory > 0) : throw 1 => [
+            return(Child.address(_factory))
+        ]
+        spawn(_factory: u64) => [deploy Child(_factory)]
+    }
+    _initialized: u64 { in constructor(seed) => seed }
+}
+
+entity Child {
+    identity m_id: u64
+    routes {
+        #[factory_only] constructor() => []
+        view value() -> u64 => [return(m_id)]
+    }
+}

@@ -6,128 +6,93 @@
 import Cambrian.Prelude
 import Cambrian.Generated.Escrow
 import Cambrian.Generated.World
+import Cambrian.Generated.Host
 
 set_option linter.unusedVariables false
 
-namespace Escrow.Local
-
-def fund_pre_0 (s : Escrow.State) (ctx : Cambrian.MsgCtx) (inst : Escrow.Identity) (amount : BitVec 128) (token_id : BitVec 64) : Bool :=
-  (amount > ((0 : BitVec 128)))
-
-/-- Phase `lock` of route `fund`. -/
-def fund_lock (s : Escrow.State) (ctx : Cambrian.MsgCtx) (inst : Escrow.Identity) (amount : BitVec 128) (token_id : BitVec 64) : Escrow.State :=
-  let s := { s with m_token_id := Escrow.Members.M_m_token_id.fund_lock s ctx inst amount token_id, m_balance := Escrow.Members.M_m_balance.fund_lock s ctx inst amount token_id }
-  -- not supported on Lean: namespaced effect (gosh::* etc.)
-  s
-
-/-- Phase `confirm` of route `fund`. -/
-def fund_confirm (s : Escrow.State) (ctx : Cambrian.MsgCtx) (inst : Escrow.Identity) (amount : BitVec 128) (token_id : BitVec 64) : Escrow.State :=
-  let s := { s with m_locked := Escrow.Members.M_m_locked.fund_confirm s ctx inst amount token_id }
-  -- not supported on Lean: namespaced effect (gosh::* etc.)
-  s
-
-attribute [cambrian_route_simp] fund_lock fund_confirm
-attribute [cambrian_pre_simp] fund_pre_0
-
-def release_pre_0 (s : Escrow.State) (ctx : Cambrian.MsgCtx) (inst : Escrow.Identity) (recipient : Cambrian.Address) : Bool :=
-  (s.m_locked == true)
-
-attribute [cambrian_pre_simp] release_pre_0
-
-def status (s : Escrow.State) (ctx : Cambrian.MsgCtx) (inst : Escrow.Identity) : Escrow.State × Bool :=
-  (s, s.m_locked)
-
-attribute [cambrian_route_simp] status
-
-def cancel_pre_0 (s : Escrow.State) (ctx : Cambrian.MsgCtx) (inst : Escrow.Identity) : Bool :=
-  (s.m_locked == true)
-
-def cancel (s : Escrow.State) (ctx : Cambrian.MsgCtx) (inst : Escrow.Identity) : Cambrian.RouteResult (Escrow.State) :=
-  do
-    if !(cancel_pre_0 s ctx inst) then throw (Cambrian.ThrowCode.ofNat 300)
-    let s := { s with m_locked := Escrow.Members.M_m_locked.cancel s ctx inst }
-    -- not supported on Lean: gosh::commit (no EVM/Lean model)
-    pure s
-
-
-attribute [cambrian_route_simp] cancel
-attribute [cambrian_pre_simp] cancel_pre_0
-
-/-- Phase `setup` of route `create`. -/
-def create_setup (s : Escrow.State) (ctx : Cambrian.MsgCtx) (inst : Escrow.Identity) (owner : Cambrian.Address) (arbiter : Cambrian.Address) : Escrow.State :=
-  let s := { s with m_owner := Escrow.Members.M_m_owner.create_setup s ctx inst owner arbiter, m_arbiter := Escrow.Members.M_m_arbiter.create_setup s ctx inst owner arbiter }
-  s
-
-attribute [cambrian_route_simp] create_setup
-
-end Escrow.Local
-
 namespace Escrow.Routes
 
-def fund (w : Cambrian.Generated.World) (inst : Escrow.Identity) (ctx : Cambrian.MsgCtx) (amount : BitVec 128) (token_id : BitVec 64) : Cambrian.RouteResult (Cambrian.Generated.World) :=
+def fund (w : Cambrian.Generated.World) (inst : Escrow.Identity) (ctx : Cambrian.MsgCtx) (amount : Nat) (token_id : Nat) : Cambrian.RouteResult (Cambrian.Generated.World) :=
   do
-    let s := w.storage.escrow inst
-    if !(Escrow.Local.fund_pre_0 s ctx inst amount token_id) then throw (Cambrian.ThrowCode.ofNat 101)
-    let mut s := s
-    s := Escrow.Local.fund_lock s ctx inst amount token_id
-    s := Escrow.Local.fund_confirm s ctx inst amount token_id
-    pure (Cambrian.Generated.World.withEscrow w inst s)
+    let ctx := { ctx with timestamp := w.block.timestamp }
+    let mut w := w
+    let s₀ := w.storage.escrow inst
+    if !(amount > 0) then throw (Cambrian.ThrowCode.ofNat 101)
+    let s := s₀
+    let s := { s with m_token_id := Escrow.Members.M_m_token_id.fund_lock s ctx w.block inst amount token_id, m_balance := Escrow.Members.M_m_balance.fund_lock s ctx w.block inst amount token_id }
+    w := Cambrian.Generated.World.withEscrow w inst s
+    -- not supported on Lean: gosh::rawReserve(100, 0)
+    let s₀ := w.storage.escrow inst
+    let s := s₀
+    let s := { s with m_locked := Escrow.Members.M_m_locked.fund_confirm s ctx w.block inst amount token_id }
+    w := Cambrian.Generated.World.withEscrow w inst s
+    -- not supported on Lean: gosh::commit()
+    pure w
 
 
 attribute [cambrian_route_simp] fund
 
-def fund.Pre (w : Cambrian.Generated.World) (inst : Escrow.Identity) (ctx : Cambrian.MsgCtx) (amount : BitVec 128) (token_id : BitVec 64) : Prop :=
+def fund.Pre (w : Cambrian.Generated.World) (inst : Escrow.Identity) (ctx : Cambrian.MsgCtx) (amount : Nat) (token_id : Nat) : Prop :=
   (fund w inst ctx amount token_id).isOk = true
 
-instance (w : Cambrian.Generated.World) (inst : Escrow.Identity) (ctx : Cambrian.MsgCtx) (amount : BitVec 128) (token_id : BitVec 64) : Decidable (fund.Pre w inst ctx amount token_id) := by
+instance (w : Cambrian.Generated.World) (inst : Escrow.Identity) (ctx : Cambrian.MsgCtx) (amount : Nat) (token_id : Nat) : Decidable (fund.Pre w inst ctx amount token_id) := by
   unfold fund.Pre; infer_instance
 
-theorem fund_isOk_iff (w : Cambrian.Generated.World) (inst : Escrow.Identity) (ctx : Cambrian.MsgCtx) (amount : BitVec 128) (token_id : BitVec 64) :
+theorem fund_isOk_iff (w : Cambrian.Generated.World) (inst : Escrow.Identity) (ctx : Cambrian.MsgCtx) (amount : Nat) (token_id : Nat) :
     (fund w inst ctx amount token_id).isOk = true ↔ fund.Pre w inst ctx amount token_id := Iff.rfl
 
-def release (w : Cambrian.Generated.World) (inst : Escrow.Identity) (ctx : Cambrian.MsgCtx) (recipient : Cambrian.Address) : Cambrian.RouteResult (Cambrian.Generated.World) :=
+def release (host : Cambrian.Generated.Host) (w : Cambrian.Generated.World) (inst : Escrow.Identity) (ctx : Cambrian.MsgCtx) (recipient : Cambrian.Address) : Cambrian.RouteResult (Cambrian.Generated.World) :=
   do
-    let s := w.storage.escrow inst
-    if !(Escrow.Local.release_pre_0 s ctx inst recipient) then throw (Cambrian.ThrowCode.ofNat 200)
-    let s := { s with m_balance := Escrow.Members.M_m_balance.release_prepare s ctx inst recipient }
-    let w := Cambrian.Generated.World.withEscrow w inst s
-    let w ← (match Cambrian.WorldState.transfer w (Escrow.address inst) (recipient) ((Cambrian.castWidth 256 (s.m_balance : BitVec 128))) with
-    | .ok w' => Except.ok w'
-    | .error _ => throw (Cambrian.ThrowCode.ofNat 90))
-    let s := w.storage.escrow inst
-    -- not supported on Lean: namespaced effect (gosh::* etc.)
-    let s := { s with m_locked := Escrow.Members.M_m_locked.release_finalize s ctx inst recipient }
-    let w := Cambrian.Generated.World.withEscrow w inst s
+    let ctx := { ctx with timestamp := w.block.timestamp }
+    let mut w := w
+    let s₀ := w.storage.escrow inst
+    if !(s₀.m_locked == true) then throw (Cambrian.ThrowCode.ofNat 200)
+    let s := s₀
+    let s := { s with m_balance := Escrow.Members.M_m_balance.release_prepare s ctx w.block inst recipient }
+    w := Cambrian.Generated.World.withEscrow w inst s
+    let s₀ := w.storage.escrow inst
+    w := Cambrian.WorldState.logCall w { depth := ctx.depth, source := Escrow.address inst, target := recipient, value := (BitVec.ofNat 256 s₀.m_balance), kind := Cambrian.Generated.Call.raw }
+    let ctx' := { ctx with sender := Escrow.address inst, value := (BitVec.ofNat 256 s₀.m_balance), depth := ctx.depth + 1 }
+    w ← (if Cambrian.Generated.World.claimed w recipient then (match Cambrian.WorldState.transfer w (Escrow.address inst) recipient (BitVec.ofNat 256 s₀.m_balance) with | .ok w' => host.rawInProgram w' ctx' recipient | .error e => .error (Cambrian.WorldState.transferThrowCode e)) else (match Cambrian.WorldState.transfer w (Escrow.address inst) recipient (BitVec.ofNat 256 s₀.m_balance) with | .ok w' => host.raw w' ctx' recipient | .error e => .error (Cambrian.WorldState.transferThrowCode e)))
+    -- not supported on Lean: gosh::commit()
+    let s₀ := w.storage.escrow inst
+    let s := s₀
+    let s := { s with m_locked := Escrow.Members.M_m_locked.release_finalize s ctx w.block inst recipient }
+    w := Cambrian.Generated.World.withEscrow w inst s
     pure w
-
 
 
 attribute [cambrian_route_simp] release
 
-def release.Pre (w : Cambrian.Generated.World) (inst : Escrow.Identity) (ctx : Cambrian.MsgCtx) (recipient : Cambrian.Address) : Prop :=
-  (release w inst ctx recipient).isOk = true
+def release.Pre (host : Cambrian.Generated.Host) (w : Cambrian.Generated.World) (inst : Escrow.Identity) (ctx : Cambrian.MsgCtx) (recipient : Cambrian.Address) : Prop :=
+  (release host w inst ctx recipient).isOk = true
 
-instance (w : Cambrian.Generated.World) (inst : Escrow.Identity) (ctx : Cambrian.MsgCtx) (recipient : Cambrian.Address) : Decidable (release.Pre w inst ctx recipient) := by
+instance (host : Cambrian.Generated.Host) (w : Cambrian.Generated.World) (inst : Escrow.Identity) (ctx : Cambrian.MsgCtx) (recipient : Cambrian.Address) : Decidable (release.Pre host w inst ctx recipient) := by
   unfold release.Pre; infer_instance
 
-theorem release_isOk_iff (w : Cambrian.Generated.World) (inst : Escrow.Identity) (ctx : Cambrian.MsgCtx) (recipient : Cambrian.Address) :
-    (release w inst ctx recipient).isOk = true ↔ release.Pre w inst ctx recipient := Iff.rfl
+theorem release_isOk_iff (host : Cambrian.Generated.Host) (w : Cambrian.Generated.World) (inst : Escrow.Identity) (ctx : Cambrian.MsgCtx) (recipient : Cambrian.Address) :
+    (release host w inst ctx recipient).isOk = true ↔ release.Pre host w inst ctx recipient := Iff.rfl
 
 def status (w : Cambrian.Generated.World) (inst : Escrow.Identity) (ctx : Cambrian.MsgCtx) : Cambrian.Generated.World × Bool :=
-  let s := w.storage.escrow inst
-  let (s, payload) := Escrow.Local.status s ctx inst
-  (Cambrian.Generated.World.withEscrow w inst s, payload)
-
+  Id.run do
+    let ctx := { ctx with timestamp := w.block.timestamp }
+    let s₀ := w.storage.escrow inst
+    return (w, s₀.m_locked)
 
 
 attribute [cambrian_route_simp] status
 
 def cancel (w : Cambrian.Generated.World) (inst : Escrow.Identity) (ctx : Cambrian.MsgCtx) : Cambrian.RouteResult (Cambrian.Generated.World) :=
   do
-    let s := w.storage.escrow inst
-    let s ← Escrow.Local.cancel s ctx inst
-    pure (Cambrian.Generated.World.withEscrow w inst s)
-
+    let ctx := { ctx with timestamp := w.block.timestamp }
+    let mut w := w
+    let s₀ := w.storage.escrow inst
+    if !(s₀.m_locked == true) then throw (Cambrian.ThrowCode.ofNat 300)
+    let s := s₀
+    let s := { s with m_locked := Escrow.Members.M_m_locked.cancel s ctx w.block inst }
+    w := Cambrian.Generated.World.withEscrow w inst s
+    -- not supported on Lean: gosh::commit()
+    pure w
 
 
 attribute [cambrian_route_simp] cancel
@@ -143,9 +108,13 @@ theorem cancel_isOk_iff (w : Cambrian.Generated.World) (inst : Escrow.Identity) 
 
 def create (w : Cambrian.Generated.World) (inst : Escrow.Identity) (ctx : Cambrian.MsgCtx) (owner : Cambrian.Address) (arbiter : Cambrian.Address) : Cambrian.Generated.World :=
   Id.run do
-      let mut s := w.storage.escrow inst
-      s := Escrow.Local.create_setup s ctx inst owner arbiter
-      pure (Cambrian.Generated.World.withEscrow w inst s)
+    let ctx := { ctx with timestamp := w.block.timestamp }
+    let mut w := w
+    let s₀ := w.storage.escrow inst
+    let s := s₀
+    let s := { s with m_owner := Escrow.Members.M_m_owner.create_setup s ctx w.block inst owner arbiter, m_arbiter := Escrow.Members.M_m_arbiter.create_setup s ctx w.block inst owner arbiter }
+    w := Cambrian.Generated.World.withEscrow w inst s
+    pure w
 
 
 attribute [cambrian_route_simp] create

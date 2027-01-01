@@ -18,9 +18,10 @@
 //!
 //! The fix captures each such read into a local before the commit and
 //! points the effect at it, which keeps the external calls where they
-//! were. These tests pin both halves: that outbound effects are
-//! snapshotted, and that `return` is not (a route that computes a member
-//! and hands it back must report what it just committed — audit
+//! were. Since P11b-6d the checked printer does this for every route (C28:
+//! a plain `m` in an action is the phase's entry value, named `_entry_*`).
+//! These tests pin both halves: that outbound effects read the entry value,
+//! and that `return(^m)` reports what the phase just committed (audit
 //! hypothesis EVM-H8).
 
 use cambrian_transpiler::ProgramParser;
@@ -35,7 +36,7 @@ fn parse(src: &str) -> cambrian_transpiler::ast::Program {
 }
 
 fn sol(src: &str) -> String {
-    gen_evm_solidity(&parse(src), false)
+    gen_evm_solidity(&parse(src), true)
 }
 
 fn route_body<'a>(sol: &'a str, signature: &str) -> &'a str {
@@ -50,8 +51,13 @@ fn route_body<'a>(sol: &'a str, signature: &str) -> &'a str {
 /// The burn shape, reduced: pay out a share computed from two members
 /// that the same phase overwrites.
 const REDEEMER: &str = r#"
+extern entity Asset {
+    route transfer(to: address, amount: u64);
+}
+
 entity Redeemer {
     routes {
+        #[factory_only]
         constructor() => []
         redeem(to: address) => [
             payout: [
@@ -60,7 +66,7 @@ entity Redeemer {
         ]
         view totalShares() -> u64 => [ return(m_total) ]
     }
-    identity m_asset: address
+    identity m_asset: Address<Asset>
     m_total: u64 {
         in constructor() => 500
         in redeem(_) => payout: m_total - m_shares[sys::address]
@@ -81,12 +87,16 @@ fn outbound_effect_reads_the_pre_commit_value() {
     let body = route_body(&out, "function redeem(address to)");
 
     assert!(
-        body.contains("_pre_m_total"),
+        body.contains("uint64 _entry_m_total = m_total;"),
         "the scalar member the payout divides by must be snapshotted:\n{body}"
     );
     assert!(
-        body.contains("_pre_m_shares"),
+        body.contains("uint64 _entry = m_shares[address(this)];"),
         "the mapping read the payout scales by must be snapshotted:\n{body}"
+    );
+    assert!(
+        body.contains("mul_div(_entry, 1000, _entry_m_total)"),
+        "the transfer must read the snapshots:\n{body}"
     );
     assert!(
         !body.contains("mul_div(m_shares[address(this)], 1000, m_total)"),
@@ -100,12 +110,12 @@ fn snapshots_are_taken_before_the_commit_and_calls_stay_after_it() {
     let out = sol(REDEEMER);
     let body = route_body(&out, "function redeem(address to)");
 
-    let snapshot = body.find("_pre_m_total").expect("snapshot local");
+    let snapshot = body.find("_entry_m_total = m_total;").expect("snapshot local");
     let commit = body
         .find("m_total = next_m_total;")
         .expect("scalar commit");
     let call = body
-        .find("payable(m_asset).call")
+        .find("IAsset(m_asset).transfer(")
         .expect("outbound call");
 
     assert!(
@@ -119,17 +129,18 @@ fn snapshots_are_taken_before_the_commit_and_calls_stay_after_it() {
     );
 }
 
-/// EVM-H8 regression: a route that computes a member and returns it must
+/// EVM-H8 regression: a route that computes a member and returns `^m` must
 /// report the committed value, not the one it started with.
 #[test]
 fn return_still_reports_the_committed_value() {
     let out = sol(r#"
 entity Matcher {
     routes {
+        #[factory_only]
         constructor() => []
         setCode(code: u64) => []
         classify() -> u64 => [
-            return(m_result)
+            return(^m_result)
         ]
     }
     m_code: u64 {
@@ -150,12 +161,7 @@ entity Matcher {
     let body = route_body(&out, "function classify()");
 
     assert!(
-        !body.contains("_pre_m_result"),
-        "`return` is the route's output, not an outbound effect — it must \
-         read the member directly:\n{body}"
-    );
-    assert!(
-        body.contains("return m_result;"),
+        body.contains("return next_m_result;"),
         "expected the return to read the committed member:\n{body}"
     );
 }
@@ -179,7 +185,7 @@ entity Counter {
 }
 "#);
     assert!(
-        !out.contains("_pre_"),
+        !out.contains("_entry"),
         "no outbound effect, so nothing should be snapshotted:\n{out}"
     );
 }

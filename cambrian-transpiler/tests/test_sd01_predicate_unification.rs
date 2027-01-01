@@ -23,7 +23,7 @@ entity Tiny {
 
 invariant "balance supply" for Tiny {
     action constructor() { }
-    check m_bal.keys().fold(0, |acc, k| acc + m_bal[k]) == totalSupply()
+    check m_bal.keys().fold(0 as u128, |acc, k| acc + m_bal[k]) == totalSupply()
 }
 "#;
 
@@ -142,9 +142,11 @@ fn invariant_test_sol(files: &std::collections::HashMap<String, String>, slug: &
 fn sd01_inline_fold_check_not_require_true() {
     let files = evm_files(SD01_INLINE_FOLD);
     let entity = entity_sol(&files);
+    // P11b-6f (owner decision 2c): the helper lives in the test-only harness
+    // subclass, never in the production contract.
     assert!(
-        entity.contains("function _cam_inv_balance_supply_0()"),
-        "entity must emit SD-01 predicate helper:\n{entity}"
+        !entity.contains("_cam_inv_"),
+        "the production contract must carry no invariant helper:\n{entity}"
     );
     let inv = invariant_test_sol(&files, "balance_supply");
     assert!(
@@ -152,17 +154,28 @@ fn sd01_inline_fold_check_not_require_true() {
         "must not silently pass vacuous invariant (SD-01):\n{inv}"
     );
     assert!(
-        inv.contains("_cam_inv_balance_supply_0"),
-        "invariant must call entity-side helper:\n{inv}"
+        inv.contains("contract Tiny_CamHarness is Tiny {")
+            && inv.contains("function _cam_inv_balance_supply_0() public view returns (bool)")
+            && inv.contains("m_bal_keys.length")
+            && inv.contains("this.totalSupply()")
+            && inv.contains("vm.etch(address(_tiny), _cam_code);")
+            && inv.contains("Tiny_CamHarness(payable(address(_tiny)))._cam_inv_balance_supply_0()"),
+        "invariant must run the fold in the harness subclass:\n{inv}"
     );
 }
 
 #[test]
-fn sd01_lean_inline_fold_spec_pinned() {
-    let spec = lean_spec(SD01_INLINE_FOLD);
+fn sd01_lean_inline_fold_spec_lowers() {
+    // A specification iterating a member map's keys lowers on Lean: a map an
+    // invariant iterates keeps its key list in the Lean state, like one the
+    // entity itself iterates (`hardening_port/lean_invariant_keys` builds it
+    // with `lake`). It used to be X01.
+    let mut program = cambrian_transpiler::ProgramParser::new().parse(SD01_INLINE_FOLD).unwrap();
+    cambrian_transpiler::ast::normalize_program_types(&mut program);
+    let diags = cambrian_transpiler::validate::check_target_compat(&program, cambrian_transpiler::target::Target::Lean, true);
     assert!(
-        spec.contains("foldl") || spec.contains("List.map"),
-        "Lean must lower fold in check (baseline):\n{spec}"
+        !diags.iter().any(|d| d.code == "X01" && d.message.contains("no Lean lowering in a specification")),
+        "{diags:?}"
     );
 }
 
@@ -185,9 +198,15 @@ fn sd01_infer_view_on_readonly_route() {
 fn sd01_library_fold_check_not_require_true() {
     let files = evm_files(SD01_LIBRARY_FOLD);
     let inv = invariant_test_sol(&files, "balance_supply_lib");
+    // A library fold over a member map runs inside the entity, in the
+    // test-only harness subclass (the test contract has no getter for the
+    // whole map; P11b-6f, owner decision 2c).
+    let entity = entity_sol(&files);
     assert!(
-        inv.contains("TokenSpec.sum_balances"),
-        "invariant must call library fn with keys sidecar:\n{inv}"
+        !entity.contains("_cam_inv_")
+            && inv.contains("TokenSpec.sum_balances(m_bal, m_bal_keys)")
+            && inv.contains("Tiny_CamHarness(payable(address(_tiny)))._cam_inv_"),
+        "invariant must call the harness helper, which calls the library fn with its key array:\n{inv}\n{entity}"
     );
     assert!(
         !inv.contains("require(true"),
@@ -328,9 +347,11 @@ fn sd01_unsupported_check_emits_i17_not_panic() {
 
     let program = parse(SD01_UNSUPPORTED);
     let evm = check_target_compat(&program, Target::Evm, false);
+    // P11b-6f: the checker types invariant checks; a closure value is refused
+    // there (X01) before I17 looks at the check's lowering.
     assert!(
-        evm.iter().any(|d| d.code == "I17"),
-        "unsupported check must emit I17 on EVM: {evm:?}"
+        evm.iter().any(|d| d.code == "X01"),
+        "unsupported check must be refused on EVM: {evm:?}"
     );
     let lean = check_target_compat(&program, Target::Lean, false);
     assert!(
@@ -348,8 +369,8 @@ fn sd01_multi_entity_library_fold_helper_on_owner() {
     let program = parse(SD01_MULTI_LIB_FOLD);
     let sol = gen_evm_solidity(&program, true);
     assert!(
-        sol.contains("function _cam_inv_tok_supply_0()"),
-        "Tok must emit owned helper:\n{sol}"
+        !sol.contains("_cam_inv_"),
+        "the production contracts must carry no invariant helper:\n{sol}"
     );
     let mut files = std::collections::HashMap::new();
     for (path, content) in generate_evm_tests(&program, true, &InvariantConfig::default()) {
@@ -357,8 +378,9 @@ fn sd01_multi_entity_library_fold_helper_on_owner() {
     }
     let inv = invariant_test_sol(&files, "tok_supply");
     assert!(
-        inv.contains("_tok._cam_inv_tok_supply_0"),
-        "Foundry multi must call helper on tok instance:\n{inv}"
+        inv.contains("contract Tok_CamHarness is Tok {")
+            && inv.contains("Tok_CamHarness(payable(address(_tok)))._cam_inv_tok_supply_0()"),
+        "Foundry multi must call the helper on the tok instance's harness:\n{inv}"
     );
     assert!(
         !inv.contains("require(true"),
@@ -486,14 +508,16 @@ fn cast_multi_check_not_require_true() {
 }
 
 #[test]
-fn namespaced_cross_instance_is_i17() {
+fn namespaced_cross_instance_is_printed_not_i17() {
     use cambrian_transpiler::target::Target;
     use cambrian_transpiler::validate::check_target_compat;
 
+    // P11b-6f: two word members of two instances print through their getters
+    // in the test contract, so the check is neither I17 nor X01.
     let program = parse(NS_CROSS);
     let evm = check_target_compat(&program, Target::Evm, false);
     assert!(
-        evm.iter().any(|d| d.code == "I17"),
-        "cross-instance namespaced call must be I17, not a vacuous check: {evm:?}"
+        !evm.iter().any(|d| d.code == "I17" || d.code == "X01"),
+        "a cross-instance call over word getters prints in the test contract: {evm:?}"
     );
 }

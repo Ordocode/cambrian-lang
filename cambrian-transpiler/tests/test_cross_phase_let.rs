@@ -83,7 +83,7 @@ fn a_let_read_by_a_later_phase_is_declared_at_function_scope() {
 
     // Assigned, not re-declared, at the binding site.
     assert!(
-        body.contains("supply0 = m_total_supply;"),
+        body.contains("supply0 = _entry_m_total_supply;"),
         "expected a plain assignment in the binding phase:\n{body}"
     );
     assert_eq!(
@@ -144,37 +144,3 @@ entity Counter {
     );
 }
 
-#[test]
-fn a_let_read_by_the_trailing_actions_of_a_mixed_body_is_hoisted() {
-    let sol = transpile(
-        r#"
-entity Mixed {
-    routes {
-        constructor() => []
-
-        run(n: U256) -> U256 => [
-            head: [
-                let seed = n + 1;
-            ]
-            return(seed * 2)
-        ]
-    }
-
-    m_seen: U256 {
-        in constructor() => 0
-        in run(n) => { m_seen + n }
-    }
-}
-"#,
-    );
-    let body = route_body(&sol, "function run(");
-
-    assert!(
-        body.contains("uint256 seed;"),
-        "a binding read after the phases must be hoisted:\n{body}"
-    );
-    assert!(
-        body.contains("seed = "),
-        "expected an assignment at the binding site:\n{body}"
-    );
-}

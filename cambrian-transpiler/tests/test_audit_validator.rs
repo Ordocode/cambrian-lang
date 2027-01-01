@@ -10,6 +10,9 @@
 //!
 //! See [docs/AUDIT_EVM_LEAN.md](../../../docs/AUDIT_EVM_LEAN.md) §6 Phase E.
 
+#[path = "harness/tools.rs"]
+mod tools;
+use tools::{has_forge, has_lake};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -20,7 +23,7 @@ use cambrian_transpiler::codegen::{EvmSolidityBackend, LeanBackend, OutputBacken
 use cambrian_transpiler::project::Project;
 use cambrian_transpiler::target::Target;
 use cambrian_transpiler::validate::{
-    self, check_evm_target_compat_with, check_lean_target_compat, check_target_compat,
+    self, check_lean_target_compat, check_target_compat,
     validate_project_config, Diagnostic, Severity,
 };
 
@@ -42,7 +45,8 @@ static OUT_COUNTER: AtomicU64 = AtomicU64::new(0);
 enum ValidatorAuditKind {
     /// E07 warns on EVM-12 filter.map.fold while Forge passes.
     StaleE07FoldChain,
-    /// E23 accepts pure-fn tuple destructure; codegen must type each slot.
+    /// A pure-fn tuple destructure: codegen must type each slot (E23, which
+    /// once guarded this, is retired: the checked IR types every slot).
     E23MixedTuplePureFn {
         correct_destructure: &'static str,
         widened_head: &'static str,
@@ -110,7 +114,9 @@ enum LeanLRuleContractMode {
         l8_sentinel: &'static str,
         send_markers: &'static [&'static str],
     },
-    /// L10: invariant `step` on a sending route must not hide interleaving without sentinel.
+    /// L10: invariant `step` on a sending route must not hide interleaving
+    /// without sentinel. L10 is retired (P9-3); no case uses it.
+    #[allow(dead_code)]
     InvariantSendWarning {
         action_name: &'static str,
         l10_sentinel: &'static str,
@@ -314,23 +320,6 @@ const CASES: &[ValidatorAuditCase] = &[
             },
         },
     },
-    ValidatorAuditCase {
-        id: "T-VAL-003b-L10",
-        hypothesis: "X-H3",
-        project_yaml: "val_l10_invariant_send_lean.yaml",
-        forge_test_file: None,
-        forge_match_test: None,
-        kind: ValidatorAuditKind::LeanLRuleContract {
-            rule: "L10",
-            routes_file: "Cambrian/Generated/PingRoutes.lean",
-            route_name: "kick",
-            spec_file: Some("Cambrian/Generated/PingSpec.lean"),
-            mode: LeanLRuleContractMode::InvariantSendWarning {
-                action_name: "kick",
-                l10_sentinel: "-- L10:",
-            },
-        },
-    },
 ];
 
 fn audit_root() -> PathBuf {
@@ -356,22 +345,6 @@ fn unique_out_dir(tag: &str) -> PathBuf {
     ))
 }
 
-fn has_forge() -> bool {
-    Command::new("forge")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
-
-fn has_lake() -> bool {
-    Command::new("lake")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
-
 fn lean_build_enabled() -> bool {
     std::env::var("CAMBRIAN_TEST_LEAN_BUILD").as_deref() == Ok("1")
 }
@@ -393,7 +366,11 @@ fn collect_evm_diagnostics(project: &Project, kind: Option<&ValidatorAuditKind>)
     let mut diags = validate::validate(&project.merged);
     diags.extend(validate_project_config(&project.config));
     let det = evm_compat_det(project, kind);
-    diags.extend(check_evm_target_compat_with(&project.merged, det));
+    diags.extend(cambrian_transpiler::validate::check_target_compat(
+        &project.merged,
+        cambrian_transpiler::target::Target::Evm,
+        det,
+    ));
     diags
 }
 
@@ -409,12 +386,6 @@ fn has_fold_chain_e07(diags: &[Diagnostic]) -> bool {
         d.code == "E07"
             && d.message.contains(".fold` over an iterator-method chain")
     })
-}
-
-fn has_e23(diags: &[Diagnostic]) -> bool {
-    diags
-        .iter()
-        .any(|d| d.code == "E23" && matches!(d.severity, Severity::Error))
 }
 
 fn has_e15(diags: &[Diagnostic]) -> bool {
@@ -666,9 +637,18 @@ fn transpile_evm(
     write_codegen_files(backend.gen_project(project), out_dir)
 }
 
+/// Codegen of a program validation refuses fails loud (C47): the printer
+/// panics instead of emitting a sentinel.
 fn transpile_lean(project: &Project, out_dir: &Path) -> Result<(), String> {
     let backend = LeanBackend::default();
-    write_codegen_files(backend.gen_project(project), out_dir)
+    let files = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| backend.gen_project(project)))
+        .map_err(|p| {
+            p.downcast_ref::<String>()
+                .cloned()
+                .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_else(|| "codegen panicked".into())
+        })?;
+    write_codegen_files(files, out_dir)
 }
 
 fn read_generated_sol(out_dir: &Path) -> String {
@@ -820,17 +800,15 @@ fn evaluate_evm_case(
             correct_destructure,
             widened_head,
         } => {
-            let e23 = has_e23(diags);
             let typed_ok = sol.contains(correct_destructure);
             let widened = sol.contains(widened_head);
-            let confirmed = !e23 && (widened || !forge.ok || !typed_ok);
-            let disproven = e23 || (forge.ok && typed_ok && !widened);
+            let confirmed = widened || !forge.ok || !typed_ok;
+            let disproven = forge.ok && typed_ok && !widened;
             ValidatorRun {
                 ok: disproven,
                 confirmed,
                 detail: format!(
-                    "Validator E23: {}\nCodegen typed destructure: {}\nCodegen widened head: {}\n\nExpected destructure:\n  {}\nForbidden widen:\n  {}\n\nForge: {}\n{}\n\nContract gap (accepted + bad lowering): {}",
-                    if e23 { "PRESENT (rejected)" } else { "absent (accepted)" },
+                    "Codegen typed destructure: {}\nCodegen widened head: {}\n\nExpected destructure:\n  {}\nForbidden widen:\n  {}\n\nForge: {}\n{}\n\nContract gap (accepted + bad lowering): {}",
                     if typed_ok { "yes" } else { "NO" },
                     if widened { "YES" } else { "no" },
                     correct_destructure,
@@ -1240,8 +1218,7 @@ fn run_evm_validator_case(case: &ValidatorAuditCase, project: &Project) -> Valid
             let _ = std::fs::remove_dir_all(&out_dir);
             return ValidatorRun {
                 ok: false,
-                confirmed: matches!(case.kind, ValidatorAuditKind::E23MixedTuplePureFn { .. })
-                    && !has_e23(&diags),
+                confirmed: matches!(case.kind, ValidatorAuditKind::E23MixedTuplePureFn { .. }),
                 detail: format!("transpile failed: {err}"),
             };
         }
@@ -1561,25 +1538,12 @@ fn audit_val_003b_l9_failing_capture_lean() {
 
 #[test]
 fn audit_val_003b_l10_invariant_send_lean() {
-    let case = CASES
-        .iter()
-        .find(|c| c.id == "T-VAL-003b-L10")
-        .expect("T-VAL-003b-L10 case");
-    let run = run_validator_case(case);
-    eprintln!(
-        "{} {}:\n{}",
-        case.id, case.hypothesis, run.detail
-    );
-    if lean_build_enabled() && !has_lake() {
-        panic!("CAMBRIAN_TEST_LEAN_BUILD=1 set but `lake` not on PATH");
-    }
-    assert!(
-        run.ok,
-        "{} {} failed (confirmed or inconclusive):\n{}",
-        case.id,
-        case.hypothesis,
-        run.detail
-    );
+    // L10 is retired (P9-3): an in-program send runs its real route inside the
+    // invariant step, and a call outside the program goes through the host.
+    let project = Project::load(&project_yaml_path("val_l10_invariant_send_lean.yaml"))
+        .expect("load val_l10_invariant_send_lean.yaml");
+    let diags = check_target_compat(&project.merged, Target::Lean, false);
+    assert!(!diags.iter().any(|d| d.code == "L10"), "L10 is retired: {diags:?}");
 }
 
 #[test]

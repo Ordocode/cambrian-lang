@@ -105,3 +105,29 @@ property "mint then burn returns to original supply" (amount: U256) for ERC20Vot
 
     fuzz { amount in 1..1000 }
 }
+
+// A transfer moves votes only from its own second on: what the two parties had
+// before stays as it was, and afterwards they still hold the whole supply.
+property "a transfer does not change past votes" (amount: U256) for ERC20Votes {
+    let alice: address = 0x0000000000000000000000000000000000000000000000000000000000000a01
+    let bob: address   = 0x0000000000000000000000000000000000000000000000000000000000000a02
+
+    assume amount > 0 && amount <= 1000
+    sys { now: 100 }
+    call constructor(alice, 1000)
+    sys { now: 200 }
+    msg { sender: alice }
+    call transfer(bob, amount)
+
+    sys { now: 300 }
+    call getPastVotes(alice, 199)
+    expect return 1000
+    call getPastVotes(bob, 199)
+    expect return 0
+    call getPastVotes(alice, 200)
+    expect return 1000 - amount
+    call getPastVotes(bob, 200)
+    expect return amount
+
+    fuzz { amount in 1..1000 }
+}

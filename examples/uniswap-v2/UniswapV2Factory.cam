@@ -30,11 +30,19 @@
 // Top-level pure helpers used only by this file:
 
 pure fn min_addr(a: address, b: address) -> address {
-    if a < b { a } else { b }
+    if (a as U256) < (b as U256) { a } else { b }
 }
 
 pure fn max_addr(a: address, b: address) -> address {
-    if a > b { a } else { b }
+    if (a as U256) > (b as U256) { a } else { b }
+}
+
+pure fn min_erc20(a: Address<ERC20>, b: Address<ERC20>) -> Address<ERC20> {
+    if (a as U256) < (b as U256) { a } else { b }
+}
+
+pure fn max_erc20(a: Address<ERC20>, b: Address<ERC20>) -> Address<ERC20> {
+    if (a as U256) > (b as U256) { a } else { b }
 }
 
 pure fn pair_key(a: address, b: address) -> U256 {
@@ -53,17 +61,16 @@ entity UniswapV2Factory {
         // address is `UniswapV2Pair.address(t0, t1)`, predictable from
         // these arguments alone (G-U4 surface). Zero-address guards
         // use 40-nibble hex literals; G-U7 makes those infer as
-        // `address` so the comparison typechecks against the
-        // `address`-typed token params.
-        createPair(tokenA: address, tokenB: address)
+        // `address`, and the typed token params widen to `address`.
+        createPair(tokenA: Address<ERC20>, tokenB: Address<ERC20>)
             where tokenA != tokenB                                 : throw 1 &&
                   tokenA != 0x0000000000000000000000000000000000000000 : throw 2 &&
                   tokenB != 0x0000000000000000000000000000000000000000 : throw 2 &&
                   m_get_pair[pair_key(tokenA, tokenB)]
                       == 0x0000000000000000000000000000000000000000   : throw 3
         => [
-            deploy UniswapV2Pair(min_addr(tokenA, tokenB),
-                                  max_addr(tokenA, tokenB))
+            deploy UniswapV2Pair(min_erc20(tokenA, tokenB),
+                                  max_erc20(tokenA, tokenB))
         ]
 
         // OZ `setFeeTo(address)` / `setFeeToSetter(address)`. Both are
@@ -111,8 +118,8 @@ entity UniswapV2Factory {
     // sibling `m_all_pairs.push(...)` transform below).
     m_get_pair: HashMap<U256, address> {
         in createPair(tokenA, tokenB) => {
-            let t0 = min_addr(tokenA, tokenB);
-            let t1 = max_addr(tokenA, tokenB);
+            let t0 = min_erc20(tokenA, tokenB);
+            let t1 = max_erc20(tokenA, tokenB);
             let pair = UniswapV2Pair.address(t0, t1);
             m_get_pair
                 .update(hashOf(t0, t1), pair)
@@ -130,8 +137,8 @@ entity UniswapV2Factory {
     // transform above.
     m_all_pairs: Vec<address> {
         in createPair(tokenA, tokenB) => {
-            let pair = UniswapV2Pair.address(min_addr(tokenA, tokenB),
-                                              max_addr(tokenA, tokenB));
+            let pair = UniswapV2Pair.address(min_erc20(tokenA, tokenB),
+                                              max_erc20(tokenA, tokenB));
             m_all_pairs.push(pair)
         }
     }

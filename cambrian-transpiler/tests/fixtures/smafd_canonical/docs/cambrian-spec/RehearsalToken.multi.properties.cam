@@ -1,0 +1,43 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Cross-entity catalog (EVM + Lean `sources`). Factory `deploy reg = …` uses harness prank sandwich (Run #13 U8).
+
+property "PROP-RHT-M01 RegistryPointsAtToken" () for RehearsalToken {
+    let deployer: address = 0x0000000000000000000000000000000000000000000000000000000000000d01
+
+    call constructor(deployer)
+    msg { sender: deployer }
+    deploy reg = RhtRegistry(RehearsalToken.address())
+    call reg.tokenAddr()
+    expect return RehearsalToken.address()
+    call totalSupply()
+    expect return INITIAL_SUPPLY
+}
+
+#[instantiates("PROP-RHT-M01")]
+property "CP-M01 registry linked supply" () for RehearsalToken {
+    assume INITIAL_SUPPLY > 0
+}
+
+property "PROP-RHT-M02 ForeignConstInAssume" (amount: U256) for RehearsalToken {
+    let deployer: address = 0x0000000000000000000000000000000000000000000000000000000000000d01
+
+    assume amount <= RehearsalToken.INITIAL_SUPPLY / 4
+
+    call constructor(deployer)
+    msg { sender: deployer }
+    deploy reg = RhtRegistry(RehearsalToken.address())
+    call totalSupply()
+    expect return INITIAL_SUPPLY
+}
+
+property "PROP-RHT-M03 DeployPositionalInitOnly" () for RehearsalToken {
+    let deployer: address = 0x0000000000000000000000000000000000000000000000000000000000000d01
+
+    call constructor(deployer)
+    msg { sender: deployer }
+    deploy reg = RhtRegistry(RehearsalToken.address())
+    call reg.tokenAddr()
+    expect return RehearsalToken.address()
+}

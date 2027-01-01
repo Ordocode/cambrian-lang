@@ -1,0 +1,23 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// PoC LEAN-SEM-03c: cross-entity send to fallible callee must revert step (no exceptGetD).
+entity Callee {
+    routes {
+        #[factory_only]
+        constructor() => []
+        failAlways() where (false) : throw 2 => []
+    }
+}
+
+entity Caller {
+    routes {
+        #[factory_only]
+        constructor() => []
+        ping() => [ failAlways() ~> Callee.address() ]
+    }
+    m_n: u64 {
+        in constructor() => 0
+        in ping() => m_n + 1
+    }
+}

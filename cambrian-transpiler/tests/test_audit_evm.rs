@@ -9,6 +9,9 @@
 //!
 //! See [docs/AUDIT_EVM_LEAN.md](../../../docs/AUDIT_EVM_LEAN.md).
 
+#[path = "harness/tools.rs"]
+mod tools;
+use tools::has_forge;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -235,14 +238,6 @@ fn transpile_audit_project(yaml_path: &Path, out_dir: &Path, case: &AuditCase) -
     Ok(())
 }
 
-fn has_forge() -> bool {
-    Command::new("forge")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
-
 fn unique_out_dir(tag: &str) -> PathBuf {
     let n = OUT_COUNTER.fetch_add(1, Ordering::Relaxed);
     std::env::temp_dir().join(format!(
@@ -375,16 +370,6 @@ fn audit_case_wont_fix(case: &AuditCase) -> bool {
     case.hypothesis == "EVM-H3"
 }
 
-fn assert_evm_rescue_not_lowered(out_dir: &Path, label: &str) {
-    let sol = read_transpiled_sol(out_dir);
-    assert!(
-        sol.contains("E26")
-            && !sol.contains("try this.")
-            && !sol.contains("catch"),
-        "{label}: rescue must not lower to try/catch on EVM (E26 Acki Nacki-only): {sol}"
-    );
-}
-
 /// Run every audit case and return a human-readable report.
 fn run_all_audit_cases() -> (String, Vec<String>) {
     let mut lines = Vec::new();
@@ -475,14 +460,19 @@ fn audit_evm_h2_frontrun_forge() {
 
 #[test]
 fn audit_evm_h3_rescue_callroute_forge() {
+    // T-EVM-003: a `rescue` around a route call is E26 on EVM, so it never
+    // reaches codegen (P11b-6d: no legacy printer to comment it out).
     let case = &CASES[2];
-    let out_dir = unique_out_dir(case.hypothesis);
-    let _ = std::fs::remove_dir_all(&out_dir);
-    std::fs::create_dir_all(&out_dir).expect("create out dir");
     let yaml_path = audit_root().join("fixtures").join(case.project_yaml);
-    transpile_audit_project(&yaml_path, &out_dir, case).expect("transpile H3");
-    assert_evm_rescue_not_lowered(&out_dir, "T-EVM-003");
-    let _ = std::fs::remove_dir_all(&out_dir);
+    let mut project = Project::load(&yaml_path).expect("load H3");
+    inject_rescue_callroute(&mut project);
+    let mut diags = cambrian_transpiler::validate::validate(&project.merged);
+    diags.extend(cambrian_transpiler::validate::check_target_compat(
+        &project.merged,
+        cambrian_transpiler::target::Target::Evm,
+        true,
+    ));
+    assert!(diags.iter().any(|d| d.code == "E26"), "T-EVM-003: rescue must be E26 on EVM: {diags:?}");
 }
 
 #[test]
@@ -687,8 +677,8 @@ fn audit_evm_h17_hex_address_forge() {
     assert!(run.forge_ok, "{} {} failed (confirmed bug):\n{}", case.id, case.hypothesis, run.combined);
 }
 
-/// T-X-004 / X-H6: E23 covers route-level tuple `let` (T-VAL-002 DISPROVEN) but not
-/// member-transform tuple `let` — codegen emits `split(...)[i]` and `forge build` FAIL.
+/// T-X-004 / X-H6: a member-transform tuple `let` must type its slots like a route-level
+/// one (T-VAL-002), not lower to `split(...)[i]` (`forge build` FAIL).
 #[test]
 fn audit_x004_member_tuple_let_forge() {
     if !has_forge() {
@@ -732,12 +722,6 @@ fn audit_x004_member_tuple_let_forge() {
         .trim()
         .to_string();
 
-    let project = Project::load(&yaml_path).expect("load probe project");
-    let diags = validate::validate(&project.merged);
-    let e23 = diags
-        .iter()
-        .any(|d| d.code == "E23" && matches!(d.severity, Severity::Error));
-
     let build = forge_build(&out_dir);
     let _ = std::fs::remove_dir_all(&out_dir);
 
@@ -755,10 +739,8 @@ fn audit_x004_member_tuple_let_forge() {
          control route (T-VAL-002): forge PASS\n\
          probe route typed destructure: {route_typed}\n\
          probe member indexed widen: {member_indexed}\n\
-         validator E23 on member-transform `let`: {}\n\
          member fragment: {member_fragment}\n\
          probe forge build: {}\n{}",
-        if e23 { "PRESENT" } else { "absent" },
         if build.forge_ok { "PASS" } else { "FAIL" },
         build.combined
     );
@@ -767,9 +749,7 @@ fn audit_x004_member_tuple_let_forge() {
         !confirmed,
         "{ID} {HYP} CONFIRMED — route-level typed `let` PASS but member-transform lowers to indexed uint256 slots / forge build FAIL\n\
          member fragment: {member_fragment}\n\
-         validator E23: {}\n\
          forge build:\n{}",
-        if e23 { "present" } else { "absent (gap vs route-level)" },
         build.combined
     );
 }

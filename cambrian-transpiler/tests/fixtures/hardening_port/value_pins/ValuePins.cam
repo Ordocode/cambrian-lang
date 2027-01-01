@@ -1,0 +1,77 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// A `ctx { msg::value }` pin. In a property it is the value of the first call
+// only; in an invariant every action on a route that accepts value sends it and
+// the others send none. The deployment never takes it. Everything here holds
+// under Forge and is proved on the Lean model (ProofsValuePins.lean).
+entity Vault {
+    routes {
+        #[factory_only] constructor() => []
+        accept pay() => []
+        poke() => []
+    }
+    m_seed: U256 { in constructor() => msg::value }
+    m_total: U256 {
+        in constructor() => 0
+        in pay() => m_total + msg::value
+    }
+    m_pays: U256 {
+        in constructor() => 0
+        in pay() => m_pays + 1
+    }
+    m_pokes: U256 {
+        in constructor() => 0
+        in poke() => m_pokes + 1
+    }
+}
+
+property "the pin reaches the first call only" for Vault ctx { msg::value: 7 } {
+    call pay()
+    expect m_total == msg::value
+    call pay()
+    expect m_total == 7
+    expect m_pays == 2
+    expect m_seed == 0
+}
+
+property "any pinned value reaches the first call only" for Vault ctx { msg::value: * } {
+    assume msg::value > 5
+    let v = msg::value
+    call pay()
+    let after = msg::value
+    call poke()
+    expect m_total == v
+    expect m_total > 5
+    expect m_pokes == 1
+    expect after == 0
+}
+
+property "a rejected pin is spent" for Vault ctx { msg::value: 7 } {
+    call poke()
+    expect throw platform::NonPayableValue
+    call poke()
+    expect m_pokes == 1
+}
+
+property "a value step replaces the pin" for Vault ctx { msg::value: 7 } {
+    msg { value: 2 }
+    call pay()
+    call pay()
+    expect m_total == 2
+}
+
+property "a deploy takes the pin" for Vault ctx { msg::value: 7 } {
+    deploy other = Vault()
+    call poke()
+    expect m_pokes == 1
+}
+
+#[fail_on_revert]
+invariant "payable actions send the pin" for Vault {
+    ctx { msg::value: 3 }
+    action pay() { assume msg::value == 3 }
+    action poke() { assume msg::value == 0 }
+    check m_total == 3 * m_pays
+    check m_seed == 0
+}

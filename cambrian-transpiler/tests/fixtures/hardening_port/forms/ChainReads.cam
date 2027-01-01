@@ -1,0 +1,21 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Chain reads of an address (EVM only: Lean models neither).
+entity ChainReads {
+    routes {
+        #[factory_only] constructor() => []
+        view codeOf(a: address) -> U256 => [return(evm::codeSize(a))]
+        view balanceOf(a: address) -> U256 => [return(a.balance)]
+        view selfCode() -> U256 => [return(evm::codeSize(sys::address))]
+    }
+}
+
+test "code size and balance" for ChainReads {
+    call codeOf(0x00000000000000000000000000000000000000a1)
+    expect return 0
+    call balanceOf(0x00000000000000000000000000000000000000a1)
+    expect return 0
+    call selfCode()
+    expect selfCode() > 0
+}

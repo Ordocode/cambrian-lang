@@ -1,0 +1,42 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+entity GuardedChild {
+    identity owner: address
+    identity key: U256
+    routes {
+        #[factory_only]
+        constructor(seed: U256) from owner : throw 701
+            where seed > 0 : throw 702 => [ deploy Grandchild(key) ]
+        view seed() -> U256 => [ return(m_seed) ]
+    }
+    m_seed: U256 { in constructor(seed) => seed }
+}
+
+entity Grandchild {
+    identity key: U256
+    routes {
+        #[factory_only]
+        constructor() => []
+    }
+}
+
+entity DeploymentParent {
+    routes {
+        #[factory_only]
+        constructor() => []
+        spawn(seed: U256) where true : throw 703 => [
+            deploy GuardedChild(sys::address, 1, seed)
+        ]
+        shadow(a: U256) => [ deploy ShadowChild(10, a) ]
+    }
+}
+
+entity ShadowChild {
+    routes {
+        #[factory_only]
+        constructor(a: U256, b: U256) => []
+    }
+    m_a: U256 { in constructor(a, _) => a }
+    m_b: U256 { in constructor(_, b) => b }
+}

@@ -1,0 +1,14 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// `collect` behind stages that can fail (P11b-6a). Lean only: Solidity
+// refuses a collected map chain (E07).
+
+entity CollectProbe {
+    routes {
+        view doubled(xs: Vec<U256>) -> Vec<U256> => [ return(xs.iter().map(|x| x * 2).collect()) ]
+        view halved_firsts(xs: Vec<U256>, d: U256) -> Vec<U256> => [
+            return(xs.iter().take(3).filter(|x| x / d > 0).map(|x| x / d).collect())
+        ]
+    }
+}

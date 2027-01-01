@@ -36,8 +36,8 @@
 // cannot be reached from a test that has to deploy successfully to run, so
 // what is pinned here is the constant the constructor compares against.
 test "the vault reports the floor it was built with" for ERC4626 {
-    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, sys::address, 1000000) with { m_token_id: 0 }
-    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok }
+    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, msg::sender, 1000000) with { m_token_id: 0 }
+    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok as Address<VaultAsset> }
 
     call minVirtualShares()
     expect return 1000
@@ -66,8 +66,8 @@ test "a vault exactly at the floor can be built" for ERC4626 {
 }
 
 test "a vault may be built well above the floor" for ERC4626 {
-    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, sys::address, 1000000) with { m_token_id: 0 }
-    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000000) with { m_asset: tok }
+    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, msg::sender, 1000000) with { m_token_id: 0 }
+    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000000) with { m_asset: tok as Address<VaultAsset> }
 
     call virtualShares()
     expect return 1000000
@@ -76,14 +76,14 @@ test "a vault may be built well above the floor" for ERC4626 {
 // P0-12, mechanically: the member has no transform outside the constructor,
 // and this is the observable form of that.
 test "the virtual share amount survives every route" for ERC4626 {
-    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, sys::address, 1000000) with { m_token_id: 0 }
-    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok }
+    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, msg::sender, 1000000) with { m_token_id: 0 }
+    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok as Address<VaultAsset> }
 
     call tok.approve(vault, 1000000)
-    call deposit(100, sys::address)
-    call mint(1000, sys::address)
-    call withdraw(5, sys::address, sys::address)
-    call redeem(1000, sys::address, sys::address)
+    call deposit(100, msg::sender)
+    call mint(1000, msg::sender)
+    call withdraw(5, msg::sender, msg::sender)
+    call redeem(1000, msg::sender, msg::sender)
     call transfer(0x0000000000000000000000000000000000000000000000000000000000000b01, 10)
     call approve(0x0000000000000000000000000000000000000000000000000000000000000b01, 10)
 
@@ -101,8 +101,8 @@ test "the virtual share amount survives every route" for ERC4626 {
 test "the first deposit is priced by the virtual amounts alone" for ERC4626 {
     let recv = 0x0000000000000000000000000000000000000000000000000000000000000a01
 
-    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, sys::address, 1000000) with { m_token_id: 0 }
-    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok }
+    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, msg::sender, 1000000) with { m_token_id: 0 }
+    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok as Address<VaultAsset> }
 
     call tok.approve(vault, 1000000)
     call previewDeposit(100)
@@ -123,8 +123,8 @@ test "the first deposit is priced by the virtual amounts alone" for ERC4626 {
 test "a second deposit at the same rate is exact" for ERC4626 {
     let recv = 0x0000000000000000000000000000000000000000000000000000000000000a01
 
-    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, sys::address, 1000000) with { m_token_id: 0 }
-    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok }
+    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, msg::sender, 1000000) with { m_token_id: 0 }
+    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok as Address<VaultAsset> }
 
     call tok.approve(vault, 1000000)
     call deposit(100, recv)
@@ -139,11 +139,11 @@ test "a second deposit at the same rate is exact" for ERC4626 {
 
 // P0-11 across all four conversions.
 test "every conversion of zero answers zero" for ERC4626 {
-    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, sys::address, 1000000) with { m_token_id: 0 }
-    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok }
+    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, msg::sender, 1000000) with { m_token_id: 0 }
+    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok as Address<VaultAsset> }
 
     call tok.approve(vault, 1000000)
-    call deposit(100, sys::address)
+    call deposit(100, msg::sender)
 
     call convertToShares(0)
     expect return 0
@@ -162,8 +162,8 @@ test "every conversion of zero answers zero" for ERC4626 {
 // P1-6 read from the other side: the empty vault is not a special case, so
 // the conversions are defined on it rather than reverting.
 test "the conversions answer on an empty vault" for ERC4626 {
-    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, sys::address, 1000000) with { m_token_id: 0 }
-    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok }
+    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, msg::sender, 1000000) with { m_token_id: 0 }
+    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok as Address<VaultAsset> }
 
     call totalSupply()
     expect return 0
@@ -182,8 +182,8 @@ test "the conversions answer on an empty vault" for ERC4626 {
 test "mint issues exactly the shares asked for" for ERC4626 {
     let recv = 0x0000000000000000000000000000000000000000000000000000000000000a01
 
-    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, sys::address, 1000000) with { m_token_id: 0 }
-    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok }
+    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, msg::sender, 1000000) with { m_token_id: 0 }
+    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok as Address<VaultAsset> }
 
     call tok.approve(vault, 1000000)
     call previewMint(100000)
@@ -198,12 +198,12 @@ test "mint issues exactly the shares asked for" for ERC4626 {
 }
 
 test "withdraw burns the shares and sends the assets" for ERC4626 {
-    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, sys::address, 1000000) with { m_token_id: 0 }
-    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok }
+    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, msg::sender, 1000000) with { m_token_id: 0 }
+    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok as Address<VaultAsset> }
 
     call tok.approve(vault, 1000000)
-    call deposit(100, sys::address)
-    call withdraw(40, sys::address, sys::address)
+    call deposit(100, msg::sender)
+    call withdraw(40, msg::sender, msg::sender)
     expect return 40000
 
     call totalSupply()
@@ -215,12 +215,12 @@ test "withdraw burns the shares and sends the assets" for ERC4626 {
 }
 
 test "redeem burns exactly the shares given" for ERC4626 {
-    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, sys::address, 1000000) with { m_token_id: 0 }
-    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok }
+    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, msg::sender, 1000000) with { m_token_id: 0 }
+    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok as Address<VaultAsset> }
 
     call tok.approve(vault, 1000000)
-    call deposit(100, sys::address)
-    call redeem(40000, sys::address, sys::address)
+    call deposit(100, msg::sender)
+    call redeem(40000, msg::sender, msg::sender)
     expect return 40
 
     call totalSupply()
@@ -230,8 +230,8 @@ test "redeem burns exactly the shares given" for ERC4626 {
 }
 
 test "a deposit to the zero address throws 20" for ERC4626 {
-    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, sys::address, 1000000) with { m_token_id: 0 }
-    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok }
+    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, msg::sender, 1000000) with { m_token_id: 0 }
+    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok as Address<VaultAsset> }
 
     call tok.approve(vault, 1000000)
     call deposit(100, 0x0000000000000000000000000000000000000000000000000000000000000000)
@@ -239,38 +239,38 @@ test "a deposit to the zero address throws 20" for ERC4626 {
 }
 
 test "redeeming above the owner's balance throws 21" for ERC4626 {
-    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, sys::address, 1000000) with { m_token_id: 0 }
-    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok }
+    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, msg::sender, 1000000) with { m_token_id: 0 }
+    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok as Address<VaultAsset> }
 
     call tok.approve(vault, 1000000)
-    call deposit(100, sys::address)
-    call maxRedeem(sys::address)
+    call deposit(100, msg::sender)
+    call maxRedeem(msg::sender)
     expect return 100000
-    call redeem(100001, sys::address, sys::address)
+    call redeem(100001, msg::sender, msg::sender)
     expect throw 21
 }
 
 test "redeeming another address's stake without an allowance throws 22" for ERC4626 {
     let owner = 0x0000000000000000000000000000000000000000000000000000000000000a01
 
-    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, sys::address, 1000000) with { m_token_id: 0 }
-    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok }
+    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, msg::sender, 1000000) with { m_token_id: 0 }
+    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok as Address<VaultAsset> }
 
     call tok.approve(vault, 1000000)
     call deposit(100, owner)
-    call redeem(1000, sys::address, owner)
+    call redeem(1000, msg::sender, owner)
     expect throw 22
 }
 
 test "the owner redeems their own stake with no allowance" for ERC4626 {
-    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, sys::address, 1000000) with { m_token_id: 0 }
-    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok }
+    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, msg::sender, 1000000) with { m_token_id: 0 }
+    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok as Address<VaultAsset> }
 
     call tok.approve(vault, 1000000)
-    call deposit(100, sys::address)
-    call allowance(sys::address, sys::address)
+    call deposit(100, msg::sender)
+    call allowance(msg::sender, msg::sender)
     expect return 0
-    call redeem(1000, sys::address, sys::address)
+    call redeem(1000, msg::sender, msg::sender)
     expect return 1
 }
 
@@ -290,12 +290,12 @@ test "the owner redeems their own stake with no allowance" for ERC4626 {
 test "a donation does not zero out the next depositor" for ERC4626 {
     let victim = 0x0000000000000000000000000000000000000000000000000000000000000a01
 
-    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, sys::address, 1000000) with { m_token_id: 0 }
-    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok }
+    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, msg::sender, 1000000) with { m_token_id: 0 }
+    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok as Address<VaultAsset> }
 
     call tok.approve(vault, 1000000)
     // The attacker's toehold: one asset, one thousand shares.
-    call deposit(1, sys::address)
+    call deposit(1, msg::sender)
     expect return 1000
     // The donation. No route accepts it, so no share is issued for it.
     call tok.transfer(vault, 10000)
@@ -319,17 +319,17 @@ test "a donation does not zero out the next depositor" for ERC4626 {
 test "the donor recovers less than they put in" for ERC4626 {
     let victim = 0x0000000000000000000000000000000000000000000000000000000000000a01
 
-    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, sys::address, 1000000) with { m_token_id: 0 }
-    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok }
+    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, msg::sender, 1000000) with { m_token_id: 0 }
+    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok as Address<VaultAsset> }
 
     call tok.approve(vault, 1000000)
-    call deposit(1, sys::address)
+    call deposit(1, msg::sender)
     call tok.transfer(vault, 10000)
     call deposit(100, victim)
 
-    call maxRedeem(sys::address)
+    call maxRedeem(msg::sender)
     expect return 1000
-    call redeem(1000, sys::address, sys::address)
+    call redeem(1000, msg::sender, msg::sender)
     expect return 5003
 }
 
@@ -337,11 +337,11 @@ test "the donor recovers less than they put in" for ERC4626 {
 // who was already there: the donation raised the value of their share rather
 // than being recoverable by the donor. S06.
 test "a donation raises the value of an existing share" for ERC4626 {
-    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, sys::address, 1000000) with { m_token_id: 0 }
-    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok }
+    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, msg::sender, 1000000) with { m_token_id: 0 }
+    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok as Address<VaultAsset> }
 
     call tok.approve(vault, 1000000)
-    call deposit(100, sys::address)
+    call deposit(100, msg::sender)
     call convertToAssets(100000)
     expect return 100
 
@@ -363,11 +363,11 @@ test "a donation raises the value of an existing share" for ERC4626 {
 // is inexact.
 
 test "previewDeposit rounds the shares down and previewWithdraw rounds them up" for ERC4626 {
-    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, sys::address, 1000000) with { m_token_id: 0 }
-    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok }
+    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, msg::sender, 1000000) with { m_token_id: 0 }
+    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok as Address<VaultAsset> }
 
     call tok.approve(vault, 1000000)
-    call deposit(100, sys::address)
+    call deposit(100, msg::sender)
     call tok.transfer(vault, 250)
 
     // 10 · 101000 / 351 = 2877.49…
@@ -380,11 +380,11 @@ test "previewDeposit rounds the shares down and previewWithdraw rounds them up" 
 }
 
 test "previewMint rounds the assets up and previewRedeem rounds them down" for ERC4626 {
-    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, sys::address, 1000000) with { m_token_id: 0 }
-    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok }
+    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, msg::sender, 1000000) with { m_token_id: 0 }
+    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok as Address<VaultAsset> }
 
     call tok.approve(vault, 1000000)
-    call deposit(100, sys::address)
+    call deposit(100, msg::sender)
     call tok.transfer(vault, 250)
 
     // 3000 · 351 / 101000 = 10.42…
@@ -398,46 +398,46 @@ test "previewMint rounds the assets up and previewRedeem rounds them down" for E
 
 // P0-2 … P0-5 pair each preview with the write that has to agree with it.
 test "each write answers what its preview promised" for ERC4626 {
-    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, sys::address, 1000000) with { m_token_id: 0 }
-    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok }
+    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, msg::sender, 1000000) with { m_token_id: 0 }
+    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok as Address<VaultAsset> }
 
     call tok.approve(vault, 1000000)
-    call deposit(100, sys::address)
+    call deposit(100, msg::sender)
     call tok.transfer(vault, 250)
 
     call previewDeposit(10)
     expect return 2877
-    call deposit(10, sys::address)
+    call deposit(10, msg::sender)
     expect return 2877
 }
 
 test "withdraw answers what previewWithdraw promised" for ERC4626 {
-    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, sys::address, 1000000) with { m_token_id: 0 }
-    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok }
+    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, msg::sender, 1000000) with { m_token_id: 0 }
+    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok as Address<VaultAsset> }
 
     call tok.approve(vault, 1000000)
-    call deposit(100, sys::address)
+    call deposit(100, msg::sender)
     call tok.transfer(vault, 250)
 
     call previewWithdraw(10)
     expect return 2878
-    call withdraw(10, sys::address, sys::address)
+    call withdraw(10, msg::sender, msg::sender)
     expect return 2878
 }
 
 // S05: the remainder resolves against the caller, so the burn is one share
 // above the quotient and the vault keeps the difference.
 test "withdraw burns one share above the exact quotient" for ERC4626 {
-    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, sys::address, 1000000) with { m_token_id: 0 }
-    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok }
+    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, msg::sender, 1000000) with { m_token_id: 0 }
+    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok as Address<VaultAsset> }
 
     call tok.approve(vault, 1000000)
-    call deposit(100, sys::address)
+    call deposit(100, msg::sender)
     call tok.transfer(vault, 250)
 
     call convertToShares(10)
     expect return 2877
-    call withdraw(10, sys::address, sys::address)
+    call withdraw(10, msg::sender, msg::sender)
     expect return 2878
 
     call totalSupply()
@@ -450,16 +450,16 @@ test "withdraw burns one share above the exact quotient" for ERC4626 {
 // shares it issued cannot answer more than went in — anything else is value
 // created by rounding.
 test "deposit then redeem returns no more than was deposited" for ERC4626 {
-    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, sys::address, 1000000) with { m_token_id: 0 }
-    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok }
+    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, msg::sender, 1000000) with { m_token_id: 0 }
+    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok as Address<VaultAsset> }
 
     call tok.approve(vault, 1000000)
-    call deposit(100, sys::address)
+    call deposit(100, msg::sender)
     call tok.transfer(vault, 250)
 
-    call deposit(10, sys::address)
+    call deposit(10, msg::sender)
     expect return 2877
-    call redeem(2877, sys::address, sys::address)
+    call redeem(2877, msg::sender, msg::sender)
     expect return 9
 }
 
@@ -477,11 +477,11 @@ test "deposit then redeem returns no more than was deposited" for ERC4626 {
 // says nothing about zero transfers, so this is the asset's rule surfacing,
 // not a claim of the vault's being broken.
 test "a redemption too small to pay one asset reverts through the asset" for ERC4626 {
-    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, sys::address, 1000000) with { m_token_id: 0 }
-    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok }
+    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, msg::sender, 1000000) with { m_token_id: 0 }
+    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok as Address<VaultAsset> }
 
     call tok.approve(vault, 1000000)
-    call deposit(100, sys::address)
+    call deposit(100, msg::sender)
     call tok.transfer(vault, 250)
 
     // 287 shares are worth 0.997 assets at this rate; 288 are worth one.
@@ -490,19 +490,19 @@ test "a redemption too small to pay one asset reverts through the asset" for ERC
     call previewRedeem(288)
     expect return 1
 
-    call redeem(287, sys::address, sys::address)
+    call redeem(287, msg::sender, msg::sender)
     expect throw 1
 }
 
 test "the smallest redemption worth one asset goes through" for ERC4626 {
-    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, sys::address, 1000000) with { m_token_id: 0 }
-    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok }
+    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, msg::sender, 1000000) with { m_token_id: 0 }
+    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok as Address<VaultAsset> }
 
     call tok.approve(vault, 1000000)
-    call deposit(100, sys::address)
+    call deposit(100, msg::sender)
     call tok.transfer(vault, 250)
 
-    call redeem(288, sys::address, sys::address)
+    call redeem(288, msg::sender, msg::sender)
     expect return 1
     call totalSupply()
     expect return 99712
@@ -513,39 +513,39 @@ test "the smallest redemption worth one asset goes through" for ERC4626 {
 // ---------------------------------------------------------------------
 
 test "the deposit side is uncapped and the exit side tracks the rate" for ERC4626 {
-    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, sys::address, 1000000) with { m_token_id: 0 }
-    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok }
+    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, msg::sender, 1000000) with { m_token_id: 0 }
+    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok as Address<VaultAsset> }
 
     call tok.approve(vault, 1000000)
-    call deposit(100, sys::address)
+    call deposit(100, msg::sender)
     call tok.transfer(vault, 250)
 
-    call maxDeposit(sys::address)
+    call maxDeposit(msg::sender)
     expect return 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
-    call maxMint(sys::address)
+    call maxMint(msg::sender)
     expect return 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
 
     // The vault holds 350 but the sole holder can only take 347 of it: the
     // virtual shares hold the remainder, which is exactly the mechanism.
     call totalAssets()
     expect return 350
-    call maxWithdraw(sys::address)
+    call maxWithdraw(msg::sender)
     expect return 347
-    call withdraw(347, sys::address, sys::address)
+    call withdraw(347, msg::sender, msg::sender)
     expect return 99850
 }
 
 test "one unit above maxWithdraw throws 21" for ERC4626 {
-    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, sys::address, 1000000) with { m_token_id: 0 }
-    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok }
+    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, msg::sender, 1000000) with { m_token_id: 0 }
+    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok as Address<VaultAsset> }
 
     call tok.approve(vault, 1000000)
-    call deposit(100, sys::address)
+    call deposit(100, msg::sender)
     call tok.transfer(vault, 250)
 
     // The vault holds 348, so 23 is satisfied; the burn it would take is
     // 100 137 and the owner holds 100 000.
-    call withdraw(348, sys::address, sys::address)
+    call withdraw(348, msg::sender, msg::sender)
     expect throw 21
 }
 
@@ -559,8 +559,8 @@ test "one unit above maxWithdraw throws 21" for ERC4626 {
 // balance either side of the pull and issues against what arrived.
 
 test "a deposit is credited what arrived, not what was asked" for ERC4626 {
-    deploy fee = FeeAsset(sys::address, 1000000) with { m_fee_bps: 100 }
-    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: fee }
+    deploy fee = FeeAsset(msg::sender, 1000000) with { m_fee_bps: 100 }
+    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: fee as Address<VaultAsset> }
 
     call fee.approve(vault, 1000000)
 
@@ -570,7 +570,7 @@ test "a deposit is credited what arrived, not what was asked" for ERC4626 {
     expect return 100000
 
     // What the write actually issues: 99 arrived, so 99 000.
-    call deposit(100, sys::address)
+    call deposit(100, msg::sender)
     expect return 99000
 
     call totalSupply()
@@ -587,8 +587,8 @@ test "a deposit is credited what arrived, not what was asked" for ERC4626 {
 test "the fee is borne by the depositor, not by the vault" for ERC4626 {
     let first = 0x0000000000000000000000000000000000000000000000000000000000000a01
 
-    deploy fee = FeeAsset(sys::address, 1000000) with { m_fee_bps: 100 }
-    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: fee }
+    deploy fee = FeeAsset(msg::sender, 1000000) with { m_fee_bps: 100 }
+    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: fee as Address<VaultAsset> }
 
     call fee.approve(vault, 1000000)
     call deposit(100, first)
@@ -596,7 +596,7 @@ test "the fee is borne by the depositor, not by the vault" for ERC4626 {
     call convertToAssets(99000)
     expect return 99
 
-    call deposit(100, sys::address)
+    call deposit(100, msg::sender)
     // And still whole after the second deposit — the second depositor's fee
     // did not come out of the first one's stake.
     call convertToAssets(99000)
@@ -607,11 +607,11 @@ test "the fee is borne by the depositor, not by the vault" for ERC4626 {
 // named a share amount and the vault must issue exactly that many, so a
 // shortfall would be charged to the existing holders. Code 26 instead.
 test "mint reverts when the asset delivers less than it priced" for ERC4626 {
-    deploy fee = FeeAsset(sys::address, 1000000) with { m_fee_bps: 100 }
-    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: fee }
+    deploy fee = FeeAsset(msg::sender, 1000000) with { m_fee_bps: 100 }
+    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: fee as Address<VaultAsset> }
 
     call fee.approve(vault, 1000000)
-    call mint(100000, sys::address)
+    call mint(100000, msg::sender)
     expect throw 26
 }
 
@@ -620,15 +620,15 @@ test "mint reverts when the asset delivers less than it priced" for ERC4626 {
 // count. Without this the test above only shows that `FeeAsset` is different,
 // not that the vault handles it correctly.
 test "with no fee the counted amount is the requested amount" for ERC4626 {
-    deploy fee = FeeAsset(sys::address, 1000000) with { m_fee_bps: 0 }
-    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: fee }
+    deploy fee = FeeAsset(msg::sender, 1000000) with { m_fee_bps: 0 }
+    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: fee as Address<VaultAsset> }
 
     call fee.approve(vault, 1000000)
     call previewDeposit(100)
     expect return 100000
-    call deposit(100, sys::address)
+    call deposit(100, msg::sender)
     expect return 100000
-    call mint(50000, sys::address)
+    call mint(50000, msg::sender)
     expect return 50
 }
 
@@ -639,14 +639,14 @@ test "with no fee the counted amount is the requested amount" for ERC4626 {
 test "shares transfer like a token" for ERC4626 {
     let bob = 0x0000000000000000000000000000000000000000000000000000000000000b01
 
-    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, sys::address, 1000000) with { m_token_id: 0 }
-    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok }
+    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, msg::sender, 1000000) with { m_token_id: 0 }
+    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok as Address<VaultAsset> }
 
     call tok.approve(vault, 1000000)
-    call deposit(100, sys::address)
+    call deposit(100, msg::sender)
     call transfer(bob, 30000)
 
-    call balanceOf(sys::address)
+    call balanceOf(msg::sender)
     expect return 70000
     call balanceOf(bob)
     expect return 30000
@@ -657,14 +657,14 @@ test "shares transfer like a token" for ERC4626 {
 // P0-9: the ledger sums to the supply, and a self-transfer is the case that
 // breaks that when the two updates are computed against the same pre-state.
 test "a share transfer to yourself is a no-op" for ERC4626 {
-    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, sys::address, 1000000) with { m_token_id: 0 }
-    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok }
+    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, msg::sender, 1000000) with { m_token_id: 0 }
+    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok as Address<VaultAsset> }
 
     call tok.approve(vault, 1000000)
-    call deposit(100, sys::address)
-    call transfer(sys::address, 40000)
+    call deposit(100, msg::sender)
+    call transfer(msg::sender, 40000)
 
-    call balanceOf(sys::address)
+    call balanceOf(msg::sender)
     expect return 100000
     call totalSupply()
     expect return 100000
@@ -673,18 +673,18 @@ test "a share transfer to yourself is a no-op" for ERC4626 {
 test "a share transfer above the balance throws 2" for ERC4626 {
     let bob = 0x0000000000000000000000000000000000000000000000000000000000000b01
 
-    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, sys::address, 1000000) with { m_token_id: 0 }
-    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok }
+    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, msg::sender, 1000000) with { m_token_id: 0 }
+    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok as Address<VaultAsset> }
 
     call tok.approve(vault, 1000000)
-    call deposit(100, sys::address)
+    call deposit(100, msg::sender)
     call transfer(bob, 100001)
     expect throw 2
 }
 
 test "the share metadata is the vault's own" for ERC4626 {
-    deploy tok = ERC20Multi("Asset", "AST", 6, 0x0000000000000000000000000000000000000000000000000000000000000000, sys::address, 1000000) with { m_token_id: 0 }
-    deploy vault = ERC4626("Vault Share", "vAST", 6, 1000) with { m_asset: tok }
+    deploy tok = ERC20Multi("Asset", "AST", 6, 0x0000000000000000000000000000000000000000000000000000000000000000, msg::sender, 1000000) with { m_token_id: 0 }
+    deploy vault = ERC4626("Vault Share", "vAST", 6, 1000) with { m_asset: tok as Address<VaultAsset> }
 
     call name()
     expect return "Vault Share"
@@ -701,11 +701,11 @@ test "the share metadata is the vault's own" for ERC4626 {
 // ---------------------------------------------------------------------
 
 test "the read routes leave the ledger alone" for ERC4626 {
-    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, sys::address, 1000000) with { m_token_id: 0 }
-    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok }
+    deploy tok = ERC20Multi("Asset", "AST", 18, 0x0000000000000000000000000000000000000000000000000000000000000000, msg::sender, 1000000) with { m_token_id: 0 }
+    deploy vault = ERC4626("Vault Share", "vAST", 18, 1000) with { m_asset: tok as Address<VaultAsset> }
 
     call tok.approve(vault, 1000000)
-    call deposit(100, sys::address)
+    call deposit(100, msg::sender)
 
     call totalAssets()
     call convertToShares(7)
@@ -714,7 +714,7 @@ test "the read routes leave the ledger alone" for ERC4626 {
     call previewMint(7)
     call previewWithdraw(7)
     call previewRedeem(7)
-    call maxWithdraw(sys::address)
+    call maxWithdraw(msg::sender)
     call virtualShares()
     call minVirtualShares()
 

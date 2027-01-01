@@ -1,0 +1,25 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// A property's `with { .. }` may read its parameters: a `test` instance pins
+// the bound values (each pin typed against its own member), a `fuzz`
+// instance the sampled ones.
+entity Pool {
+    routes {
+        #[factory_only] constructor() => []
+        view small() -> u8 => [return(m_small)]
+        view wide() -> U256 => [return(m_wide)]
+    }
+    m_small: u8 {}
+    m_wide: U256 {}
+}
+
+property "pins read the parameters" (r: u8) for Pool with { m_small: r, m_wide: r as U256 + 1 } {
+    call small()
+    expect return r
+    call wide()
+    expect return (r as U256) + 1
+    test "three" { r: 3 }
+    test "max" { r: 255 }
+    fuzz "any" { r in 0..=255 }
+}

@@ -5,6 +5,9 @@
 //!
 //! See `docs/TASK_LG006_INVARIANT_LEAN_CODEGEN.md`.
 
+#[path = "harness/tools.rs"]
+mod tools;
+use tools::has_lake;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -22,14 +25,6 @@ fn fixture_project_yaml() -> PathBuf {
 
 fn lean_build_enabled() -> bool {
     std::env::var("CAMBRIAN_TEST_LEAN_BUILD").as_deref() == Ok("1")
-}
-
-fn has_lake() -> bool {
-    Command::new("lake")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
 }
 
 fn unique_out_dir() -> PathBuf {

@@ -1,0 +1,53 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+use gosh
+
+pure fn maybe(n: u64) -> Option<u64> {
+    if n > 0 { some(n) } else { none }
+}
+
+entity Patterns {
+    routes {
+        #[factory_only] constructor() => []
+        view unwrap(o: Option<u64>) -> u64 => [
+            let some(x) = o;
+            return(x + 1)
+        ]
+        view absent(n: u64) -> u64 => [
+            let none = maybe(n);
+            return(7)
+        ]
+        view literal() -> U256 => [
+            let xs = array(1, 2, 3);
+            return(xs[0] + xs[2])
+        ]
+        view digest(s: String) -> bytes => [ return(std::crypto::sha256(s)) ]
+        view hasGas() -> bool => [ return(sys::gas_left > 0) ]
+        settle() => [ gosh::commit() ]
+    }
+}
+
+test "let some binds the payload" for Patterns {
+    call unwrap(some(4))
+    expect return == 5
+}
+
+test "let none passes on none" for Patterns {
+    call absent(0)
+    expect return == 7
+}
+
+test "an array literal builds a Vec" for Patterns {
+    call literal()
+    expect return == 4
+}
+
+test "std::crypto::sha256 hashes a String" for Patterns {
+    call digest("abc")
+}
+
+test "sys::gas_left reads gasleft()" for Patterns {
+    call hasGas()
+    expect return == true
+}

@@ -1,0 +1,17 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+type Row = Vec<address>
+type Matrix = Vec<Row>
+type MaybeRow = Option<Row>
+
+entity DomainProbe {
+    // Matrix/MaybeRow retain their global declaration scope, not this alias.
+    type Row = bool
+    identity id: u64
+    routes {
+        #[factory_only] constructor() => []
+        view ready() -> bool => [return(true)]
+        view rowLength(values: Matrix, index: U256) -> U256 => [return(values[index].length())]
+    }
+}

@@ -1,0 +1,44 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+entity IdentityHost {
+    identity owner: address
+    identity serial: u64
+    routes {
+        #[factory_only] constructor() => []
+        view read_owner() -> address => [ return(owner) ]
+        view read_serial() -> u64 => [ return(serial) ]
+        probe(n: u64) -> u64 => [ return(serial + n) ]
+    }
+}
+
+test "nonzero identity pins" for IdentityHost with {
+    serial: 37,
+    owner: 0x11 as address
+} {
+    call read_owner()
+    expect return 0x11 as address
+    call read_serial()
+    expect return 37
+}
+
+test "changed identity pins" for IdentityHost with {
+    owner: 0x29 as address,
+    serial: 73
+} {
+    call read_owner()
+    expect return 0x29 as address
+    call read_serial()
+    expect return 73
+}
+
+property "fuzz identity pins" (n: u64) for IdentityHost with {
+    serial: 41,
+    owner: 0x35 as address
+} {
+    call read_owner()
+    expect return 0x35 as address
+    call probe(n)
+    expect return 41 + n
+    fuzz "fuzz identity pins bounded" { n in 1..4 }
+}

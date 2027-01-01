@@ -16,6 +16,8 @@
 //   - Operation lifecycle collapses "Pending" + "Ready" into a single
 //     `OpState::Pending`; readiness is computed at `execute(...)` time
 //     by comparing `sys::timestamp` to `m_op_timestamp[id]`.
+//   - `Cancelled` is terminal: OZ forgets a cancelled operation, so the
+//     same id can be scheduled again; here it needs a new `salt`.
 //   - Operation id is `hashOf(target, value, data, predecessor, salt)`
 //     (lowers to `keccak256(abi.encode(...))` on EVM).
 //   - Single-target ops only (no `address[] targets` array). v2 extension
@@ -39,7 +41,8 @@ entity TimelockController {
 
         // Anyone holding the proposer role can schedule an operation
         // with at least `m_min_delay` seconds of delay before it becomes
-        // executable.
+        // executable. An id is scheduled at most once; otherwise a second
+        // call would reopen a finished or cancelled operation.
         schedule(target: address,
                  value:  U256,
                  data:   CamData,
@@ -47,20 +50,29 @@ entity TimelockController {
                  salt:        U256,
                  delay:       u64)
             from m_proposer : throw 1
-            where delay >= m_min_delay : throw 2
+            where delay >= m_min_delay : throw 2 &&
+                  m_op_state[hashOf(target, value, data, predecessor, salt)]
+                      == OpState::Unset : throw 9
         => []
 
         // Anyone holding the executor role can execute a Pending op
-        // whose timestamp has elapsed. The named send `~> target` carries
-        // the original value + calldata. Reentry from `target` cannot
-        // re-execute because `m_op_state[id]` has already been flipped
-        // to `Done` before the external call (EVM SSTORE-before-CALL).
+        // whose timestamp has elapsed and whose predecessor (0 = none) is
+        // Done. The named send `~> target` carries the original value +
+        // calldata. Reentry from `target` cannot re-execute: the state is
+        // already `Done` before the external call (EVM SSTORE-before-CALL),
+        // so the `Pending` guard refuses the second call.
         execute(target: address,
                 value:  U256,
                 data:   CamData,
                 predecessor: U256,
                 salt:        U256)
             from m_executor : throw 3
+            where m_op_state[hashOf(target, value, data, predecessor, salt)]
+                      == OpState::Pending : throw 6 &&
+                  sys::timestamp >= m_op_timestamp[
+                      hashOf(target, value, data, predecessor, salt)] : throw 7 &&
+                  (predecessor == 0 ||
+                      m_op_state[predecessor] == OpState::Done) : throw 8
         => [
             ~> target with { value: value, data: data }
         ]
@@ -119,14 +131,11 @@ entity TimelockController {
 
     // The wall-clock time at which the op becomes executable. Set once
     // by `schedule(...)` to `sys::timestamp + delay` and never updated
-    // again. v1 deliberately does not gate `execute(...)` on
-    // `sys::timestamp >= m_op_timestamp[id]` in a `where` clause — that
-    // condition is evaluated on the chain that runs `execute`, mirroring
-    // the OZ check.
+    // again; `execute(...)` compares `sys::timestamp` with it.
     m_op_timestamp: HashMap<U256, u64> {
         in schedule(target, value, data, predecessor, salt, delay) =>
             m_op_timestamp.update(
                 hashOf(target, value, data, predecessor, salt),
-                sys::timestamp + delay)
+                (sys::timestamp + delay) as u64)
     }
 }

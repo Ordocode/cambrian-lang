@@ -2,17 +2,15 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 //! I18: multi-instance invariants must give each on-chain instance of the same
-//! entity a distinct CREATE2 identity tuple (U4-4c). EVM + Lean; revm backlog.
+//! entity a distinct CREATE2 identity tuple (U4-4c). EVM + Lean.
 
 use std::collections::{HashMap, HashSet};
 
-use crate::ast::{Entity, Expr, InvariantDecl, InvariantInstance};
+use crate::ast::{Entity, Expr, ExprKind, InvariantDecl, InvariantInstance};
 use crate::codegen::evm_test_codegen::instance_deploy_order_report;
 
 use super::super::registry::ValidateCtx;
 use super::super::Diagnostic;
-
-pub const CODES: &[&str] = &["I18"];
 
 pub fn run(ctx: &ValidateCtx<'_>, diags: &mut Vec<Diagnostic>) {
     for inv in &ctx.program.invariants {
@@ -142,15 +140,15 @@ fn resolve_identity_tuple_key(
 }
 
 fn identity_pin_key(expr: &Expr, instance_names: &HashSet<&str>) -> Result<String, String> {
-    match expr {
-        Expr::IntLiteral(n) => Ok(format!("i:{n}")),
-        Expr::BoolLiteral(b) => Ok(format!("b:{b}")),
-        Expr::StringLiteral(s) => Ok(format!("s:{s}")),
-        Expr::BytesLiteral(b) => Ok(format!("bytes:{b:?}")),
-        Expr::Ident(name) if instance_names.contains(name.as_str()) => {
+    match &expr.kind {
+        ExprKind::IntLiteral(n) => Ok(format!("i:{n}")),
+        ExprKind::BoolLiteral(b) => Ok(format!("b:{b}")),
+        ExprKind::StringLiteral(s) => Ok(format!("s:{s}")),
+        ExprKind::BytesLiteral(b) => Ok(format!("bytes:{b:?}")),
+        ExprKind::Ident(name) if instance_names.contains(name.as_str()) => {
             Ok(format!("@inst:{name}"))
         }
-        Expr::Ident(name) => Ok(format!("id:{name}")),
+        ExprKind::Ident(name) => Ok(format!("id:{name}")),
         _ => Err(
             "identity member init pin must be a literal, constant identifier, or sibling instance name"
                 .to_string(),

@@ -1,0 +1,16 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+pure fn emptyOwners() -> HashMap<u64,bool> { {} }
+pure fn collectOwners(xs:Vec<u64>) -> HashMap<u64,bool> {
+    xs.fold({},|acc,x|acc.insert(x,true))
+}
+pure fn uniqueOwners(xs:Vec<u64>) -> u64 {
+    xs.fold(emptyOwners(),|acc,x|acc.insert(x,true)).len()
+}
+entity Probe {
+    routes {
+        view unique(xs:Vec<u64>) -> u64 => [return(uniqueOwners(xs))]
+        view distinct(xs:Vec<u64>) -> u64 => [return(collectOwners(xs).len())]
+    }
+}

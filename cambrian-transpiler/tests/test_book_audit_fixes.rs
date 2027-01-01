@@ -5,6 +5,9 @@
 //! (`docs/plans/transpiler-book-audit-bugs.md`). Runtime checks go through
 //! `forge test` and skip when `forge` is not installed.
 
+#[path = "harness/tools.rs"]
+mod tools;
+use tools::{has_forge, has_lake};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,22 +26,6 @@ fn unique_out_dir(stem: &str) -> PathBuf {
 
 fn transpiler_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_cambrian-transpiler"))
-}
-
-fn has_forge() -> bool {
-    Command::new("forge")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
-
-fn has_lake() -> bool {
-    Command::new("lake")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
 }
 
 fn write_cam(dir: &Path, name: &str, src: &str) -> PathBuf {
@@ -112,20 +99,25 @@ fn forge_test_src(stem: &str, src: &str) -> Option<(String, String)> {
         String::from_utf8_lossy(&tp.stderr)
     );
     let sol = read_sol(&out);
-    cambrian_transpiler::codegen::evm_test_codegen::install_forge_std(&out)
+    let log = run_forge(&out);
+    let _ = std::fs::remove_dir_all(&dir);
+    Some((sol, log))
+}
+
+/// `forge test` in the generated project `out`.
+fn run_forge(out: &Path) -> String {
+    cambrian_transpiler::codegen::evm_test_codegen::install_forge_std(out)
         .unwrap_or_else(|e| panic!("{e}"));
     let forge = Command::new("forge")
         .args(["test", "-vv", "--root"])
-        .arg(&out)
+        .arg(out)
         .output()
         .expect("forge test");
-    let log = format!(
+    format!(
         "{}\n{}",
         String::from_utf8_lossy(&forge.stdout),
         String::from_utf8_lossy(&forge.stderr)
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-    Some((sol, log))
+    )
 }
 
 fn assert_all_pass(log: &str) {
@@ -285,7 +277,7 @@ fn temporal_map_index_uses_map_lookup_lean() {
     assert!(tp.status.success(), "{}", String::from_utf8_lossy(&tp.stderr));
     let lean = std::fs::read_to_string(out.join("Cambrian/Generated/T.lean")).unwrap();
     assert!(
-        lean.contains("(Cambrian.AddressMap.lookup (T.Members.M_m_map.bump s ctx inst k) k |>.get!)"),
+        lean.contains("(Cambrian.AddressMap.lookup (T.Members.M_m_map.bump s ctx blk inst k) k |>.get!)"),
         "{lean}"
     );
     if std::env::var("CAMBRIAN_TEST_LEAN_BUILD").is_ok() && has_lake() {
@@ -324,15 +316,15 @@ entity Staking {
     let _ = std::fs::remove_dir_all(&dir);
     let claim = &sol[sol.find("function claim").expect("claim")..];
     let snap = claim
-        .find("uint256 _pre_m_pending_0 = m_pending[msg.sender];")
-        .unwrap_or_else(|| panic!("missing pre-commit snapshot:\n{sol}"));
-    let write = claim.find("m_pending[_cam_tmp").expect("write");
-    assert!(snap < write, "snapshot must precede the commit:\n{sol}");
-    assert!(sol.contains("call{value: _pre_m_pending_0}"), "{sol}");
+        .find("uint256 _entry = m_pending[msg.sender];")
+        .unwrap_or_else(|| panic!("missing entry read:\n{sol}"));
+    let write = claim.find("m_pending[msg.sender] = 0;").expect("write");
+    assert!(snap < write, "the entry read must precede the commit:\n{sol}");
+    assert!(sol.contains("call{value: _entry}"), "{sol}");
 }
 
 #[test]
-fn unphased_send_args_read_old_value_lets_read_new() {
+fn unphased_send_args_and_lets_read_the_entry_value() {
     let src = r#"
 entity Observer {
   routes { notify(n: u64) => [] }
@@ -372,9 +364,9 @@ entity Counter {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let sol = read_sol(&out);
     let _ = std::fs::remove_dir_all(&dir);
-    assert!(sol.contains("uint64 _pre_m_count_0 = m_count;"), "{sol}");
-    assert!(sol.contains(".notify(_pre_m_count_0)"), "{sol}");
-    assert!(sol.contains("uint64 a = m_count;") && sol.contains(".notify(a)"), "{sol}");
+    assert!(sol.contains("uint64 _entry_m_count = m_count;"), "{sol}");
+    assert!(sol.contains(".notify(_entry_m_count)"), "{sol}");
+    assert!(sol.contains("uint64 a = _entry_m_count;") && sol.contains(".notify(a)"), "{sol}");
 }
 
 // ---------------------------------------------------------------------------
@@ -406,7 +398,7 @@ fn std_math_call_not_captured_by_user_pure_fn() {
     let Some((sol, log)) = forge_test_src("std-shadow", STD_SHADOW_CAM) else {
         return;
     };
-    assert!(sol.contains("_cam_std_min(x, y)"), "{sol}");
+    assert!(sol.contains("_cam_std_min(uint256(x), uint256(y))"), "{sol}");
     assert_all_pass(&log);
 }
 
@@ -927,7 +919,7 @@ entity C {
         view get8() -> u8 => [ return(m_u8) ]
         view isneg() -> bool => [ return(m_i8 < 0) ]
         view empty() -> bool => [ return(m_v.is_empty()) ]
-        view size() -> u64 => [ return(m_m.len()) ]
+        view size() -> u64 => [ return(m_m.len() as u64) ]
         view has(k: address) -> bool => [ return(@known(k)) ]
         view shadow(a: u64) -> u64 => [
             let x = a + 1;
@@ -945,6 +937,7 @@ entity C {
         view opt() -> bool => [ let r = match m_o { some(_) => true, none => false }; return(r) ]
         view getx() -> U256 => [ return(m_x) ]
         view inner() -> u64 => [ return(m_n.i.a) ]
+        view digest() -> bool => [ return(m_d.len() == 32 && m_d[0] == 0xba && m_h.len() == 32 && m_h[31] == 0xad) ]
     }
     m_u8: u8 { in bump8(a) => wrap8(a) }
     m_i8: i8 { in bumpi(a) => a +% 1 }
@@ -955,6 +948,7 @@ entity C {
     m_x: U256 { in chain(a, b) => M.add(a, b).mul(2) }
     m_n: Outer { in nest(a) => { let inn = Inner { a: a }; Outer { i: inn, b: 1 } } }
     m_h: Vec<u8> { in hash(s) => std::crypto::sha256(s) }
+    m_d: bytes { in hash(s) => { let d = std::crypto::sha256(s); if s.len() == 0 { std::crypto::sha256("abc") } else { d } } }
 }
 
 test "u8 wrapping add in pure fn" for C {
@@ -966,6 +960,12 @@ test "u8 wrapping add in pure fn" for C {
 test "i8 wrapping add" for C {
     call bumpi(127)
     call isneg()
+    expect return true
+}
+
+test "sha256 stored as bytes and as Vec<u8>" for C {
+    call hash("abc")
+    call digest()
     expect return true
 }
 
@@ -1023,8 +1023,8 @@ fn stage3_evm_constructs_compile_and_run() {
     let Some((sol, log)) = forge_test_src("stage3", STAGE3_CAM) else {
         return;
     };
-    assert!(sol.contains("function _wadd(uint256 a, uint256 b) pure"), "{sol}");
-    assert!(sol.contains("_wadds("), "{sol}");
+    assert!(sol.contains("function _wadd_uint8(uint8 a, uint8 b) pure"), "{sol}");
+    assert!(sol.contains("_wadd_int8("), "{sol}");
     assert!(sol.contains("m_m_keys.length"), "{sol}");
     assert!(sol.contains("_cam_bytes_to_u8s(abi.encodePacked(sha256("), "{sol}");
     assert!(sol.contains("    Inner i;"), "{sol}");
@@ -1058,11 +1058,30 @@ fn invariant_senders_accept_full_width_addresses() {
 
 // ---- Stage 4: Lean build failures (#16 Lean half, #33-#38) ----
 
+/// These pins test the BitVec lowering; single-file mode is `nat`, so they go
+/// through a project with `lean.numerics: overflow-wrap`.
+fn transpile_lean_overflow_wrap(dir: &Path, out: &Path) -> Output {
+    let yaml = dir.join("project.yaml");
+    std::fs::write(
+        &yaml,
+        format!(
+            "name: t\nsources: [t.cam]\noutput_dir: {}\ntarget: lean\nlean:\n  numerics: overflow-wrap\n",
+            out.display()
+        ),
+    )
+    .unwrap();
+    Command::new(transpiler_bin())
+        .arg("--project")
+        .arg(&yaml)
+        .output()
+        .expect("failed to run transpiler")
+}
+
 fn lean_src(stem: &str, src: &str, file: &str, pins: &[&str]) {
     let dir = unique_out_dir(stem);
-    let cam = write_cam(&dir, "t.cam", src);
+    write_cam(&dir, "t.cam", src);
     let out = dir.join("out");
-    let tp = transpile(&cam, &out, "lean");
+    let tp = transpile_lean_overflow_wrap(&dir, &out);
     assert!(tp.status.success(), "{}", String::from_utf8_lossy(&tp.stderr));
     let lean = std::fs::read_to_string(out.join("Cambrian/Generated").join(file)).unwrap();
     for pin in pins {
@@ -1094,9 +1113,9 @@ entity T {
         "lean-mixed-sign",
         src,
         "Pure.lean",
-        &["(((a).zeroExtend 64) + ((d).signExtend 64))", "(((p).zeroExtend 16) * ((q).signExtend 16))"],
+        &["((Cambrian.castWidth 64 a) + ((d).signExtend 64))", "((Cambrian.castWidth 16 p) * ((q).signExtend 16))"],
     );
-    lean_src("lean-mixed-sign-m", src, "T.lean", &["(((a).zeroExtend 64) + ((d).signExtend 64))"]);
+    lean_src("lean-mixed-sign-m", src, "T.lean", &["((Cambrian.castWidth 64 a) + ((d).signExtend 64))"]);
 }
 
 #[test]
@@ -1121,7 +1140,7 @@ entity T {
         "Pure.lean",
         &[
             "def M_K : Cambrian.U256 :=",
-            "(Cambrian.Generated.Pure.M_add (Cambrian.castWidth 256 (Cambrian.Generated.Pure.M_add a b)) c)",
+            "(Cambrian.Generated.Pure.M_add (Cambrian.Generated.Pure.M_add a b) c)",
         ],
     );
     lean_src(
@@ -1129,7 +1148,7 @@ entity T {
         src,
         "T.lean",
         &[
-            "(Cambrian.Generated.Pure.M_add3 a b (Cambrian.castWidth 256 Cambrian.Generated.Pure.M_K))",
+            "(Cambrian.Generated.Pure.M_add3 a b Cambrian.Generated.Pure.M_K)",
             "(Cambrian.Generated.Pure.M_add a b)",
         ],
     );
@@ -1147,7 +1166,7 @@ entity T {
 }
 "#,
         "T.lean",
-        &["(Cambrian.castWidth 8 (((Cambrian.castWidth 256 (a : BitVec 8)) + ((1 : BitVec 256))) : BitVec 256))"],
+        &["(a + (1 : BitVec 8))", "(s.m_s - (1 : BitVec 8))"],
     );
 }
 
@@ -1165,7 +1184,7 @@ entity T {
 }
 "#,
         "Pure.lean",
-        &["(fun i => (BitVec.ofNat 32 i))"],
+        &[".map (BitVec.ofNat 32)"],
     );
 }
 
@@ -1181,7 +1200,7 @@ entity T {
 }
 "#,
         "T.lean",
-        &["{ open_ := false, end_ := 0#64 }", "({ open_ := true, end_ := a } : R)"],
+        &["{ open_ := false, end_ := 0#64 }", "({ open_ := true, end_ := a } : Cambrian.Generated.Types.R)"],
     );
 }
 
@@ -1221,7 +1240,7 @@ entity V {
 }
 "#,
         "V.lean",
-        &["def go (s : V.State) (ctx : Cambrian.MsgCtx) (inst : V.Identity) (_ : Cambrian.U256)"],
+        &["def go (s : V.State) (ctx : Cambrian.MsgCtx) (blk : Cambrian.BlockEnv) (inst : V.Identity) (_a₀ : Cambrian.U256)"],
     );
 }
 
@@ -1488,6 +1507,37 @@ test "vec member" for N {
     assert!(ok && !out.contains("T39"), "{out}");
 }
 
+/// A whole record member: its getter returns the fields one by one, so only a
+/// field path reads it on EVM (T39); Lean compares the value.
+#[test]
+fn t39_expect_state_on_a_whole_record_member() {
+    let src = r#"
+record Flags { a: u64, n: u64 }
+entity P {
+    routes {
+        #[factory_only]
+        constructor() => []
+        set(v: Flags) => []
+    }
+    m_f: Flags { in set(v) => v }
+}
+
+test "whole" for P {
+    call constructor()
+    let v = Flags { a: 1, n: 2 }
+    call set(v)
+    expect state { m_f: v }
+}
+"#;
+    let (ok, out) = check_src("t39-record-evm", src, "evm");
+    assert!(!ok && out.contains("T39") && out.contains("whole member 'm_f'"), "{out}");
+    let (ok, out) = check_src("t39-record-lean", src, "lean");
+    assert!(ok && !out.contains("T39"), "{out}");
+    let by_field = src.replace("expect state { m_f: v }", "expect state { m_f.a: 1, m_f.n: 2 }");
+    let (ok, out) = check_src("t39-record-field", &by_field, "evm");
+    assert!(ok && !out.contains("T39"), "{out}");
+}
+
 const HARNESS_STRING_STATE_SRC: &str = r#"
 record Note {
     text: String,
@@ -1619,10 +1669,11 @@ test "vec lenses" for L {
         src,
         "LSpec.lean",
         &[
-            "((_result_0).snd).snd = 3",
-            "((_result_0).length : Cambrian.U256) = 2",
-            "(List.getD (_result_0) 1 default) = 8",
-            "(List.getD (((Cambrian.Generated.World.l w inst)).m_vec) 0 default) = 7",
+            // Expected values print from the checked IR at their position's type (P11b-6e-4).
+            "((_result_0).snd).snd = (3 : Cambrian.U256)",
+            "((_result_0).length : Cambrian.U256) = (2 : Cambrian.U256)",
+            "(List.getD (_result_0) (1 : Nat) default) = (8 : Cambrian.U256)",
+            "(List.getD (((Cambrian.Generated.World.l w inst)).m_vec) (0 : Nat) default) = (7 : Cambrian.U256)",
         ],
     );
 }
@@ -1666,7 +1717,7 @@ test "reserved names" for R {
         "lean-reserved-program",
         src,
         "R.lean",
-        &["m_s : _root_.State", "m_id : _root_.Identity", "_root_.State.busy"],
+        &["m_s : Cambrian.Generated.Types.State", "m_id : Cambrian.Generated.Types.Identity", "Cambrian.Generated.Types.State.busy"],
     );
     let src = r#"
 enum Action { Go, Stop }
@@ -1700,7 +1751,7 @@ invariant "phase is a known value" for Q {
 }
 "#;
     lean_src("lean-reserved-local", src, "Q.lean", &["inductive State_ where", "m_s : Q.State_"]);
-    lean_src("lean-reserved-spec", src, "QSpec.lean", &["= _root_.Action.go", "= State_.busy"]);
+    lean_src("lean-reserved-spec", src, "QSpec.lean", &["= Cambrian.Generated.Types.Action.go", "= Q.State_.busy"]);
 }
 
 const DEAD_WILDCARD_SRC: &str = r#"
@@ -1745,8 +1796,9 @@ fn lean_drops_dead_wildcard_arm() {
         DEAD_WILDCARD_SRC,
         "Pure.lean",
         &[
-            "| Side.sell => ((2 : BitVec 256)))",
-            "| Option.none => ((0 : BitVec 256)))",
+            // `pure fn`s print from the checked IR (P11b-6f); a dead arm is dropped.
+            "| Cambrian.Generated.Types.Side.sell => (2 : BitVec 8)))",
+            "| none => (0 : Cambrian.U256))",
         ],
     );
 }
@@ -1865,8 +1917,8 @@ fn lean_pure_fn_params_typed_by_their_own_fn() {
         B34_SRC,
         "Pure.lean",
         &[
-            "(pure (a + (Cambrian.castWidth 128 (b : BitVec 8))))",
-            "(pure (((a).signExtend 16) + (Cambrian.castWidth 16 (b : BitVec 8))))",
+            "(a + (Cambrian.castWidth 128 b))",
+            "(((a).signExtend 16) + (Cambrian.castWidth 16 b))",
         ],
     );
 }
@@ -1877,7 +1929,7 @@ fn lean_unsigned_source_widens_with_zeros() {
         "lean-u8-as-i16",
         B34_SRC,
         "MRoutes.lean",
-        &["return (s, (Cambrian.castWidth 16 (y : BitVec 8)))"],
+        &["return (w, (Cambrian.castWidth 16 y))"],
     );
 }
 
@@ -1911,7 +1963,7 @@ fn lean_results_widen_to_declared_width() {
         "Pure.lean",
         &[
             "(Cambrian.castWidth 16 (a + b))",
-            "((Cambrian.Generated.Pure.widen16 a b) + (Cambrian.castWidth 16 (a : BitVec 8)))",
+            "((Cambrian.Generated.Pure.widen16 a b) + (Cambrian.castWidth 16 a))",
             "(((Cambrian.Generated.Pure.ident8 a)).signExtend 32)",
         ],
     );
@@ -1919,15 +1971,491 @@ fn lean_results_widen_to_declared_width() {
         "lean-widen-member",
         WIDEN_SRC,
         "W.lean",
-        &["(Cambrian.castWidth 32 ((Cambrian.Generated.Pure.widen16 a b) + (Cambrian.castWidth 16 (a : BitVec 8))))"],
+        &["(Cambrian.castWidth 32 ((Cambrian.Generated.Pure.widen16 a b) + (Cambrian.castWidth 16 a)))"],
     );
     lean_src(
         "lean-widen-return",
         WIDEN_SRC,
         "WRoutes.lean",
         &[
-            "(s, (Cambrian.castWidth 64 ((Cambrian.Generated.Pure.widen16 a a) : BitVec 16)))",
-            "(s, (Cambrian.castWidth 16 (a + b)))",
+            "(w, (Cambrian.castWidth 64 (Cambrian.Generated.Pure.widen16 a a)))",
+            "(w, (Cambrian.castWidth 16 (a + b)))",
         ],
     );
+}
+
+/// P11b-6e-4: Lean specification terms print from the checked IR — a peer's
+/// member reads the peer's state in the world (not a field of its address) —
+/// and a spec with no init call starts like Foundry's `setUp` (C50): the init
+/// route with default arguments, then the `with` pins over that state.
+#[test]
+fn lean_spec_frame_reads_peers_and_starts_like_set_up() {
+    let src = r#"
+entity Peer {
+    routes {
+        #[factory_only] constructor() => []
+        set(v: U256) => []
+    }
+    m_v: U256 { in constructor() => 0 in set(v) => v }
+}
+entity C {
+    const LIMIT: U256 = 100
+    routes {
+        #[factory_only] constructor() => []
+        add(n: U256) => []
+    }
+    m_count: U256 { in constructor() => 0 in add(n) => m_count + n }
+}
+test "reads" for C with { m_count: 5 } {
+    deploy p = Peer()
+    call p.set(7)
+    call add(p.m_v + LIMIT)
+    expect m_count == 112
+}
+"#;
+    lean_src(
+        "lean-spec-frame",
+        src,
+        "CSpec.lean",
+        &[
+            "(Cambrian.Generated.World.peer w p_inst).m_v + C.LIMIT",
+            "let w := C.Routes.constructor w inst ctx\n",
+            "let w := Cambrian.Generated.World.withC w inst ({ (Cambrian.Generated.World.c w inst) with m_count := (5 : Cambrian.U256) })",
+        ],
+    );
+}
+
+/// C50 with an init route that can fail (owner decision 1b, P11b-6f): a
+/// reverting `setUp` fails the whole Foundry suite, so init success is part
+/// of the Lean claim — the rest of the statement sits under `okAnd`, never a
+/// vacuous hypothesis.
+#[test]
+fn lean_c50_fallible_init_is_part_of_the_claim() {
+    let src = r#"
+entity C {
+    routes {
+        constructor(x: u64) where x > 0 : throw 7 => []
+        get() -> u64 => [ return(m) ]
+    }
+    m: u64 { in constructor(x) => x }
+}
+test "setup_reverts" for C {
+    call get()
+    expect return 0
+}
+"#;
+    lean_src(
+        "lean-c50-fallible-init",
+        src,
+        "CSpec.lean",
+        &[
+            "Cambrian.RouteResult.okAnd (C.Routes.constructor w inst ctx default) (fun w =>\n",
+            "  __e0\n  )\n:= by",
+        ],
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 0.2.0 book check: small gaps
+// ---------------------------------------------------------------------------
+
+const EVENT_PARAM_NAMES_SRC: &str = r#"
+event Prog(indexed after: address, now: u64, this: u64);
+
+entity C {
+    event Ent(indexed after: address, default: u64, _after: u64);
+    error Bad(after: u64);
+    routes {
+        #[factory_only]
+        constructor() => []
+        go(x: u64) where (x > 0) : throw Bad(x) => [
+            emit Ent(msg::sender, x, x);
+            emit Prog(msg::sender, x, x);
+        ]
+    }
+    m_x: u64 {
+        in constructor() => 0
+        in go(x) => x
+    }
+}
+
+test "names" for C {
+    let alice = 0x000000000000000000000000000000000000a11c
+    call constructor()
+    msg { sender: alice }
+    expect emit Ent(alice, 3, 3)
+    expect emit Prog(alice, 3, 3)
+    call go(3)
+    expect state { m_x: 3 }
+    call go(0)
+    expect throw Bad(0)
+}
+"#;
+
+/// Event and error parameters are ABI names: one Solidity refuses is escaped,
+/// one it accepts (`now`) is kept.
+#[test]
+fn event_and_error_params_named_like_solidity_keywords() {
+    let dir = unique_out_dir("event-params");
+    let cam = write_cam(&dir, "event-params.cam", EVENT_PARAM_NAMES_SRC);
+    let out = dir.join("out");
+    let tp = transpile(&cam, &out, "evm");
+    assert!(tp.status.success(), "{}", String::from_utf8_lossy(&tp.stderr));
+    let sol = read_sol(&out);
+    let _ = std::fs::remove_dir_all(&dir);
+    for decl in [
+        "event Prog(address indexed _after, uint64 now, uint64 _this);",
+        "event Ent(address indexed _after, uint64 _default, uint64 _after_1);",
+        "error Bad(uint64 _after);",
+    ] {
+        assert!(sol.contains(decl), "missing `{decl}`:\n{sol}");
+    }
+    if let Some((_sol, log)) = forge_test_src("event-params-forge", EVENT_PARAM_NAMES_SRC) {
+        assert_all_pass(&log);
+    }
+    let (ok, log) = check_src("event-params-lean", EVENT_PARAM_NAMES_SRC, "lean");
+    assert!(ok, "{log}");
+}
+
+const BYTES_IS_EMPTY_SRC: &str = r#"
+entity C {
+    routes {
+        #[factory_only]
+        constructor() => []
+        set(b: bytes) => []
+        view empty() -> bool => [ return(m_b.is_empty()) ]
+    }
+    m_b: bytes {
+        in constructor() => b""
+        in set(b) => b
+    }
+    m_e: bool {
+        in constructor() => true
+        in set(b) => b.is_empty()
+    }
+}
+
+test "bytes" for C {
+    call constructor()
+    call empty()
+    expect return true
+    call set(b"ab")
+    expect state { m_e: false }
+    call empty()
+    expect return false
+}
+"#;
+
+#[test]
+fn bytes_is_empty_lowers_on_evm_and_lean() {
+    if let Some((_sol, log)) = forge_test_src("bytes-is-empty-forge", BYTES_IS_EMPTY_SRC) {
+        assert_all_pass(&log);
+    }
+    lean_src("bytes-is-empty", BYTES_IS_EMPTY_SRC, "C.lean", &["(b).length"]);
+}
+
+/// Only an entry of `^m_map` can be read; the refusal says so.
+#[test]
+fn whole_temporal_map_read_names_the_reason() {
+    let src = |expr: &str| {
+        format!(
+            r#"
+entity C {{
+    routes {{ add(k: address) => [] }}
+    m_map: HashMap<address, u64> {{ in add(k) => m_map.insert(k, 1) }}
+    m_n: u64 {{ in add(k) => {expr} }}
+}}
+"#
+        )
+    };
+    for target in ["evm", "lean"] {
+        for expr in [
+            "^m_map.len() as u64",
+            "^m_map.keys().len() as u64",
+            "^m_map.values().fold(0, |a, x| a + x)",
+            "^m_map.iter().fold(0, |a, x| a + 1)",
+            "{ if ^m_map.exists(k) { 1 } else { 2 } }",
+            "{ if ^m_map.is_empty() { 1 } else { 2 } }",
+        ] {
+            let (ok, log) = check_src("temporal-map", &src(expr), target);
+            assert!(!ok && log.contains("[X01]"), "{target} `{expr}`:\n{log}");
+            assert!(log.contains("only an entry, `^member[key]`, can be read"), "{target} `{expr}`:\n{log}");
+        }
+        for expr in ["^m_map[k]", "m_map.len() as u64"] {
+            let (ok, log) = check_src("temporal-map-ok", &src(expr), target);
+            assert!(ok, "{target} `{expr}`:\n{log}");
+        }
+    }
+}
+
+/// `^member` is allowed in route actions, so V43 names what it does refuse.
+#[test]
+fn v43_message_names_the_refused_positions() {
+    let src = r#"
+entity C {
+    routes { add(k: u64) where (^m_x > 0) : throw 1 => [] }
+    m_x: u64 { in add(k) => k }
+}
+"#;
+    for target in ["evm", "lean"] {
+        let (ok, log) = check_src("v43-text", src, target);
+        assert!(!ok && log.contains("[V43]"), "{target}:\n{log}");
+        assert!(
+            log.contains("not allowed in a `where`, a `from` or a member default")
+                && log.contains("route 'add' where clause")
+                && !log.contains("member transform body"),
+            "{target}:\n{log}"
+        );
+    }
+}
+
+/// A `let` name of a storage map in a member transform reads the companions
+/// of the map it names. Nothing else in these entities uses them, so the
+/// alias alone must declare and maintain them.
+#[test]
+fn map_aliases_in_transforms_declare_the_key_array() {
+    let entity = r#"
+entity CASE {
+    macro size(x: u64) -> u64 = { let q = m_map; q.len() as u64 + x }
+    routes {
+        add(k: address, v: u64) => []
+        del(k: address) => []
+        view get() -> u64 => [ return(m_n) ]
+    }
+    m_map: HashMap<address, u64> {
+        in add(k, v) => m_map.insert(k, v)
+        in del(k) => m_map.remove(k)
+    }
+    m_n: u64 { in add(k, v) => { BODY } in del(k) => { BODY } }
+}
+
+test "alias CASE" for CASE {
+    call add(0x0000000000000000000000000000000000000007, 30)
+    call add(0x0000000000000000000000000000000000000008, 40)
+    call add(0x0000000000000000000000000000000000000008, 50)
+    call get()
+    expect return ADDED
+    call del(0x0000000000000000000000000000000000000007)
+    call del(0x0000000000000000000000000000000000000007)
+    call get()
+    expect return REMOVED
+}
+"#;
+    // Each body reads the map as it was before its call: {7: 30, 8: 40} at
+    // the last `add`, {8: 50} at the last `del`.
+    let cases = [
+        ("let q = m_map; q.len() as u64", 2, 1),
+        ("let q = ^m_map; q.len() as u64", 2, 1),
+        ("let q = m_map; let r = q; r.len() as u64", 2, 1),
+        ("let q = m_map; if q.is_empty() { 9 } else { 5 }", 5, 5),
+        ("let q = m_map; q.keys().fold(0 as u64, |a, x| a + q[x])", 70, 50),
+        ("let q = m_map; let ks = q.keys(); ks.len() as u64", 2, 1),
+        ("let q = m_map; q.values().fold(0 as u64, |a, x| a + x)", 70, 50),
+        ("let q = m_map; total(q)", 70, 50),
+        ("@size(3)", 5, 4),
+    ];
+    // One entity per case, so that no other use declares the array.
+    let mut src =
+        String::from("pure fn total(m: HashMap<address, u64>) -> u64 { m.keys().fold(0 as u64, |a, k| a + m[k]) }\n");
+    for (i, (body, added, removed)) in cases.iter().enumerate() {
+        src.push_str(
+            &entity
+                .replace("CASE", &format!("C{i}"))
+                .replace("BODY", body)
+                .replace("ADDED", &added.to_string())
+                .replace("REMOVED", &removed.to_string()),
+        );
+    }
+    let (dir, yaml) = write_project("map-alias-keys", "name: p\ntarget: evm\nsources: [c.cam]\noutput_dir: out\n", &src);
+    let o = Command::new(transpiler_bin()).arg("--project").arg(&yaml).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let out = dir.join("out");
+    let sol = read_sol(&out);
+    assert_eq!(sol.matches("address[] public m_map_keys;").count(), cases.len(), "{sol}");
+    if has_forge() {
+        assert_all_pass(&run_forge(&out));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `.exists` through an alias of a map or of an inner map, `^m[k]` included,
+/// declares `<m>_exists` / `<m>_inner_exists`.
+#[test]
+fn map_aliases_in_transforms_declare_the_exists_companions() {
+    let src = r#"
+pure fn has(m: HashMap<address, u64>, k: address) -> bool { m.exists(k) }
+
+entity C {
+    routes {
+        add(k: address, v: u64) => []
+        view flat() -> bool => [ return(m_flat) ]
+        view row() -> bool => [ return(m_row) ]
+        view old() -> bool => [ return(m_old) ]
+        view passed() -> bool => [ return(m_passed) ]
+    }
+    m_a: HashMap<address, u64> { in add(k, v) => m_a.insert(k, v) }
+    m_b: HashMap<address, HashMap<address, u64>> {
+        in add(k, v) => { let row = m_b[k]; m_b.insert(k, row.insert(k, v)) }
+    }
+    m_c: HashMap<address, HashMap<address, u64>> {
+        in add(k, v) => { let row = m_c[k]; m_c.insert(k, row.insert(k, v)) }
+    }
+    m_d: HashMap<address, HashMap<address, u64>> {
+        in add(k, v) => { let row = m_d[k]; m_d.insert(k, row.insert(k, v)) }
+    }
+    m_flat: bool { in add(k, v) => { let q = m_a; q.exists(k) } }
+    m_row: bool { in add(k, v) => { let q = m_b; let r = q[k]; r.exists(k) } }
+    m_old: bool { in add(k, v) => ^m_c[k].exists(k) }
+    m_passed: bool { in add(k, v) => { let r = m_d[k]; has(r, k) } }
+}
+
+test "absent, then present" for C {
+    call add(0x0000000000000000000000000000000000000007, 0)
+    call flat()
+    expect return false
+    call row()
+    expect return false
+    call old()
+    expect return true
+    call passed()
+    expect return false
+    call add(0x0000000000000000000000000000000000000007, 0)
+    call flat()
+    expect return true
+    call row()
+    expect return true
+    call passed()
+    expect return true
+}
+"#;
+    if let Some((_sol, log)) = forge_test_src("map-alias-exists", src) {
+        assert_all_pass(&log);
+    }
+}
+
+/// Only a whole member map has a key array on EVM: listing the keys of an
+/// inner map is X01, not a panic of the printer. Lean takes the same source.
+#[test]
+fn x01_keys_of_an_inner_map() {
+    for body in [
+        "m_in[k].len() as u64",
+        "let q = m_in[k]; q.len() as u64",
+        "let q = m_in[k]; if q.is_empty() { 1 } else { 0 }",
+        "let q = m_in[k]; q.keys().fold(0 as u64, |a, x| a + 1)",
+    ] {
+        let src = format!(
+            r#"
+entity C {{
+    routes {{ add(k: address, v: u64) => [] }}
+    m_in: HashMap<address, HashMap<address, u64>> {{
+        in add(k, v) => {{ let row = m_in[k]; m_in.insert(k, row.insert(k, v)) }}
+    }}
+    m_n: u64 {{ in add(k, v) => {{ {body} }} }}
+}}
+"#
+        );
+        let (ok, log) = check_src("inner-map-keys", &src, "evm");
+        assert!(!ok && !log.contains("panicked") && log.contains("error [X01]") && log.contains("the length or keys of an inner map"), "{body}\n{log}");
+        let (ok, log) = check_src("inner-map-keys", &src, "lean");
+        assert!(ok, "{body}\n{log}");
+    }
+}
+
+/// The same rule in specifications: a `test` / `property` step is X01 and an
+/// invariant `check` is I17, never a panic, and never a call that drops the
+/// key array of the `pure fn` it passes the inner map to. A whole member map
+/// and `.exists` on an inner map still run.
+#[test]
+fn inner_map_keys_in_specifications_are_refused() {
+    let entity = r#"
+pure fn count(m: HashMap<address, u64>) -> usize { m.len() }
+pure fn has(m: HashMap<address, u64>, k: address) -> bool { m.exists(k) }
+
+entity C {
+    routes { add(k: address, v: u64) => [] }
+    m_map: HashMap<address, u64> { in add(k, v) => m_map.insert(k, v) }
+    m_in: HashMap<address, HashMap<address, u64>> {
+        in add(k, v) => { let row = m_in[k]; m_in.insert(k, row.insert(k, v)) }
+    }
+    m_seen: bool { in add(k, v) => m_in[k].exists(k) }
+}
+"#;
+    const ROW: &str = "m_in[0x0000000000000000000000000000000000000007]";
+    let invariant = |check: &str| {
+        format!("{entity}\ninvariant \"i\" for C {{\n  action add(k: address, v: u64) {{ }}\n  check {check}\n}}\n")
+    };
+    let refused = |src: &str, code: &str| {
+        let (ok, log) = check_src("inner-map-keys-spec", src, "evm");
+        assert!(
+            !ok && !log.contains("panicked") && log.contains(&format!("error [{code}]")) && log.contains("keys of an inner map"),
+            "{src}\n{log}"
+        );
+    };
+    for e in [
+        format!("{ROW}.len()"),
+        format!("{ROW}.keys().fold(0 as usize, |a, x| a + 1)"),
+    ] {
+        refused(&format!("{entity}\ntest \"t\" for C {{\n  let n = {e}\n  call add(0x7, n as u64)\n}}\n"), "X01");
+        refused(&format!("{entity}\nproperty \"p\" (v: u64) for C {{\n  assume {e} < 5\n  call add(0x7, v)\n}}\n"), "X01");
+        refused(&invariant(&format!("{e} < 1000")), "I17");
+    }
+    refused(&invariant(&format!("!{ROW}.is_empty()")), "I17");
+    refused(&invariant(&format!("count({ROW}) < 1000")), "I17");
+
+    let runs = invariant(&format!("count(m_map) < 1000 && m_map.len() < 1000 && (has({ROW}, 0x7) || !{ROW}.exists(0x7))"));
+    if let Some((_sol, log)) = forge_test_src("inner-map-exists-spec", &runs) {
+        assert_all_pass(&log);
+    }
+}
+
+/// An invariant check that alone queries an inner map declares and keeps its
+/// `_inner_exists` companion, as one on a flat map does for `_exists`. A
+/// `test` / `property` step cannot run in the entity, so there it is X01.
+#[test]
+fn inner_map_exists_only_in_an_invariant() {
+    let mut src = String::from("pure fn has(m: HashMap<address, u64>, k: address) -> bool { m.exists(k) }\n");
+    let entity = |name: &str| {
+        format!(
+            r#"
+entity {name} {{
+    routes {{ add(k: address, v: u64) => [] }}
+    m_in: HashMap<address, HashMap<address, u64>> {{
+        in add(k, v) => {{ let row = m_in[k]; m_in.insert(k, row.insert(k, v)) }}
+    }}
+}}
+"#
+        )
+    };
+    for (name, of, action, check) in [
+        ("A", "A", "add", "!m_in[0x7].exists(0x8)"),
+        ("B", "B", "add", "!m_in[0x7].contains(0x8)"),
+        ("C", "C", "add", "!has(m_in[0x7], 0x8)"),
+        ("D", "{ d: D }", "d.add", "!d.m_in[0x7].exists(0x8)"),
+        ("E", "{ e: E }", "e.add", "!has(e.m_in[0x7], 0x8)"),
+    ] {
+        src.push_str(&entity(name));
+        src.push_str(&format!(
+            "invariant \"only the diagonal {name}\" for {of} {{\n  action {action}(k: address, v: u64) {{ }}\n  check {check}\n}}\n"
+        ));
+    }
+    let dir = unique_out_dir("inner-map-exists-invariant");
+    write_cam(&dir, "Input.cam", &src);
+    let yaml = dir.join("project.yaml");
+    std::fs::write(&yaml, "name: inner\ntarget: evm\noutput_dir: out/\nsources:\n  - Input.cam\n").unwrap();
+    let o = Command::new(transpiler_bin()).arg("--project").arg(&yaml).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let sol = read_sol(&dir.join("out"));
+    assert_eq!(sol.matches("m_in_inner_exists[k][k] = true").count(), 5, "{sol}");
+    if has_forge() {
+        assert_all_pass(&run_forge(&dir.join("out")));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+
+    for step in [
+        "test \"t\" for A {\n  let had = m_in[0x7].exists(0x7)\n  expect had\n}",
+        "property \"p\" (v: u64) for A {\n  assume !m_in[0x7].exists(0x7)\n  call add(0x7, v)\n}",
+    ] {
+        let (ok, log) = check_src("inner-map-exists-step", &format!("{}{step}\n", entity("A")), "evm");
+        assert!(!ok && !log.contains("panicked"), "{step}\n{log}");
+    }
 }

@@ -9,6 +9,9 @@
 //!   cargo test -p cambrian-transpiler --test test_audit_stdlib_matrix -- --nocapture
 //!   CAMBRIAN_TEST_LEAN_BUILD=1 cargo test -p cambrian-transpiler --test test_audit_stdlib_matrix matches_evm -- --nocapture
 
+#[path = "harness/tools.rs"]
+mod tools;
+use tools::{has_forge, has_lake};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -54,22 +57,6 @@ fn unique_out_dir(tag: &str) -> PathBuf {
         std::process::id(),
         n
     ))
-}
-
-fn has_forge() -> bool {
-    Command::new("forge")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
-
-fn has_lake() -> bool {
-    Command::new("lake")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
 }
 
 fn lean_build_enabled() -> bool {
@@ -222,18 +209,20 @@ fn g009_divc_lean_exec() -> LeanExec {
     LeanExec {
         eval_lean: r#"
 import Cambrian.Prelude
-import Cambrian.Generated.StdDivcZero
+import Cambrian.Generated.World
 import Cambrian.Generated.StdDivcZeroRoutes
+open Cambrian.Generated
 
-#eval Id.run do
+#eval
   let inst : StdDivcZero.Identity := {}
   let ctx := Cambrian.MsgCtx.default
-  let s0 := StdDivcZero.State.default
-  match StdDivcZero.Local.divcZero s0 ctx inst with
-  | Except.error _ => pure true
-  | Except.ok _ => pure false
+  let w := World.withStdDivcZero World.default inst StdDivcZero.State.default
+  let w := StdDivcZero.Routes.constructor w inst ctx
+  match StdDivcZero.Routes.divcZero w inst ctx with
+  | .error _ => "reverts"
+  | .ok (_, r) => s!"returns {r.toNat}"
 "#,
-        expected: "true",
+        expected: "\"reverts\"",
     }
 }
 
@@ -241,17 +230,20 @@ fn g009_pow_lean_exec() -> LeanExec {
     LeanExec {
         eval_lean: r#"
 import Cambrian.Prelude
-import Cambrian.Generated.StdPowOverflow
+import Cambrian.Generated.World
 import Cambrian.Generated.StdPowOverflowRoutes
+open Cambrian.Generated
 
-#eval Id.run do
+#eval
   let inst : StdPowOverflow.Identity := {}
   let ctx := Cambrian.MsgCtx.default
-  let s0 := StdPowOverflow.State.default
-  let (_, r) := StdPowOverflow.Local.powOverflow s0 ctx inst
-  pure (r == 0)
+  let w := World.withStdPowOverflow World.default inst StdPowOverflow.State.default
+  let w := StdPowOverflow.Routes.constructor w inst ctx
+  match StdPowOverflow.Routes.powOverflow w inst ctx with
+  | .error _ => "reverts"
+  | .ok (_, r) => s!"returns {r.toNat}"
 "#,
-        expected: "false",
+        expected: "\"reverts\"",
     }
 }
 
@@ -259,18 +251,20 @@ fn g010_parse_lean_exec() -> LeanExec {
     LeanExec {
         eval_lean: r#"
 import Cambrian.Prelude
-import Cambrian.Generated.StdParseRadix
+import Cambrian.Generated.World
 import Cambrian.Generated.StdParseRadixRoutes
+open Cambrian.Generated
 
-#eval Id.run do
+#eval
   let inst : StdParseRadix.Identity := {}
   let ctx := Cambrian.MsgCtx.default
-  let s0 := StdParseRadix.State.default
-  let (_, d) := StdParseRadix.Local.parseDecFf s0 ctx inst
-  let (_, h) := StdParseRadix.Local.parseHexFf s0 ctx inst
-  pure (d == 999 && h == 255)
+  let w := World.withStdParseRadix World.default inst StdParseRadix.State.default
+  let w := StdParseRadix.Routes.constructor w inst ctx
+  let (_, d) := StdParseRadix.Routes.parseDecFf w inst ctx
+  let (_, h) := StdParseRadix.Routes.parseHexFf w inst ctx
+  s!"{d.toNat} {h.toNat}"
 "#,
-        expected: "true",
+        expected: "\"999 255\"",
     }
 }
 
@@ -345,14 +339,14 @@ fn pw3_g009_evm_forge_std_pow_overflow_reverts() {
     let (ok, log) = run_forge(
         &yaml("stdlib_pow_overflow_evm.yaml"),
         "Pw3StdPowOverflow.t.sol",
-        "test_PW3_G009_stdPowOverflowWrapsToZero",
+        "test_PW3_G009_stdPowOverflowReverts",
         "PW3-G-009-pow",
     );
-    assert!(ok, "PW3-G-009 EVM: std::math::pow(2,64) wraps to 0 (documented baseline):\n{log}");
+    assert!(ok, "PW3-G-009 EVM: std::math::pow(2,64) on u64 must revert with Panic(0x11):\n{log}");
 }
 
 #[test]
-fn pw3_g009_evm_forge_std_abs_i64_min_returns_self() {
+fn pw3_g009_evm_forge_std_abs_i64_min_reverts() {
     if !has_forge() {
         eprintln!("skip PW3-G-009 abs forge");
         return;
@@ -360,13 +354,28 @@ fn pw3_g009_evm_forge_std_abs_i64_min_returns_self() {
     let (ok, log) = run_forge(
         &yaml("stdlib_abs_i64_min_evm.yaml"),
         "Pw3StdAbsI64Min.t.sol",
-        "test_PW3_G009_stdAbsI64MinReturnsSelf",
+        "test_PW3_G009_stdAbsI64MinReverts",
         "PW3-G-009-abs",
     );
     assert!(
         ok,
-        "PW3-G-009 EVM: std::math::abs(i64::MIN) returns MIN (documented baseline):\n{log}"
+        "PW3-G-009 EVM: std::math::abs(i64::MIN) must revert with Panic(0x11):\n{log}"
     );
+}
+
+#[test]
+fn p3a_evm_forge_std_carrier_edges() {
+    if !has_forge() {
+        eprintln!("skip P3a carrier edges forge");
+        return;
+    }
+    let (ok, log) = run_forge(
+        &yaml("stdlib_carrier_edges_evm.yaml"),
+        "P3StdCarrierEdges.t.sol",
+        "test_P3a_",
+        "P3a-carrier-edges",
+    );
+    assert!(ok, "P3a EVM: conversion / std::math carrier edges (SL-06, SL-28, SL-29):\n{log}");
 }
 
 #[test]
@@ -409,7 +418,7 @@ fn pw3_g009_lean_std_pow_overflow_matches_evm() {
     );
     assert!(
         ok,
-        "PW3-G-009 Lean: std::math::pow(2,64) must fail or not wrap to 0 like EVM revert:\n{detail}"
+        "PW3-G-009 Lean: std::math::pow(2,64) on u64 must fail like the EVM Panic(0x11):\n{detail}"
     );
 }
 

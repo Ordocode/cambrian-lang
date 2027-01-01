@@ -197,7 +197,6 @@ fn lake_smoke_contract_primaries_exist_in_corpus() {
         "eth_vault_evm",
         "staking",
         "voting",
-        "wallet",
         "payment_channel",
         "phased_predictable",
         "enum_data",

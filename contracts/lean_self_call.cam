@@ -18,7 +18,7 @@ entity Ping {
         // The state mutation lives in the per-member transform below
         // (`m_count + n`), keeping `bumped` a pure increment-and-read.
         bumped(n: u64) -> u64 => [
-            return(m_count + n)
+            return(^m_count + n)
         ]
 
         // Same-entity send entry: bumps via the bumped route.

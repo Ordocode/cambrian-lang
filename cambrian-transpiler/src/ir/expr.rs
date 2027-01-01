@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use crate::ast::{BinOp, Entity, Expr, Param, Type};
+use crate::ast::{BinOp, Entity, Expr, ExprKind, Param, Type};
 
 use super::ty::{resolve_type, ResolvedType};
 
@@ -57,11 +57,6 @@ pub enum CoerceKind {
     WidthCast,
 }
 
-/// Sentinel `as` target for [`materialize_typed_expr`] → [`lower_expr`] hex round-trip.
-pub const IR_HEX_LITERAL_CAST: &str = "__cambrian_ir_hex_literal";
-/// Sentinel `as` target for bin-literal IR round-trip.
-pub const IR_BIN_LITERAL_CAST: &str = "__cambrian_ir_bin_literal";
-
 /// When `lower_expr` sees `expr as T`, recover explicit [`CoerceKind`] if this is a
 /// numeric widening / sign-promotion cast (not a user `as` cast).
 pub fn coerce_kind_for_cast(from: &ResolvedType, to: &ResolvedType) -> Option<CoerceKind> {
@@ -108,23 +103,24 @@ impl<'entity, 'aliases> InferCtx<'entity, 'aliases> {
 
 /// Infer the type of `expr` using the portable kernel shared by all targets.
 pub fn infer_type(expr: &Expr, ctx: &InferCtx<'_, '_>) -> Option<ResolvedType> {
-    match expr {
-        Expr::Ident(name) => {
-            if let Some(m) = ctx.entity.members.iter().find(|m| m.name == *name) {
-                return Some(ctx.resolve(&m.ty));
-            }
+    match &expr.kind {
+        ExprKind::Ident(name) => {
+            // A route parameter (or a local the printer scopes as one) shadows a member.
             if let Some(p) = ctx.route_params.iter().find(|p| p.name == *name) {
                 return Some(ctx.resolve(&p.ty));
             }
+            if let Some(m) = ctx.entity.members.iter().find(|m| m.name == *name) {
+                return Some(ctx.resolve(&m.ty));
+            }
             None
         }
-        Expr::TemporalRef(name) => ctx
+        ExprKind::TemporalRef(name) => ctx
             .entity
             .members
             .iter()
             .find(|m| m.name == *name)
             .map(|m| ctx.resolve(&m.ty)),
-        Expr::IntLiteral(v) => {
+        ExprKind::IntLiteral(v) => {
             if !v.fits_u128() {
                 Some(ResolvedType::simple("U256"))
             } else if v.lo > u128::from(u64::MAX) {
@@ -133,17 +129,17 @@ pub fn infer_type(expr: &Expr, ctx: &InferCtx<'_, '_>) -> Option<ResolvedType> {
                 Some(ResolvedType::simple("u64"))
             }
         }
-        Expr::BoolLiteral(_) => Some(ResolvedType::simple("bool")),
-        Expr::StringLiteral(_) => Some(ResolvedType::simple("String")),
-        Expr::Cast(_, ty) => Some(ctx.resolve(ty)),
-        Expr::SysField(field) => match field.as_str() {
+        ExprKind::BoolLiteral(_) => Some(ResolvedType::simple("bool")),
+        ExprKind::StringLiteral(_) => Some(ResolvedType::simple("String")),
+        ExprKind::Cast(_, ty) => Some(ctx.resolve(ty)),
+        ExprKind::SysField(field) => match field.as_str() {
             "pubkey" => Some(ResolvedType::simple("pubkey")),
             "now" | "logicaltime" => Some(ResolvedType::simple("u64")),
             "rnd_seed" | "balance" => Some(ResolvedType::simple("u128")),
             "address" => Some(ResolvedType::simple("address")),
             _ => None,
         },
-        Expr::MsgField(field) => match field.as_str() {
+        ExprKind::MsgField(field) => match field.as_str() {
             "pubkey" => Some(ResolvedType::simple("pubkey")),
             "sender" => Some(ResolvedType::simple("address")),
             "timestamp" | "logicaltime" => Some(ResolvedType::simple("u64")),
@@ -158,14 +154,14 @@ pub fn infer_type(expr: &Expr, ctx: &InferCtx<'_, '_>) -> Option<ResolvedType> {
             }),
             _ => None,
         },
-        Expr::FnCall(name, args) => match name.as_str() {
+        ExprKind::FnCall(name, args) => match name.as_str() {
             "cam_add" | "cam_sub" | "cam_mul" => args
                 .iter()
                 .find_map(|a| infer_type(a, ctx)),
             _ => None,
         },
-        Expr::BinOp(lhs, _, rhs) => infer_type(lhs, ctx).or_else(|| infer_type(rhs, ctx)),
-        Expr::Index(base, _) => {
+        ExprKind::BinOp(lhs, _, rhs) => infer_type(lhs, ctx).or_else(|| infer_type(rhs, ctx)),
+        ExprKind::Index(base, _) => {
             if let Some(ResolvedType::Generic { name, params }) = infer_type(base, ctx) {
                 if (name == "HashMap" || name == "Map") && params.len() == 2 {
                     return Some(params[1].clone());
@@ -176,7 +172,7 @@ pub fn infer_type(expr: &Expr, ctx: &InferCtx<'_, '_>) -> Option<ResolvedType> {
             }
             None
         }
-        Expr::FieldAccess(base, field) => {
+        ExprKind::FieldAccess(base, field) => {
             let ResolvedType::Simple(rec_name) = infer_type(base, ctx)? else {
                 return None;
             };
@@ -186,7 +182,7 @@ pub fn infer_type(expr: &Expr, ctx: &InferCtx<'_, '_>) -> Option<ResolvedType> {
                 .find(|f| f.name == *field)
                 .map(|f| ctx.resolve(&f.ty))
         }
-        Expr::MethodCall(base, method, _) => {
+        ExprKind::MethodCall(base, method, _) => {
             if method == "cam_get" || method == "get" {
                 if let Some(ResolvedType::Generic { name, params }) = infer_type(base, ctx) {
                     if (name == "HashMap" || name == "Map") && params.len() == 2 {
@@ -304,16 +300,16 @@ fn common_type(a: &NumType, b: &NumType) -> Option<NumType> {
 /// Whether `expr` is an integer literal in the AST (matches RustCore `is_int_literal`).
 pub fn is_int_literal_expr(expr: &Expr) -> bool {
     matches!(
-        expr,
-        Expr::IntLiteral(_)
+        &expr.kind,
+        ExprKind::IntLiteral(_)
     )
 }
 
 /// Whether `expr` has `.len()` / `as usize` shape (matches RustCore `expr_is_usize`).
 pub fn expr_is_usize_shape(expr: &Expr) -> bool {
-    match expr {
-        Expr::MethodCall(_, method, _) if method == "len" => true,
-        Expr::Cast(inner, Type::Simple(name)) if name == "usize" => expr_is_usize_shape(inner),
+    match &expr.kind {
+        ExprKind::MethodCall(_, method, _) if method == "len" => true,
+        ExprKind::Cast(inner, Type::Simple(name)) if name == "usize" => expr_is_usize_shape(inner),
         _ => false,
     }
 }
@@ -482,7 +478,7 @@ mod tests {
             route_params: &[],
             aliases: &HashMap::new(),
         };
-        let ty = infer_type(&Expr::Ident("m_count".to_string()), &ctx);
+        let ty = infer_type(&Expr::new(ExprKind::Ident("m_count".to_string())), &ctx);
         assert_eq!(ty, Some(ResolvedType::simple("u64")));
     }
 
@@ -498,8 +494,8 @@ mod tests {
             ty: u64_ty,
             kind: TypedExprKind::Ident("b".to_string()),
         };
-        let lhs_ast = Expr::Ident("a".to_string());
-        let rhs_ast = Expr::Ident("b".to_string());
+        let lhs_ast = Expr::new(ExprKind::Ident("a".to_string()));
+        let rhs_ast = Expr::new(ExprKind::Ident("b".to_string()));
         let (lhs, rhs) = coerce_binop_operands(lhs, rhs, &BinOp::Add, &lhs_ast, &rhs_ast);
         assert!(matches!(
             lhs.kind,
@@ -531,8 +527,8 @@ mod tests {
             ty: ResolvedType::simple("i32"),
             kind: TypedExprKind::Ident("b".to_string()),
         };
-        let lhs_ast = Expr::Ident("a".to_string());
-        let rhs_ast = Expr::Ident("b".to_string());
+        let lhs_ast = Expr::new(ExprKind::Ident("a".to_string()));
+        let rhs_ast = Expr::new(ExprKind::Ident("b".to_string()));
         let (lhs, _) = coerce_binop_operands(lhs, rhs, &BinOp::Add, &lhs_ast, &rhs_ast);
         assert!(matches!(
             lhs.kind,
@@ -546,12 +542,12 @@ mod tests {
 
     #[test]
     fn binop_usize_len_aligns() {
-        let lhs_ast = Expr::MethodCall(
-            Box::new(Expr::Ident("xs".to_string())),
+        let lhs_ast = Expr::new(ExprKind::MethodCall(
+            Box::new(Expr::new(ExprKind::Ident("xs".to_string()))),
             "len".to_string(),
             vec![],
-        );
-        let rhs_ast = Expr::IntLiteral(cambrian_core::U256::ONE);
+        ));
+        let rhs_ast = Expr::new(ExprKind::IntLiteral(cambrian_core::U256::ONE));
         let lhs = TypedExpr {
             ty: ResolvedType::simple("usize"),
             kind: TypedExprKind::AstPassthrough(Box::new(lhs_ast.clone())),

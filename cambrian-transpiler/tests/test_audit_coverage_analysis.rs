@@ -258,3 +258,25 @@ fn n4_route_facts_program_graphs_attaches_same_facts() {
     let graphs = ProgramGraphs::build(&program);
     assert_eq!(graphs.route_facts, direct);
 }
+
+/// `^m_a` inside `address_of` is a temporal dependency: `m_a`'s transform is
+/// ordered before the one reading it.
+#[test]
+fn temporal_order_sees_through_address_of() {
+    let program = parse(
+        r#"
+entity Peer {
+    identity id: u64
+    routes { #[factory_only] constructor() => [] }
+}
+entity TemporalAddress {
+    routes { set(x: u64) => [] }
+    m_a: u64 { in set(x) => x }
+    m_z: address { in set(x) => address_of Peer(^m_a) }
+}
+"#,
+    );
+    let graphs = ProgramGraphs::build(&program);
+    let order = graphs.temporal["TemporalAddress"].iter().find(|o| o.route_name == "set").unwrap();
+    assert_eq!(order.order, ["m_a", "m_z"]);
+}

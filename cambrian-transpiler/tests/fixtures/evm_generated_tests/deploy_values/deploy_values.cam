@@ -1,0 +1,26 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// `msg { value }` before a deploy is the deploy's value; a zero value on a
+// non-payable route is no value at all.
+entity Funded {
+    identity m_id: u64
+    routes {
+        #[factory_only] constructor() => []
+        view paid() -> U256 => [return(m_paid)]
+        view peek() -> u64 => [return(m_id)]
+    }
+    m_paid: U256 { in constructor() => msg::value }
+}
+
+test "deploy carries the value" for Funded {
+    msg { value: 5 }
+    deploy f = Funded() with { m_id: 3 }
+    call f.paid() expect return 5
+    call f.peek() expect return 3
+}
+
+test "zero value on a view" for Funded {
+    msg { value: 0 }
+    call peek() expect return 0
+}

@@ -21,7 +21,7 @@ fn parse(src: &str) -> Program {
 fn edge_zero_literal() {
     let p = parse("pure fn f() -> u64 { 0 }");
     match &p.pure_fns[0].body {
-        Expr::IntLiteral(n) => assert_eq!(*n, U256::ZERO),
+        Expr { kind: ExprKind::IntLiteral(n), .. } => assert_eq!(*n, U256::ZERO),
         other => panic!("Expected IntLiteral(0), got {:?}", other),
     }
 }
@@ -30,7 +30,7 @@ fn edge_zero_literal() {
 fn edge_large_int_literal() {
     let p = parse("pure fn f() -> u128 { 340282366920938463463374607431768211455 }");
     match &p.pure_fns[0].body {
-        Expr::IntLiteral(n) => assert_eq!(*n, U256::from_u128(u128::MAX)),
+        Expr { kind: ExprKind::IntLiteral(n), .. } => assert_eq!(*n, U256::from_u128(u128::MAX)),
         other => panic!("Expected IntLiteral(u128::MAX), got {:?}", other),
     }
 }
@@ -39,7 +39,7 @@ fn edge_large_int_literal() {
 fn edge_hex_max() {
     let p = parse("pure fn f() -> u128 { 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF }");
     match &p.pure_fns[0].body {
-        Expr::IntLiteral(n) => assert_eq!(*n, U256::from_u128(u128::MAX)),
+        Expr { kind: ExprKind::IntLiteral(n), .. } => assert_eq!(*n, U256::from_u128(u128::MAX)),
         other => panic!("Expected IntLiteral(u128::MAX), got {:?}", other),
     }
 }
@@ -48,7 +48,7 @@ fn edge_hex_max() {
 fn edge_decimal_u256_max() {
     let p = parse(&format!("pure fn f() -> U256 {{ {} }}", MAX_U256_DECIMAL));
     match &p.pure_fns[0].body {
-        Expr::IntLiteral(n) => assert_eq!(*n, U256::MAX),
+        Expr { kind: ExprKind::IntLiteral(n), .. } => assert_eq!(*n, U256::MAX),
         other => panic!("Expected IntLiteral(U256::MAX), got {:?}", other),
     }
 }
@@ -57,7 +57,7 @@ fn edge_decimal_u256_max() {
 fn edge_binary_all_ones() {
     let p = parse("pure fn f() -> u8 { 0b11111111 }");
     match &p.pure_fns[0].body {
-        Expr::IntLiteral(n) => assert_eq!(*n, U256::from_u128(255)),
+        Expr { kind: ExprKind::IntLiteral(n), .. } => assert_eq!(*n, U256::from_u128(255)),
         other => panic!("Expected IntLiteral(255), got {:?}", other),
     }
 }
@@ -66,7 +66,7 @@ fn edge_binary_all_ones() {
 fn edge_binary_zero() {
     let p = parse("pure fn f() -> u8 { 0b0 }");
     match &p.pure_fns[0].body {
-        Expr::IntLiteral(n) => assert_eq!(*n, U256::ZERO),
+        Expr { kind: ExprKind::IntLiteral(n), .. } => assert_eq!(*n, U256::ZERO),
         other => panic!("Expected IntLiteral(0), got {:?}", other),
     }
 }
@@ -75,7 +75,7 @@ fn edge_binary_zero() {
 fn edge_underscores_in_number() {
     let p = parse("pure fn f() -> u64 { 1_0_0_0 }");
     match &p.pure_fns[0].body {
-        Expr::IntLiteral(n) => assert_eq!(*n, U256::from_u128(1000)),
+        Expr { kind: ExprKind::IntLiteral(n), .. } => assert_eq!(*n, U256::from_u128(1000)),
         other => panic!("Expected IntLiteral(1000), got {:?}", other),
     }
 }
@@ -85,7 +85,7 @@ fn edge_u256_max_type_assoc_desugar() {
     let mut p = parse("pure fn f() -> U256 { U256::MAX }");
     normalize_program_types(&mut p);
     match &p.pure_fns[0].body {
-        Expr::IntLiteral(n) => assert_eq!(*n, U256::MAX),
+        Expr { kind: ExprKind::IntLiteral(n), .. } => assert_eq!(*n, U256::MAX),
         other => panic!("Expected desugared IntLiteral(U256::MAX), got {:?}", other),
     }
 }
@@ -94,7 +94,7 @@ fn edge_u256_max_type_assoc_desugar() {
 fn edge_empty_string() {
     let p = parse(r#"pure fn f() -> String { "" }"#);
     match &p.pure_fns[0].body {
-        Expr::StringLiteral(s) => assert_eq!(s, ""),
+        Expr { kind: ExprKind::StringLiteral(s), .. } => assert_eq!(s, ""),
         other => panic!("Expected empty StringLiteral, got {:?}", other),
     }
 }
@@ -103,7 +103,7 @@ fn edge_empty_string() {
 fn edge_string_with_escapes() {
     let p = parse(r#"pure fn f() -> String { "hello\nworld" }"#);
     match &p.pure_fns[0].body {
-        Expr::StringLiteral(s) => assert_eq!(s, "hello\nworld"),
+        Expr { kind: ExprKind::StringLiteral(s), .. } => assert_eq!(s, "hello\nworld"),
         other => panic!("Expected StringLiteral with escape, got {:?}", other),
     }
 }
@@ -112,7 +112,7 @@ fn edge_string_with_escapes() {
 fn edge_empty_bytes() {
     let p = parse(r#"pure fn f() -> bytes { b"" }"#);
     match &p.pure_fns[0].body {
-        Expr::BytesLiteral(b) => assert!(b.is_empty()),
+        Expr { kind: ExprKind::BytesLiteral(b), .. } => assert!(b.is_empty()),
         other => panic!("Expected empty BytesLiteral, got {:?}", other),
     }
 }
@@ -121,7 +121,7 @@ fn edge_empty_bytes() {
 fn edge_empty_array() {
     let p = parse("pure fn f() -> u64 { array() }");
     match &p.pure_fns[0].body {
-        Expr::ArrayLit(v) => assert!(v.is_empty()),
+        Expr { kind: ExprKind::ArrayLit(v), .. } => assert!(v.is_empty()),
         other => panic!("Expected empty ArrayLit, got {:?}", other),
     }
 }
@@ -130,7 +130,7 @@ fn edge_empty_array() {
 fn edge_single_element_array() {
     let p = parse("pure fn f() -> u64 { array(42) }");
     match &p.pure_fns[0].body {
-        Expr::ArrayLit(v) => assert_eq!(v.len(), 1),
+        Expr { kind: ExprKind::ArrayLit(v), .. } => assert_eq!(v.len(), 1),
         other => panic!("Expected ArrayLit with 1 element, got {:?}", other),
     }
 }
@@ -328,7 +328,7 @@ fn edge_match_many_arms() {
     );
     let p = parse(&src);
     match &p.pure_fns[0].body {
-        Expr::Match(_, arms) => assert_eq!(arms.len(), 11),
+        Expr { kind: ExprKind::Match(_, arms), .. } => assert_eq!(arms.len(), 11),
         other => panic!("Expected Match, got {:?}", other),
     }
 }
@@ -434,7 +434,7 @@ fn edge_unicode_in_string() {
     let src = r#"pure fn f() -> String { "привет мир 🌍" }"#;
     let p = parse(src);
     match &p.pure_fns[0].body {
-        Expr::StringLiteral(s) => assert!(s.contains("привет")),
+        Expr { kind: ExprKind::StringLiteral(s), .. } => assert!(s.contains("привет")),
         other => panic!("Expected StringLiteral with unicode, got {:?}", other),
     }
 }
@@ -839,7 +839,7 @@ fn trailing_comma_in_array_literal() {
     let src = "pure fn f() -> u64 { array(1, 2, 3,) }";
     let p = parse(src);
     match &p.pure_fns[0].body {
-        Expr::ArrayLit(v) => assert_eq!(v.len(), 3),
+        Expr { kind: ExprKind::ArrayLit(v), .. } => assert_eq!(v.len(), 3),
         other => panic!("Expected ArrayLit, got {:?}", other),
     }
 }
@@ -1087,7 +1087,7 @@ fn parse_namespaced_call_turbofish() {
     assert!(!prog.entities.is_empty());
     let member = &prog.entities[0].members[0];
     match &member.transforms[0].body {
-        Expr::NamespacedCall { namespace, name, type_params, .. } => {
+        Expr { kind: ExprKind::NamespacedCall { namespace, name, type_params, .. }, .. } => {
             assert_eq!(namespace, "gosh");
             assert_eq!(name, "decode");
             assert_eq!(type_params.len(), 1);
@@ -1124,7 +1124,7 @@ fn parse_index_expression() {
     assert!(!prog.entities.is_empty());
     let member = prog.entities[0].members.iter().find(|m| m.name == "m_x").unwrap();
     match &member.transforms[0].body {
-        Expr::Index(_, _) => {}
+        Expr { kind: ExprKind::Index(_, _), .. } => {}
         other => panic!("Expected Index expression, got {:?}", other),
     }
 }
@@ -1139,7 +1139,7 @@ fn parse_tuple_field_access() {
     let prog = parse(src);
     assert!(!prog.pure_fns.is_empty());
     match &prog.pure_fns[0].body {
-        Expr::FieldAccess(_, field) => assert_eq!(field, "0"),
+        Expr { kind: ExprKind::FieldAccess(_, field), .. } => assert_eq!(field, "0"),
         other => panic!("Expected FieldAccess(.0), got {:?}", other),
     }
 }
@@ -1154,7 +1154,7 @@ fn parse_unary_neg() {
     let prog = parse(src);
     assert!(!prog.pure_fns.is_empty());
     match &prog.pure_fns[0].body {
-        Expr::UnaryOp(UnaryOp::Neg, _) => {}
+        Expr { kind: ExprKind::UnaryOp(UnaryOp::Neg, _), .. } => {}
         other => panic!("Expected UnaryOp(Neg), got {:?}", other),
     }
 }
@@ -1165,7 +1165,7 @@ fn parse_unary_not() {
     let prog = parse(src);
     assert!(!prog.pure_fns.is_empty());
     match &prog.pure_fns[0].body {
-        Expr::UnaryOp(UnaryOp::Not, _) => {}
+        Expr { kind: ExprKind::UnaryOp(UnaryOp::Not, _), .. } => {}
         other => panic!("Expected UnaryOp(Not), got {:?}", other),
     }
 }
@@ -1192,4 +1192,29 @@ fn parse_route_let_with_match() {
     let prog = parse(src);
     let route = &prog.entities[0].routes[0];
     assert!(route.body.all_actions().iter().any(|a| matches!(a, RouteAction::Let { .. })));
+}
+
+#[test]
+fn edge_platform_is_an_ordinary_identifier() {
+    let p = parse(
+        r#"
+        entity Host {
+            routes {
+                constructor(platform: address) => []
+                set(platform: u64) => [ let x = platform + 1; ]
+            }
+            m_platform: address { in constructor(platform) => platform }
+        }
+        test "t" for Host {
+            call set(1)
+            expect throw platform::FactoryUnauthorized
+        }
+        "#,
+    );
+    let routes = &p.entities[0].routes;
+    assert_eq!(routes[0].params[0].name, "platform");
+    assert!(matches!(
+        p.tests[0].body.last(),
+        Some(TestStep::ExpectThrow { target: ExpectThrowRef::Platform(n) }) if n == "FactoryUnauthorized"
+    ));
 }

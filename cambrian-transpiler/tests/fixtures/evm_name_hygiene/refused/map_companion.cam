@@ -1,0 +1,15 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Ported from cambrian-hardening `solidity-map-member-hygiene/original.cam`, which renames the framework's name; land refuses the source (E33).
+entity D {
+    routes {
+        #[factory_only] constructor() => []
+        op(k: u64) where !m_data.exists(k) : throw 1 => []
+        view read() -> u64 => [return(m_data_exists)]
+    }
+    m_data: HashMap<u64, u64> {
+        in op(k) => m_data.insert(k, 1)
+    }
+    m_data_exists: u64 {}
+}

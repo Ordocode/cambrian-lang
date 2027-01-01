@@ -1,0 +1,43 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Labelled companions: authored meanings stay distinct from wrapping operations.
+pure fn _wsub(a: U256, b: U256) -> U256 { a - b + 69 }
+pure fn _wmul(a: U256, b: U256) -> U256 { a * b + 66 }
+pure fn _wadd_uint64(a: u64, b: u64) -> u64 { a + b + 9 }
+pure fn _wadd_int8(a: i8, b: i8) -> i8 { a + b + 10 }
+pure fn wrappedAdd(a: U256, b: U256) -> U256 { a +% b }
+
+entity WrapMatrix {
+    routes {
+        #[factory_only]
+        constructor() => []
+        view add(a: U256, b: U256) -> U256 => [ return(a +% b) ]
+        view subtract(a: U256, b: U256) -> U256 => [ return(a -% b) ]
+        view multiply(a: U256, b: U256) -> U256 => [ return(a *% b) ]
+        view pureAdd(a: U256, b: U256) -> U256 => [ return(wrappedAdd(a, b)) ]
+        view authoredSubtract(a: U256, b: U256) -> U256 => [ return(_wsub(a, b)) ]
+        view authoredMultiply(a: U256, b: U256) -> U256 => [ return(_wmul(a, b)) ]
+        view smallAdd(a: u64, b: u64) -> u64 => [ return(a +% b) ]
+        view authoredSmallAdd(a: u64, b: u64) -> u64 => [ return(_wadd_uint64(a, b)) ]
+        view signedAdd(a: i8, b: i8) -> i8 => [ return(a +% b) ]
+        view authoredSignedAdd(a: i8, b: i8) -> i8 => [ return(_wadd_int8(a, b)) ]
+        view checkedAdd(a: U256, b: U256) -> U256 => [ return(a + b) ]
+        view checkedSubtract(a: U256, b: U256) -> U256 => [ return(a - b) ]
+        view checkedMultiply(a: U256, b: U256) -> U256 => [ return(a * b) ]
+        store(a: U256, b: U256) => []
+        view stored() -> (U256, U256, U256) => [ return(m_add, m_sub, m_mul) ]
+    }
+    m_add: U256 {
+        in constructor() => 0
+        in store(a, b) => a +% b
+    }
+    m_sub: U256 {
+        in constructor() => 0
+        in store(a, b) => a -% b
+    }
+    m_mul: U256 {
+        in constructor() => 0
+        in store(a, b) => a *% b
+    }
+}

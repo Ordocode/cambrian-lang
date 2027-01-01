@@ -1,0 +1,68 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+record LeftValue { sender: address, acc: U256 }
+record RightValue { sender: address, acc: U256 }
+record Receipt { amount: U256, ok: bool }
+
+pure fn leftValue(sender: address, acc: U256) -> LeftValue {
+    LeftValue { sender: sender, acc: acc }
+}
+pure fn rightValue(sender: address, acc: U256) -> RightValue {
+    RightValue { sender: sender, acc: acc }
+}
+pure fn sumValues(left: LeftValue, right: RightValue) -> U256 {
+    left.acc + right.acc
+}
+
+entity RecordPositions {
+    routes {
+        #[factory_only]
+        constructor(who: address) => []
+        bump(value: U256) => []
+        view total() -> U256 => [return(m_left.acc + m_right.acc)]
+        view owner() -> address => [return(m_left.sender)]
+        view local(amount: U256, ok: bool, inst_left: U256) -> U256 => [
+            let receipt = Receipt { amount: amount, ok: ok };
+            return(receipt.amount + inst_left)
+        ]
+        view arguments(sender: address, acc: U256, inst_left: U256) -> U256 => [
+            return(sumValues(LeftValue { sender: sender, acc: acc }, RightValue { sender: sender, acc: inst_left }))
+        ]
+        view make(amount: U256, ok: bool) -> Receipt => [
+            return(Receipt { amount: amount, ok: ok })
+        ]
+    }
+    m_left: LeftValue {
+        in constructor(who) => LeftValue { sender: who, acc: 1 }
+        in bump(value) => m_left { acc: m_left.acc + value }
+    }
+    m_right: RightValue {
+        in constructor(who) => RightValue { sender: who, acc: 2 }
+    }
+}
+
+test "construct and update member records" for RecordPositions {
+    call constructor(0x0000000000000000000000000000000000000007)
+    call total()
+    expect return 3
+    call bump(7)
+    call total()
+    expect return 10
+    call owner()
+    expect return 0x0000000000000000000000000000000000000007
+}
+test "route let constructs nonzero record" for RecordPositions {
+    call local(7, true, 9)
+    expect return 16
+}
+test "pure record arguments keep field owners" for RecordPositions {
+    call arguments(0x0000000000000000000000000000000000000007, 7, 9)
+    expect return 16
+}
+
+test "direct record return preserves both fields" for RecordPositions {
+    call make(7, true)
+    expect return .amount == 7
+    expect return .ok == true
+}

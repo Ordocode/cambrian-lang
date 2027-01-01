@@ -1,0 +1,148 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Typed call failure remapping (plan `typed-call-failure-remap`, audit J,
+// Pool AC-15): `transfer(...) ~> t on revert throw 112` turns any failure of
+// the call itself into the route's 112; a `false` reply keeps the route's
+// own check. `Good`, `Liar`, `Refuser` and `Weird` stand in for tokens.
+
+error Refused(to: address);
+
+extern entity Token {
+    route transfer(to: address, n: U256) -> bool;
+}
+
+entity Good {
+    routes {
+        #[factory_only] constructor() => []
+        transfer(to: address, n: U256) -> bool => [ return(true) ]
+    }
+}
+
+entity Liar {
+    routes {
+        #[factory_only] constructor() => []
+        transfer(to: address, n: U256) -> bool => [ return(false) ]
+    }
+}
+
+entity Refuser {
+    routes {
+        #[factory_only] constructor() => []
+        transfer(to: address, n: U256) -> bool
+            where n == 0 : throw 7
+        => [ return(true) ]
+    }
+}
+
+entity Weird {
+    routes {
+        #[factory_only] constructor() => []
+        transfer(to: address, n: U256) -> U256 => [ return(2) ]
+    }
+}
+
+entity Pool {
+    routes {
+        #[factory_only] constructor() => []
+        pay(t: Address<Token>, to: address)
+            where to != 0x0000000000000000000000000000000000000000 : throw 101
+        => [
+            sendIt: [ var ok = transfer(to, 1) ~> t on revert throw 112; ]
+            checkIt where ok : throw 112: []
+        ]
+        payNamed(t: Address<Token>, to: address) => [
+            sendIt: [ var ok = transfer(to, 1) ~> t on revert throw Refused(to); ]
+            checkIt where ok : throw 112: []
+        ]
+        swap(a: Address<Token>, b: Address<Token>, to: address) => [
+            legs: [
+                var okA = transfer(to, 1) ~> a on revert throw 112;
+                var okB = transfer(to, 1) ~> b on revert throw 112;
+            ]
+            checkIt where okA && okB : throw 112: []
+        ]
+        payRefuser(r: Address<Refuser>, to: address) => [
+            sendIt: [ var ok = transfer(to, 1) ~> r on revert throw 112; ]
+            checkIt where ok : throw 112: []
+        ]
+        count() -> U256 => [ return(m_count) ]
+    }
+    m_count: U256 { in pay(_, _) => sendIt: m_count + 1  in payNamed(_, _) => sendIt: m_count + 1  in swap(_, _, _) => legs: m_count + 1  in payRefuser(_, _) => sendIt: m_count + 1 }
+}
+
+test "a token returning true pays" for Pool {
+    let a: address = 0x00000000000000000000000000000000000000a1
+    deploy g = Good()
+    deploy pool = Pool()
+    call pool.pay(g as Address<Token>, a)
+    call pool.count()
+    expect return 1
+}
+
+test "a token returning false is 112" for Pool {
+    let a: address = 0x00000000000000000000000000000000000000a1
+    deploy l = Liar()
+    deploy pool = Pool()
+    call pool.pay(l as Address<Token>, a)
+    expect throw 112
+    call pool.count()
+    expect return 0
+}
+
+test "a reverting token is 112" for Pool {
+    let a: address = 0x00000000000000000000000000000000000000a1
+    deploy r = Refuser()
+    deploy pool = Pool()
+    call pool.pay(r as Address<Token>, a)
+    expect throw 112
+    call pool.count()
+    expect return 0
+}
+
+
+
+test "the caller's own guard keeps its code" for Pool {
+    deploy g = Good()
+    deploy pool = Pool()
+    call pool.pay(g as Address<Token>, 0x0000000000000000000000000000000000000000)
+    expect throw 101
+}
+
+test "a custom error carries the caller's argument" for Pool {
+    let a: address = 0x00000000000000000000000000000000000000a1
+    deploy r = Refuser()
+    deploy pool = Pool()
+    call pool.payNamed(r as Address<Token>, a)
+    expect throw Refused(a)
+}
+
+test "a second leg failing after the first is 112" for Pool {
+    let a: address = 0x00000000000000000000000000000000000000a1
+    deploy g = Good()
+    deploy r = Refuser()
+    deploy pool = Pool()
+    call pool.swap(g as Address<Token>, r as Address<Token>, a)
+    expect throw 112
+    call pool.count()
+    expect return 0
+}
+
+test "two good legs swap" for Pool {
+    let a: address = 0x00000000000000000000000000000000000000a1
+    deploy g = Good()
+    deploy pool = Pool()
+    call pool.swap(g as Address<Token>, g as Address<Token>, a)
+    call pool.count()
+    expect return 1
+}
+
+test "a program token's revert is 112" for Pool {
+    let a: address = 0x00000000000000000000000000000000000000a1
+    deploy r = Refuser()
+    deploy pool = Pool()
+    call pool.payRefuser(r, a)
+    expect throw 112
+    call pool.count()
+    expect return 0
+}

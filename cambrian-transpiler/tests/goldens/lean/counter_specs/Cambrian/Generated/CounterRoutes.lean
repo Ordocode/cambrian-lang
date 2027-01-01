@@ -9,52 +9,39 @@ import Cambrian.Generated.World
 
 set_option linter.unusedVariables false
 
-namespace Counter.Local
-
-def increment (s : Counter.State) (ctx : Cambrian.MsgCtx) (inst : Counter.Identity) (amount : BitVec 64) : Counter.State :=
-  let s := { s with m_count := Counter.Members.M_m_count.increment s ctx inst amount }
-  s
-
-attribute [cambrian_route_simp] increment
-
-def reset (s : Counter.State) (ctx : Cambrian.MsgCtx) (inst : Counter.Identity) : Counter.State :=
-  let s := { s with m_count := Counter.Members.M_m_count.reset s ctx inst }
-  s
-
-attribute [cambrian_route_simp] reset
-
-def getCount (s : Counter.State) (ctx : Cambrian.MsgCtx) (inst : Counter.Identity) : Counter.State × BitVec 64 :=
-  (s, s.m_count)
-
-attribute [cambrian_route_simp] getCount
-
-end Counter.Local
-
 namespace Counter.Routes
 
-def increment (w : Cambrian.Generated.World) (inst : Counter.Identity) (ctx : Cambrian.MsgCtx) (amount : BitVec 64) : Cambrian.Generated.World :=
-  let s := w.storage.counter inst
-  let s := Counter.Local.increment s ctx inst amount
-  Cambrian.Generated.World.withCounter w inst s
-
+def increment (w : Cambrian.Generated.World) (inst : Counter.Identity) (ctx : Cambrian.MsgCtx) (amount : Nat) : Cambrian.Generated.World :=
+  Id.run do
+    let ctx := { ctx with timestamp := w.block.timestamp }
+    let mut w := w
+    let s₀ := w.storage.counter inst
+    let s := s₀
+    let s := { s with m_count := Counter.Members.M_m_count.increment s ctx w.block inst amount }
+    w := Cambrian.Generated.World.withCounter w inst s
+    pure w
 
 
 attribute [cambrian_route_simp] increment
 
 def reset (w : Cambrian.Generated.World) (inst : Counter.Identity) (ctx : Cambrian.MsgCtx) : Cambrian.Generated.World :=
-  let s := w.storage.counter inst
-  let s := Counter.Local.reset s ctx inst
-  Cambrian.Generated.World.withCounter w inst s
-
+  Id.run do
+    let ctx := { ctx with timestamp := w.block.timestamp }
+    let mut w := w
+    let s₀ := w.storage.counter inst
+    let s := s₀
+    let s := { s with m_count := Counter.Members.M_m_count.reset s ctx w.block inst }
+    w := Cambrian.Generated.World.withCounter w inst s
+    pure w
 
 
 attribute [cambrian_route_simp] reset
 
-def getCount (w : Cambrian.Generated.World) (inst : Counter.Identity) (ctx : Cambrian.MsgCtx) : Cambrian.Generated.World × BitVec 64 :=
-  let s := w.storage.counter inst
-  let (s, payload) := Counter.Local.getCount s ctx inst
-  (Cambrian.Generated.World.withCounter w inst s, payload)
-
+def getCount (w : Cambrian.Generated.World) (inst : Counter.Identity) (ctx : Cambrian.MsgCtx) : Cambrian.Generated.World × Nat :=
+  Id.run do
+    let ctx := { ctx with timestamp := w.block.timestamp }
+    let s₀ := w.storage.counter inst
+    return (w, s₀.m_count)
 
 
 attribute [cambrian_route_simp] getCount

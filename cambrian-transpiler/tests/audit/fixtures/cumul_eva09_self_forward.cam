@@ -1,0 +1,23 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// PoC EVA-09 (confused deputy): a private route reached through a same-entity
+// send must stay private. `forward` lets any caller make the contract call
+// itself with arbitrary calldata; that must not reach the private `grant`.
+entity Vault {
+    routes {
+        #[factory_only]
+        constructor() => []
+        outer() => [
+            grant() ~> Vault.address()
+        ]
+        forward(to: address, d: bytes) => [
+            ~> to with { value: 0, data: d }
+        ]
+        private grant() => []
+    }
+    m_granted: U256 {
+        in constructor() => 0
+        in grant() => 1
+    }
+}

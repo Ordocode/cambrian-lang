@@ -1,0 +1,16 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// PoC EVA-10: dual init/constructor surface — V71 must reject at validate time.
+entity DualInit {
+    routes {
+        #[factory_only]
+        constructor(a: U256) => []
+        #[factory_only]
+        init create(b: U256, c: U256) => []
+    }
+
+    m_a: U256 { in constructor(a) => a }
+    m_b: U256 { in create(b, c) => b }
+    m_c: U256 { in create(b, c) => c }
+}

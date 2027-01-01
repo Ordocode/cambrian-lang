@@ -1,0 +1,29 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+entity Token {
+ identity key:u64
+ routes {
+  view credit()->u8=>[return(7)]
+ }
+}
+entity Vault {
+ routes {
+  #[factory_only] constructor()=>[]
+  touch8(amount:u8)=>[]
+  touch64(amount:u64)=>[]
+  idle()=>[]
+  view held()->u8=>[
+   read:[var value=credit() ~> m_token;]
+   done:[return(value)]
+  ]
+ }
+ m_token:Address<Token> {in constructor()=>Token.address(0)}
+}
+invariant "branch" for Vault {
+ deploy {0}
+ action touch8(amount:u8) {bound amount in 0..10}
+ action touch64(amount:u64) {bound amount in 0..10}
+ action idle() {}
+ check held()==amount
+}

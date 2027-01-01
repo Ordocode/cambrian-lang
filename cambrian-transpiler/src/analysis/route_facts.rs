@@ -9,9 +9,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::ast::{Entity, Expr, Program, Route, RouteAction, RouteBody};
+use crate::ast::{Entity, Expr, ExprKind, Program, Route, RouteAction, RouteBody, WhereClause};
 
-use super::graphs::ProgramGraphs;
 use super::walk::{for_each_action, for_each_route_action};
 
 /// Universal, syntactic, per-route facts (kernel level).
@@ -241,32 +240,37 @@ fn walk_action_skip_rescue(action: &RouteAction, f: &mut impl FnMut(&RouteAction
         RouteAction::Rescue { .. } => {
             // Do not enter — matches lean_route_can_fail / route_fail_mode.
         }
+        // A remapped send still fails the route (with the remapped code).
+        RouteAction::OnRevert { action, throw } => {
+            walk_action_skip_rescue(action, f);
+            walk_action_skip_rescue(throw, f);
+        }
         _ => {}
     }
 }
 
 fn route_uses_msg_value_inner(route: &Route, entity: &Entity) -> bool {
     fn walk(expr: &Expr) -> bool {
-        match expr {
-            Expr::MsgField(f) if f == "value" => true,
-            Expr::BinOp(l, _, r) => walk(l) || walk(r),
-            Expr::UnaryOp(_, e) => walk(e),
-            Expr::Index(b, k) => walk(b) || walk(k),
-            Expr::FieldAccess(b, _) => walk(b),
-            Expr::MethodCall(b, _, args) => walk(b) || args.iter().any(walk),
-            Expr::FnCall(_, args) | Expr::MacroRef(_, args) => args.iter().any(walk),
-            Expr::NamespacedCall { args, .. } => args.iter().any(walk),
-            Expr::If(c, t, e) => walk(c) || walk(t) || e.as_ref().map_or(false, |x| walk(x)),
-            Expr::Let(_, v, b) => walk(v) || walk(b),
-            Expr::Match(s, arms) => walk(s) || arms.iter().any(|a| walk(&a.body)),
-            Expr::Tuple(es) | Expr::ArrayLit(es) => es.iter().any(walk),
-            Expr::RecordConstruct(_, fs) => fs.iter().any(|(_, e)| walk(e)),
-            Expr::RecordUpdate(b, fs) => walk(b) || fs.iter().any(|(_, e)| walk(e)),
-            Expr::Cast(e, _) | Expr::Some(e) => walk(e),
-            Expr::Range(a, b) => walk(a) || walk(b),
-            Expr::For(_, it, body) => walk(it) || walk(body),
-            Expr::Block(items) => items.iter().any(walk),
-            Expr::EnumVariantWithData(_, _, args) => args.iter().any(walk),
+        match &expr.kind {
+            ExprKind::MsgField(f) if f == "value" => true,
+            ExprKind::BinOp(l, _, r) => walk(l) || walk(r),
+            ExprKind::UnaryOp(_, e) => walk(e),
+            ExprKind::Index(b, k) => walk(b) || walk(k),
+            ExprKind::FieldAccess(b, _) => walk(b),
+            ExprKind::MethodCall(b, _, args) => walk(b) || args.iter().any(walk),
+            ExprKind::FnCall(_, args) | ExprKind::MacroRef(_, args) => args.iter().any(walk),
+            ExprKind::NamespacedCall { args, .. } => args.iter().any(walk),
+            ExprKind::If(c, t, e) => walk(c) || walk(t) || e.as_ref().map_or(false, |x| walk(x)),
+            ExprKind::Let(_, v, b) => walk(v) || walk(b),
+            ExprKind::Match(s, arms) => walk(s) || arms.iter().any(|a| walk(&a.body)),
+            ExprKind::Tuple(es) | ExprKind::ArrayLit(es) => es.iter().any(walk),
+            ExprKind::RecordConstruct(_, fs) => fs.iter().any(|(_, e)| walk(e)),
+            ExprKind::RecordUpdate(b, fs) => walk(b) || fs.iter().any(|(_, e)| walk(e)),
+            ExprKind::Cast(e, _) | ExprKind::Some(e) => walk(e),
+            ExprKind::Range(a, b) => walk(a) || walk(b),
+            ExprKind::For(_, it, body) => walk(it) || walk(body),
+            ExprKind::Block(items) => items.iter().any(walk),
+            ExprKind::EnumVariantWithData(_, _, args) => args.iter().any(walk),
             _ => false,
         }
     }
@@ -295,6 +299,7 @@ fn route_uses_msg_value_inner(route: &Route, entity: &Entity) -> bool {
                 constructor_args,
                 ..
             } => send_options.as_ref().map_or(false, walk) || constructor_args.iter().any(walk),
+            RouteAction::OnRevert { action, throw } => walk_action(action) || walk_action(throw),
             RouteAction::Rescue { action, .. } => walk_action(action),
             RouteAction::CallRoute { args, .. } => args.iter().any(walk),
             RouteAction::VarCall {
@@ -317,8 +322,13 @@ fn route_uses_msg_value_inner(route: &Route, entity: &Entity) -> bool {
     if route.body.all_actions().iter().any(|a| walk_action(a)) {
         return true;
     }
-    for w in &route.where_clauses {
-        if walk(&w.condition) {
+    // Conditions and the error arguments they throw, route-level and per phase.
+    let phase_wheres: Vec<&WhereClause> = match &route.body {
+        RouteBody::Phased(phases) | RouteBody::Mixed(phases, _) => phases.iter().flat_map(|p| &p.where_clauses).collect(),
+        RouteBody::Unphased(_) => Vec::new(),
+    };
+    for w in route.where_clauses.iter().chain(phase_wheres) {
+        if walk(&w.condition) || w.error_args.iter().any(walk) {
             return true;
         }
     }
@@ -335,6 +345,16 @@ fn route_uses_msg_value_inner(route: &Route, entity: &Entity) -> bool {
 /// Public accessor used by EVM payable detection.
 pub fn route_uses_msg_value(route: &Route, entity: &Entity) -> bool {
     compute_one(entity, route).uses_msg_value
+}
+
+/// EVM entry admission of native value (SL-08): `receive`, `accept`, or a read
+/// of `msg::value`. Internal implementations cannot carry `payable`; callers
+/// apply this to entry points only.
+pub fn route_accepts_native_value(route: &Route, entity: &Entity) -> bool {
+    if route.is_view || route.is_pure {
+        return false;
+    }
+    route.name == "receive" || route.is_accept || route_uses_msg_value(route, entity)
 }
 
 pub fn route_has_unphased_sends(route: &Route) -> bool {
@@ -402,21 +422,21 @@ fn route_has_mutating_actions(route: &Route) -> bool {
 }
 
 fn expr_is_hashmap_mutation(expr: &Expr) -> bool {
-    match expr {
-        Expr::MethodCall(base, method, _)
+    match &expr.kind {
+        ExprKind::MethodCall(base, method, _)
             if matches!(method.as_str(), "insert" | "update" | "remove") =>
         {
-            matches!(base.as_ref(), Expr::Ident(_))
+            matches!(&base.as_ref().kind, ExprKind::Ident(_))
         }
-        Expr::BinOp(l, _, r) => expr_is_hashmap_mutation(l) || expr_is_hashmap_mutation(r),
-        Expr::UnaryOp(_, e) => expr_is_hashmap_mutation(e),
-        Expr::If(c, t, e) => {
+        ExprKind::BinOp(l, _, r) => expr_is_hashmap_mutation(l) || expr_is_hashmap_mutation(r),
+        ExprKind::UnaryOp(_, e) => expr_is_hashmap_mutation(e),
+        ExprKind::If(c, t, e) => {
             expr_is_hashmap_mutation(c)
                 || expr_is_hashmap_mutation(t)
                 || e.as_ref().map_or(false, |x| expr_is_hashmap_mutation(x))
         }
-        Expr::Let(_, v, b) => expr_is_hashmap_mutation(v) || expr_is_hashmap_mutation(b),
-        Expr::Block(items) => items.iter().any(expr_is_hashmap_mutation),
+        ExprKind::Let(_, v, b) => expr_is_hashmap_mutation(v) || expr_is_hashmap_mutation(b),
+        ExprKind::Block(items) => items.iter().any(expr_is_hashmap_mutation),
         _ => false,
     }
 }
@@ -430,12 +450,15 @@ fn action_is_mutating(action: &RouteAction) -> bool {
         | RouteAction::VarCall { .. }
         | RouteAction::UpdateCode { .. }
         | RouteAction::CallRoute { .. } => true,
+        // An upgrade writes the ERC-1967 slot of the proxy.
+        RouteAction::Effect { namespace, name, .. } => crate::validate::is_upgrade_action(namespace, name),
         RouteAction::Return { values } => values.iter().any(expr_is_hashmap_mutation),
         RouteAction::Conditional { then_actions, else_actions, .. } => {
             then_actions.iter().any(action_is_mutating)
                 || else_actions.iter().any(action_is_mutating)
         }
         RouteAction::For { body, .. } => body.iter().any(action_is_mutating),
+        RouteAction::OnRevert { action, throw } => action_is_mutating(action) || action_is_mutating(throw),
         RouteAction::Rescue { action, .. } => action_is_mutating(action),
         _ => false,
     }
@@ -486,8 +509,8 @@ pub fn sys_field_needs_world(field: &str) -> bool {
 }
 
 fn expr_requires_world(expr: &Expr) -> bool {
-    match expr {
-        Expr::SysField(f) if sys_field_needs_world(f) => true,
+    match &expr.kind {
+        ExprKind::SysField(f) if sys_field_needs_world(f) => true,
         _ => {
             let mut need = false;
             walk_expr_children(expr, &mut |child| {
@@ -500,7 +523,7 @@ fn expr_requires_world(expr: &Expr) -> bool {
     }
 }
 
-fn walk_action_root_exprs(action: &RouteAction, f: &mut impl FnMut(&Expr)) {
+pub(super) fn walk_action_root_exprs(action: &RouteAction, f: &mut impl FnMut(&Expr)) {
     match action {
         RouteAction::Let { value, .. } => f(value),
         RouteAction::Return { values } => {
@@ -562,46 +585,46 @@ fn walk_action_root_exprs(action: &RouteAction, f: &mut impl FnMut(&Expr)) {
                 f(a);
             }
         }
-        RouteAction::Rescue { .. } | RouteAction::Throw { .. } => {}
+        RouteAction::Rescue { .. } | RouteAction::OnRevert { .. } | RouteAction::Throw { .. } => {}
     }
 }
 
 pub(crate) fn walk_expr_children(expr: &Expr, f: &mut impl FnMut(&Expr)) {
-    match expr {
-        Expr::UnaryOp(_, e) | Expr::FieldAccess(e, _) | Expr::Some(e) | Expr::Cast(e, _) => f(e),
-        Expr::BinOp(a, _, b) | Expr::Index(a, b) | Expr::Range(a, b) => {
+    match &expr.kind {
+        ExprKind::UnaryOp(_, e) | ExprKind::FieldAccess(e, _) | ExprKind::Some(e) | ExprKind::Cast(e, _) => f(e),
+        ExprKind::BinOp(a, _, b) | ExprKind::Index(a, b) | ExprKind::Range(a, b) => {
             f(a);
             f(b);
         }
-        Expr::MethodCall(recv, _, args) => {
+        ExprKind::MethodCall(recv, _, args) => {
             f(recv);
             for a in args {
                 f(a);
             }
         }
-        Expr::If(a, b, c) => {
+        ExprKind::If(a, b, c) => {
             f(a);
             f(b);
             if let Some(e) = c {
                 f(e);
             }
         }
-        Expr::FnCall(_, args)
-        | Expr::MacroRef(_, args)
-        | Expr::Tuple(args)
-        | Expr::ArrayLit(args)
-        | Expr::EnumVariantWithData(_, _, args) => {
+        ExprKind::FnCall(_, args)
+        | ExprKind::MacroRef(_, args)
+        | ExprKind::Tuple(args)
+        | ExprKind::ArrayLit(args)
+        | ExprKind::EnumVariantWithData(_, _, args) => {
             for a in args {
                 f(a);
             }
         }
-        Expr::NamespacedCall { args, .. } => {
+        ExprKind::NamespacedCall { args, .. } => {
             for a in args {
                 f(a);
             }
         }
-        Expr::Encode { value, .. } => f(value),
-        Expr::AddressOf {
+        ExprKind::Encode { value, .. } => f(value),
+        ExprKind::AddressOf {
             args, with_params, ..
         } => {
             for a in args {
@@ -611,59 +634,53 @@ pub(crate) fn walk_expr_children(expr: &Expr, f: &mut impl FnMut(&Expr)) {
                 f(e);
             }
         }
-        Expr::RecordConstruct(_, fields) => {
+        ExprKind::RecordConstruct(_, fields) => {
             for (_, e) in fields {
                 f(e);
             }
         }
-        Expr::RecordUpdate(base, fields) => {
+        ExprKind::RecordUpdate(base, fields) => {
             f(base);
             for (_, e) in fields {
                 f(e);
             }
         }
-        Expr::Match(scrut, arms) => {
+        ExprKind::Match(scrut, arms) => {
             f(scrut);
             for arm in arms {
                 f(&arm.body);
             }
         }
-        Expr::Block(es) => {
+        ExprKind::Block(es) => {
             for e in es {
                 f(e);
             }
         }
-        Expr::Let(_, v, body) => {
+        ExprKind::Let(_, v, body) => {
             f(v);
             f(body);
         }
-        Expr::Closure(_, body) => f(body),
-        Expr::For(_, iter, body) => {
+        ExprKind::Closure(_, body) => f(body),
+        ExprKind::For(_, iter, body) => {
             f(iter);
             f(body);
         }
-        Expr::IntLiteral(_)
+        ExprKind::IntLiteral(_)
        
        
-        | Expr::StringLiteral(_)
-        | Expr::BytesLiteral(_)
-        | Expr::BoolLiteral(_)
-        | Expr::EmptyCollection
-        | Expr::Ident(_)
-        | Expr::TemporalRef(_)
-        | Expr::MsgField(_)
-        | Expr::SysField(_)
-        | Expr::TraceField(_)
-        | Expr::TraceCall { .. }
-        | Expr::EnumVariant(_, _)
-        | Expr::None => {}
+        | ExprKind::StringLiteral(_)
+        | ExprKind::BytesLiteral(_)
+        | ExprKind::BoolLiteral(_)
+        | ExprKind::EmptyCollection
+        | ExprKind::Ident(_)
+        | ExprKind::TemporalRef(_)
+        | ExprKind::MsgField(_)
+        | ExprKind::SysField(_)
+        | ExprKind::TraceField(_)
+        | ExprKind::TraceCall { .. }
+        | ExprKind::EnumVariant(_, _)
+        | ExprKind::None => {}
     }
-}
-
-/// Attach route facts onto an existing [`ProgramGraphs`].
-#[allow(dead_code)]
-pub fn attach_route_facts(graphs: &mut ProgramGraphs, program: &Program) {
-    graphs.route_facts = compute_route_facts(program);
 }
 
 #[cfg(test)]

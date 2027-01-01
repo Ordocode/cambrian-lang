@@ -3,6 +3,9 @@
 
 //! TI-05 / Phase D.2 — `for i in 0..m_limit` in member transform keeps `uint32[]`.
 
+#[path = "harness/tools.rs"]
+mod tools;
+use tools::has_forge;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -40,19 +43,8 @@ fn unique_out_dir() -> PathBuf {
 }
 
 fn transpiler_bin() -> PathBuf {
-    let mut path = std::env::current_exe().expect("current_exe");
-    path.pop();
-    path.pop();
-    path.push("cambrian-transpiler");
-    path
-}
-
-fn has_forge() -> bool {
-    Command::new("forge")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    // The test executable's own path is no guide: cargo 1.100 moved it.
+    PathBuf::from(env!("CARGO_BIN_EXE_cambrian-transpiler"))
 }
 
 fn write_fixture_cam(dir: &Path) {
@@ -72,16 +64,8 @@ fn ensure_forge_std(out_dir: &Path) {
     if out_dir.join("lib/forge-std").is_dir() {
         return;
     }
-    let _ = Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(out_dir)
-        .status();
-    let status = Command::new("forge")
-        .args(["install", "foundry-rs/forge-std", "--no-git"])
-        .current_dir(out_dir)
-        .status()
-        .expect("forge install");
-    assert!(status.success(), "forge install forge-std failed");
+    cambrian_transpiler::codegen::evm_test_codegen::install_forge_std(out_dir)
+        .unwrap_or_else(|e| panic!("{e}"));
 }
 
 #[test]
@@ -130,8 +114,7 @@ fn range_over_member_limit_u32_forge_build() {
         "fill route must be emitted:\n{combined}"
     );
     assert!(
-        combined.contains("uint32 _cam_tmp4 = m_limit")
-            || combined.contains("uint32 _cam_tmp3 = 0"),
+        combined.contains("uint32 _cam_tmp0 = m_limit;"),
         "range end must resolve m_limit as uint32:\n{combined}"
     );
     assert!(

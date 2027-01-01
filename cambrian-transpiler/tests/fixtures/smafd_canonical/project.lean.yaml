@@ -2,13 +2,21 @@
 # SPDX-License-Identifier: GPL-3.0-only
 
 # Canonical SMAFD dual-target layout — Lean leg.
+name: smafd-canonical
 target: lean
 output_dir: build-lean/
+lean:
+  numerics: nat
+  lean_toolchain: leanprover/lean4:v4.26.0
 sources:
   - cambrian-contracts/RehearsalToken.cam
+  - cambrian-contracts/RhtRegistry.cam
   - docs/cambrian-spec/RehearsalToken.properties.cam
+  - docs/cambrian-spec/RehearsalToken.multi.properties.cam
   - cambrian-contracts/RehearsalToken.test.cam
   - cambrian-contracts/RehearsalToken.integration.test.cam
   - cambrian-contracts/RehearsalToken.fuzz.cam
+  - cambrian-contracts/RehearsalToken.multi.fuzz.cam
   - cambrian-contracts/RehearsalToken.invariant.cam
   - cambrian-contracts/RehearsalToken.invariant_ctor_mint.cam
+  - cambrian-contracts/RehearsalToken.multi.invariant.cam

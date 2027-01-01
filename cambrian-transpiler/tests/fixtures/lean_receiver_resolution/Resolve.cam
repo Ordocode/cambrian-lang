@@ -1,0 +1,42 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Receiver resolution (plan `lean-receiver-resolution`): `Ping` and `Pong`
+// call each other through stored addresses, a cycle, so both sends stay on
+// the host; `Payer` pays an address that may be a live `Sink`, whose
+// `receive` then runs, or carries calldata, which Lean cannot dispatch.
+
+entity Sink {
+    routes {
+        constructor() => []
+        accept receive() => []
+    }
+    m_hits: u64 { in constructor() => 0  in receive() => m_hits + 1 }
+}
+
+entity Ping {
+    routes {
+        constructor(p: Address<Pong>) => []
+        ping() => [ pong() ~> m_pong ]
+        ack() => []
+    }
+    m_pong: Address<Pong> { in constructor(p) => p }
+    m_acks: u64 { in constructor(p) => 0  in ack() => m_acks + 1 }
+}
+
+entity Pong {
+    routes {
+        constructor(p: Address<Ping>) => []
+        pong() => [ ack() ~> m_ping ]
+    }
+    m_ping: Address<Ping> { in constructor(p) => p }
+}
+
+entity Payer {
+    routes {
+        constructor() => []
+        pay(to: address) => [ ~> to with { value: 1 } ]
+        forward(to: address, data: bytes) => [ ~> to with { value: 0, data: data } ]
+    }
+    m_n: u64 { in constructor() => 0 }
+}

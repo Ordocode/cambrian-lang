@@ -45,7 +45,7 @@ entity Voting {
 
         vote(proposal_id: u64, support: bool)
             where m_proposals.exists(proposal_id) : throw 3 &&
-                  is_active(m_proposals[proposal_id].end_time, m_proposals[proposal_id].executed, msg::timestamp) : throw 1 &&
+                  is_active(m_proposals[proposal_id].end_time, m_proposals[proposal_id].executed, msg::timestamp as u64) : throw 1 &&
                   !has_voted(m_vote_records, msg::sender) : throw 2 => []
 
         executeProposal(proposal_id: u64)
@@ -90,8 +90,8 @@ entity Voting {
                 description: description,
                 yes_votes: 0,
                 no_votes: 0,
-                created_at: msg::timestamp,
-                end_time: msg::timestamp + m_voting_period,
+                created_at: msg::timestamp as u64,
+                end_time: msg::timestamp as u64 + m_voting_period,
                 executed: false
             };
             m_proposals.insert(id, proposal)

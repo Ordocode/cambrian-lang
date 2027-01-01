@@ -15,6 +15,3 @@ fuzz:
   seed: 1
   shrink: true
   max_local_rejects: 1024
-
-revm_tests:
-  enabled: true

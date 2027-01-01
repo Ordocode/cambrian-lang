@@ -22,20 +22,20 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::ast::{Entity, Expr, ForallTarget, Param, Program, PropertyDecl, TestStep, Type};
+use crate::ast::{Entity, Expr, ExprKind, ForallTarget, Program, PropertyDecl, TestStep, Type};
 
 use super::super::core::emitter::{line_comment, push_indent};
 use super::super::core::types::{lower_type, LeanTypeCtx};
-use super::super::expr::{gen_expr, LeanExprCtx};
+use super::super::expr::LeanExprCtx;
 use super::super::route::{route_fail_mode, route_is_view};
 use super::spec::{slugify, SpecBlock, SpecDiag};
 use super::spec_prefix::{self, alloc_unique};
 use super::spec_steps::{
-    alloc_peer_inst, dropped_step_comment, emit_body, emit_prefix_let_bindings,
-    collect_throw_targets,
+    alloc_peer_inst, call_event, dropped_step_comment, emit_body, emit_prefix_let_bindings,
+    collect_throw_targets, at_pending_value, end_sent_values, guard_native_value, msg_ctx_event,
     filter_property_body_after_hoist,
     hoist_lets_for_assume_hypotheses, lower_expect_effects, stale_result_comment,
-    spec_state_var, collect_deploy_bindings, deploy_positional_init_event,
+    spec_state_var, collect_deploy_bindings,
     init_call_folded_into_deploy, note_sut_deploy_instance, sut_self_call_instance,
     SpecEvent, SpecStatementShape, SpecStepCtx,
 };
@@ -81,8 +81,11 @@ pub(crate) fn gen_property_block(
                 true,
                 profile.proof_helpers,
                 &th.slug,
+                &[],
             ));
         } else {
+            let context = p.context.entries.iter().filter_map(|e| e.value.as_ref());
+            let pins: Vec<&Expr> = p.init_state.iter().map(|(_, v)| v).chain(context).collect();
             proofs.push_str(&th.comments);
             proofs.push_str(&format!("theorem {} :\n{}", th.slug, th.ty));
             proofs.push_str(&super::spec::emit_proof_tail(
@@ -91,6 +94,7 @@ pub(crate) fn gen_property_block(
                 false,
                 profile.proof_helpers,
                 &th.slug,
+                &crate::analysis::pure_order::spec_pure_fns(program, entity, &pins, &p.body),
             ));
         }
         proofs.push('\n');
@@ -132,11 +136,18 @@ fn gen_property_theorem(
     }
 
     let slug = slugify(&p.name);
+    let _hygiene = super::super::core::types::SpecHygiene::statement();
+    let _frame = super::spec_frame::ActiveGuard::begin(format!("property \"{}\"", p.name));
+    let _addresses = super::spec_addresses::StatementGuard::begin(
+        !profile.predictable,
+        super::spec_frame::active_address_literals(&entity.name),
+    );
     // The statement type body is assembled into `out`; the caller wraps it as
     // either `theorem <slug> :\n<out> := by …` (legacy) or `abbrev
     // <slug>.statement : Prop :=\n<out>` + `theorem <slug> : <slug>.statement`
     // (predictable).
     let mut out = String::new();
+    super::host::begin_statement();
 
     // ∀-prefix
     let type_ctx = LeanTypeCtx::for_entity(
@@ -231,7 +242,7 @@ fn gen_property_theorem(
     // forall state field, referencing the quantified variable.
     let mut effective_init = p.init_state.clone();
     for f in &forall_field_names {
-        effective_init.push((f.clone(), Expr::Ident(f.clone())));
+        effective_init.push((f.clone(), Expr::new(ExprKind::Ident(f.clone()))));
     }
 
     // Init seeds must not see `world_var` (B-26): `sys::now` → `ctx.timestamp`.
@@ -263,14 +274,30 @@ fn gen_property_theorem(
     .with_world("w", "inst");
 
     let inst_line = spec_prefix::format_init_instance(entity, &effective_init, &init_ctx);
-    let world_lets =
-        spec_prefix::format_world_lets(entity, &effective_init, &init_world_ctx, &world_ctx);
+    let inst_line = super::spec_addresses::with_subject_premises(entity, &p.body, inst_line, 1);
+    // The harness deploys the subject without a value: a `msg::value` pin is
+    // the first step's.
+    let pins_value = crate::platform_throw::context_may_send_value(&p.context);
+    let ctor_msg = if pins_value { "{ ctx with value := 0#256 }" } else { "ctx" };
+    let (pins, late_pins) = spec_prefix::split_let_keyed(&effective_init, &p.body, profile.predictable);
+    let c50 = spec_prefix::c50_world_lets(program, entity, &pins, &p.body, profile.predictable, &init_world_ctx, &world_ctx, ctor_msg)
+        .unwrap_or_else(|| spec_prefix::C50Start {
+            lines: spec_prefix::format_world_lets(entity, &pins, &init_world_ctx, &world_ctx),
+            close: false,
+        });
+    let world_lets = c50.lines.clone();
     spec_prefix::emit_prefix_lets(&mut out, 1, &setup, &inst_line, &world_lets);
 
-    let hoist = hoist_lets_for_assume_hypotheses(&p.body);
+    // An `assume` is a hypothesis on the pinned state, so it follows the pins:
+    // the `let`s their keys name go first, unless a `msg` / `sys` step before
+    // them could change their values.
+    let pin_keys = spec_prefix::late_key_names(&late_pins, &p.body);
+    let sets_context = p.body.iter().any(|s| matches!(s, TestStep::SetContext { .. }));
+    let hoist = hoist_lets_for_assume_hypotheses(&p.body, if sets_context { &[] } else { &pin_keys });
+    let pins_hoisted = pin_keys.iter().all(|k| hoist.hoisted_names.contains(k));
     let prefix_lets = hoist.prefix_lets;
     let mut bound_params = params.clone();
-    for (name, _, _) in &prefix_lets {
+    for (name, ..) in &prefix_lets {
         bound_params.insert(name.clone());
     }
 
@@ -289,11 +316,19 @@ fn gen_property_theorem(
     )
     .with_world("w", "inst")
     .with_deploy_bindings(deploy_bindings.clone());
-    emit_prefix_let_bindings(&mut out, 1, &prefix_lets, &bound_ctx);
+    emit_prefix_let_bindings(&mut out, 1, &prefix_lets, &p.body, pins_value, &bound_ctx);
+    if pins_hoisted {
+        if let Some(line) = spec_prefix::late_pin_line(entity, &late_pins, &p.body, &world_ctx) {
+            push_indent(&mut out, 1);
+            out.push_str(&line);
+            out.push('\n');
+        }
+    }
     let mut hypotheses: Vec<String> = Vec::new();
-    for step in &p.body {
+    for (at, step) in p.body.iter().enumerate() {
         if let TestStep::Assume { cond } = step {
-            hypotheses.push(gen_expr(cond, &bound_ctx));
+            let term = super::spec_frame::prop_term(cond, &bound_ctx);
+            hypotheses.push(at_pending_value(&p.body, at, pins_value, cond, term, &bound_ctx));
         }
     }
     for h in &hypotheses {
@@ -312,10 +347,20 @@ fn gen_property_theorem(
     };
 
     let body_steps = filter_property_body_after_hoist(&p.body, &hoist.hoisted_names);
-    let events = lower_steps(program, entity, p, &body_steps, diags);
+    let mut events = lower_steps(program, entity, p, &body_steps, profile, diags);
+    guard_native_value(program, entity, pins_value, &mut events);
+    end_sent_values(program, pins_value, &mut events);
+    if !pins_hoisted {
+        spec_prefix::pin_maps_after_lets(entity, &late_pins, &p.body, &world_ctx, &mut events);
+    }
+    if !profile.predictable {
+        super::spec_steps::throws_first(&mut events);
+    }
     let throw_targets = collect_throw_targets(&events);
     let proof_shape = SpecStatementShape::from_events(&events, entity);
     emit_body(&events, 0, &throw_targets, 1, &lower_ctx, &mut out);
+    c50.finish(&mut out);
+    let out = format!("{}{out}", super::host::statement_binder("  "));
     PropertyTheorem {
         comments,
         slug,
@@ -348,9 +393,11 @@ fn lower_steps(
     entity: &Entity,
     p: &PropertyDecl,
     body: &[TestStep],
+    profile: super::super::LeanProfile,
     diags: &mut Vec<SpecDiag>,
 ) -> Vec<SpecEvent> {
     let mut events = Vec::new();
+    let mut sender_may_differ = p.context.entries.iter().any(|e| e.namespace == "msg" && e.field == "sender");
     // A dropped cross-contract call leaves `_result` bound to the previous
     // call. Any return expectation that follows is then asserted against the
     // wrong value — a type error when the shapes differ, a false theorem when
@@ -359,7 +406,8 @@ fn lower_steps(
     let mut peer_bindings: HashMap<String, (String, String)> = HashMap::new();
     let mut deploy_init_applied: HashSet<String> = HashSet::new();
     let mut active_sut_inst: Option<String> = None;
-    for step in body {
+    let mut subject_initialized = false;
+    for (step_idx, step) in body.iter().enumerate() {
         match step {
             TestStep::Let { name, ty, value } => events.push(SpecEvent::Let {
                 name: name.clone(),
@@ -367,9 +415,10 @@ fn lower_steps(
                 value: value.clone(),
             }),
             TestStep::SetContext { namespace, fields } => match namespace.as_str() {
-                "msg" => events.push(SpecEvent::SetMsgCtx {
-                    fields: fields.clone(),
-                }),
+                "msg" => {
+                    sender_may_differ |= fields.iter().any(|(k, _)| k == "sender");
+                    events.push(msg_ctx_event(body, step_idx, fields))
+                }
                 "sys" => events.push(SpecEvent::SetSysCtx {
                     fields: fields.clone(),
                 }),
@@ -405,26 +454,28 @@ fn lower_steps(
                     binding.clone(),
                     (peer.clone(), inst_var.clone()),
                 );
-                events.push(SpecEvent::InstallPeer {
-                    peer_entity: peer.clone(),
-                    inst_var: inst_var.clone(),
-                    args: args.clone(),
-                    init_state: init_state.clone(),
-                });
-                if let Some(peer_ent) = program.entities.iter().find(|e| e.name == *peer) {
-                    if let Some(init_ev) =
-                        deploy_positional_init_event(program, peer_ent, &inst_var, args)
-                    {
-                        events.push(init_ev);
-                        deploy_init_applied.insert(binding.clone());
-                    }
-                }
-                note_sut_deploy_instance(
-                    &mut active_sut_inst,
+                let (applied, reverted) = super::spec_steps::push_deploy_events(
+                    program,
                     &entity.name,
                     peer,
                     &inst_var,
+                    args,
+                    init_state,
+                    &body[step_idx + 1..],
+                    &mut events,
                 );
+                if applied {
+                    deploy_init_applied.insert(binding.clone());
+                }
+                subject_initialized |= *peer == entity.name;
+                if !reverted {
+                    note_sut_deploy_instance(
+                        &mut active_sut_inst,
+                        &entity.name,
+                        peer,
+                        &inst_var,
+                    );
+                }
             }
             TestStep::Call {
                 target: Some(binding),
@@ -473,24 +524,7 @@ fn lower_steps(
                 };
                 let fail = route_fail_mode(program, peer_ent.unwrap(), r);
                 let view = route_is_view(r);
-                let call = if fail {
-                    SpecEvent::WrappedCall {
-                        route_name: route.clone(),
-                        args: args.clone(),
-                        is_view: view,
-                        callee_entity: Some(peer_entity),
-                        callee_inst: Some(inst_var),
-                    }
-                } else {
-                    SpecEvent::RawCall {
-                        route_name: route.clone(),
-                        args: args.clone(),
-                        is_view: view,
-                        callee_entity: Some(peer_entity),
-                        callee_inst: Some(inst_var),
-                    }
-                };
-                events.push(call);
+                events.push(call_event(route, args, view, Some(peer_entity), Some(inst_var), fail, false));
                 result_is_stale = false;
             }
             TestStep::Call { target: None, route, args } => {
@@ -508,34 +542,25 @@ fn lower_steps(
                 let fail = route_fail_mode(program, entity, r);
                 let view = route_is_view(r);
                 let self_inst = sut_self_call_instance(&active_sut_inst);
-                let ev = if fail {
-                    SpecEvent::WrappedCall {
-                        route_name: route.clone(),
-                        args: args.clone(),
-                        is_view: view,
-                        callee_entity: None,
-                        callee_inst: self_inst.clone(),
-                    }
-                } else {
-                    SpecEvent::RawCall {
-                        route_name: route.clone(),
-                        args: args.clone(),
-                        is_view: view,
-                        callee_entity: None,
-                        callee_inst: self_inst,
-                    }
-                };
-                events.push(ev);
+                let following = &body[step_idx + 1..];
+                let init = crate::ast::is_init_route(r);
+                let guarded = profile.deterministic_addresses
+                    && !profile.predictable
+                    && sender_may_differ
+                    && init
+                    && crate::platform_throw::init_call_through_factory(subject_initialized, following);
+                subject_initialized |= init && !crate::platform_throw::call_expects_throw(following);
+                events.push(call_event(route, args, view, None, self_inst, fail, guarded));
                 result_is_stale = false;
             }
             TestStep::ExpectState { fields } => {
                 events.push(SpecEvent::ExpectState(fields.clone()));
             }
-            TestStep::ExpectThrow { code } => {
+            TestStep::ExpectThrow { target } => {
                 if result_is_stale {
                     events.push(stale_result_comment("expect throw"));
                 } else {
-                    events.push(SpecEvent::ExpectThrow { code: *code });
+                    events.push(SpecEvent::ExpectThrow { target: super::spec_steps::ThrowTarget::of(target) });
                 }
             }
             TestStep::ExpectReturn { value } => {
@@ -579,6 +604,7 @@ fn lower_steps(
                     elements,
                     diags,
                     &format!("property '{}'", p.name),
+                    profile,
                 ));
             }
             TestStep::ExpectEmit { event_name, args } => {
@@ -597,6 +623,3 @@ fn lower_steps(
     }
     events
 }
-
-#[allow(dead_code)]
-fn _silence_unused(_: &Param) {}

@@ -1,0 +1,30 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// An attested entity whose storage mixes packed scalars, a record, a map
+// with its sidecars and a vector: the layout fingerprint and the generated
+// test harness both read this layout in proxy storage.
+
+record Entry { owner: address, amount: U256, active: bool }
+
+entity Registry {
+    identity m_id: u64
+
+    routes {
+        #[factory_only] constructor(admin: address) => []
+        put(key: u64, owner: address, amount: U256) => []
+        view has(key: u64) -> bool => [ return(m_entries.exists(key)) ]
+        view count() -> u64 => [ return(m_keys.len() as u64) ]
+    }
+
+    m_admin: address { in constructor(admin) => admin }
+    m_small: u8 { in put(_, _, _) => m_small + 1 }
+    m_last: Entry {
+        in put(_, owner, amount) => Entry { owner: owner, amount: amount, active: true }
+    }
+    m_entries: HashMap<u64, Entry> {
+        in put(key, owner, amount) => m_entries.insert(key, Entry { owner: owner, amount: amount, active: true })
+    }
+    m_keys: Vec<u64> { in put(key, _, _) => m_keys.push(key) }
+    m_flag: bool { in put(_, _, _) => true }
+}

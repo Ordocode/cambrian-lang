@@ -8,10 +8,10 @@ use std::collections::HashMap;
 use crate::ast::{Entity, EnumDecl, Program, Record};
 use crate::graph::{self, TarjanOptions};
 
-use super::call_graph::{cross_entity_route_dependencies, same_entity_callees};
+use super::call_graph::{cross_entity_route_dependencies_with, same_entity_callees_with};
 use super::route_facts::{compute_route_facts, RouteFacts};
 use super::temporal::TemporalOrder;
-use super::types::{order_type_items, TypeItem};
+use super::types::{order_type_items, order_type_items_through_aliases, TypeItem};
 
 /// Stable identifier for a program- or entity-scoped type item.
 /// `index` is into the scope's `records` then `enums` (records first).
@@ -45,14 +45,39 @@ pub struct ProgramGraphs {
 impl ProgramGraphs {
     /// Build all kernel graphs for `program`.
     pub fn build(program: &Program) -> Self {
+        Self::build_with(program, true, false)
+    }
+
+    /// Lean graphs: the predictable profile lowers `deploy` without a
+    /// constructor call, so it drops deployment edges. The default profile
+    /// orders types through the aliases its type lowering inlines; the frozen
+    /// predictable profile keeps the direct order.
+    pub fn build_for_lean(program: &Program, predictable: bool) -> Self {
+        Self::build_with(program, !predictable, !predictable)
+    }
+
+    fn build_with(program: &Program, deploy_edges: bool, types_through_aliases: bool) -> Self {
         let mut g = ProgramGraphs::default();
 
-        let prog_ordered = order_type_items(&program.records, &program.enums);
+        let prog_ordered = if types_through_aliases {
+            order_type_items_through_aliases(&program.records, &program.enums, &program.type_aliases, &[])
+        } else {
+            order_type_items(&program.records, &program.enums)
+        };
         g.program_type_order =
             items_to_program_ids(&prog_ordered, &program.records, &program.enums);
 
         for entity in &program.entities {
-            let ordered = order_type_items(&entity.records, &entity.enums);
+            let ordered = if types_through_aliases {
+                order_type_items_through_aliases(
+                    &entity.records,
+                    &entity.enums,
+                    &entity.type_aliases,
+                    &program.type_aliases,
+                )
+            } else {
+                order_type_items(&entity.records, &entity.enums)
+            };
             g.entity_type_order.insert(
                 entity.name.clone(),
                 items_to_entity_ids(&ordered, &entity.name, &entity.records, &entity.enums),
@@ -63,11 +88,11 @@ impl ProgramGraphs {
             for route in &entity.routes {
                 g.route_callees.insert(
                     (entity.name.clone(), route.name.clone()),
-                    same_entity_callees(program, entity, route),
+                    same_entity_callees_with(program, entity, route, deploy_edges),
                 );
             }
 
-            let mut send_deps = cross_entity_route_dependencies(program, entity);
+            let mut send_deps = cross_entity_route_dependencies_with(program, entity, deploy_edges);
             // Drop self-edges — same-entity DynamicTyped lands here otherwise.
             send_deps.retain(|d| d != &entity.name);
             g.entity_send_deps
@@ -101,6 +126,18 @@ impl ProgramGraphs {
             .get(&(entity.to_string(), route.to_string()))
             .map(|v| v.as_slice())
             .unwrap_or(&[])
+    }
+
+    /// Rewrites every entity's cross-entity send dependencies with `f` and
+    /// recomputes the entity SCCs (Lean receiver resolution).
+    pub fn rewrite_send_deps(&mut self, program: &Program, f: impl Fn(&str, &mut Vec<String>)) {
+        for e in &program.entities {
+            let mut deps = self.entity_send_deps.remove(&e.name).unwrap_or_default();
+            f(&e.name, &mut deps);
+            deps.retain(|d| d != &e.name);
+            self.entity_send_deps.insert(e.name.clone(), deps);
+        }
+        self.entity_sccs = compute_entity_sccs(program, self);
     }
 
     /// Cross-entity send dependencies for `entity`.
@@ -260,6 +297,67 @@ mod tests {
         let ordered = g.resolve_program_types(&program);
         assert_eq!(ordered[0].name(), "B");
         assert_eq!(ordered[1].name(), "A");
+    }
+
+    fn names(items: &[TypeItem<'_>]) -> Vec<String> {
+        items.iter().map(|i| i.name().to_string()).collect()
+    }
+
+    #[test]
+    fn only_default_lean_orders_types_through_aliases() {
+        let program = parse(
+            r#"
+            type Alias = Chained
+            type Chained = Row
+            record Wrap { r: Alias }
+            record Row { a: u8 }
+            entity E {
+                type Local = Option<Inner>
+                record Outer { i: Local }
+                record Inner { a: u8 }
+                routes { noop() => [] }
+            }
+            "#,
+        );
+        let entity = &program.entities[0];
+        let lean = ProgramGraphs::build_for_lean(&program, false);
+        assert_eq!(names(&lean.resolve_program_types(&program)), ["Row", "Wrap"]);
+        assert_eq!(names(&lean.resolve_entity_types(entity)), ["Inner", "Outer"]);
+        for direct in [ProgramGraphs::build(&program), ProgramGraphs::build_for_lean(&program, true)] {
+            assert_eq!(names(&direct.resolve_program_types(&program)), ["Wrap", "Row"]);
+            assert_eq!(names(&direct.resolve_entity_types(entity)), ["Outer", "Inner"]);
+        }
+    }
+
+    /// `P` names the program's `Leaf` and `Kind` the program's alias, not the
+    /// entity's types of those names; the entity's own alias `Q` wins over the
+    /// program's.
+    #[test]
+    fn entity_type_order_resolves_names_like_the_lean_lowering() {
+        let program = parse(
+            r#"
+            record Leaf { a: u8 }
+            type P = Leaf
+            type Kind = u8
+            type Q = u8
+            entity E {
+                type Q = Last
+                record User { p: P, k: Kind }
+                record Leaf { a: u8 }
+                enum Kind { A, B }
+                record First { q: Q }
+                record Last { a: u8 }
+                routes { noop() => [] }
+            }
+            "#,
+        );
+        let lean = ProgramGraphs::build_for_lean(&program, false);
+        // `Kind` leads because the direct order counts it as a sibling of
+        // `User`; the alias pass only moves types that are out of place.
+        assert_eq!(
+            names(&lean.resolve_entity_types(&program.entities[0])),
+            ["Kind", "User", "Leaf", "Last", "First"]
+        );
     }
 
     #[test]

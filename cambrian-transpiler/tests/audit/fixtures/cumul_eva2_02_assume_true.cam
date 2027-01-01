@@ -1,0 +1,22 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// PoC EVA2-02 / M7: an unlowerable property `assume` is rejected (X01; T40 until P11b-6e-3d).
+entity AssumeEnt {
+    routes {
+        #[factory_only]
+        constructor() => []
+        set(v: U256) => []
+    }
+
+    m_v: U256 {
+        in constructor() => 0
+        in set(v) => v
+    }
+}
+
+property "PROP-ASSUME" (x: U256) for AssumeEnt with { m_v: 0 } {
+    assume cam_encode<U256>(x) == x
+    call set(x)
+    fuzz { x in 1..1000 }
+}

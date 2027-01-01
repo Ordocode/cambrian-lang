@@ -34,9 +34,9 @@ FIXTURES_DIR="$ROOT/contracts"
 ALL_FIXTURES=(
   counter escrow escrow_v2 identity_vault identity_pair
   ledger receiver sender broker guardian
-  shop nft registry wallet
+  shop nft registry
   staking dex payment_channel example batch1_showcase
-  batch1_an phased_vault phased_predictable mixed_types
+  phased_vault phased_predictable mixed_types
   voting vault token stdlib_demo
   token_query
   loop_evm

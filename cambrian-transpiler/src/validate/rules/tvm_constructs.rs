@@ -26,7 +26,7 @@ use super::family_runners;
 pub const CONTAINER_UNSUPPORTED_CODES: &[&str] = &["E01", "E02", "E06"];
 #[allow(dead_code)]
 pub const NON_TVM_MODEL_CODES: &[&str] = &[
-    "E03", "E04", "E05", "E10", "E11", "E13", "E14", "E15", "E26",
+    "E03", "E04", "E10", "E11", "E13", "E14", "E15", "E26",
 ];
 
 /// Shared EVM-compat walk used by every E* filter in this module and by
@@ -42,7 +42,6 @@ family_runners! {
     run_e06 => "E06",
     run_e03 => "E03",
     run_e04 => "E04",
-    run_e05 => "E05",
     run_e10 => "E10",
     run_e11 => "E11",
     run_e13 => "E13",

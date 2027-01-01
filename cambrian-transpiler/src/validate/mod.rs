@@ -1,6 +1,7 @@
 // Copyright (C) 2025-2026 The Cambrian Authors
 // SPDX-License-Identifier: GPL-3.0-only
 
+use crate::ast::ExprKind;
 use crate::ast::*;
 use std::collections::{HashMap, HashSet};
 
@@ -10,35 +11,20 @@ mod names;
 mod registry;
 mod rules;
 mod test_checks;
+pub(crate) use test_checks::step_expressions;
+mod evm_names;
+mod upgrades;
+pub use evm_names::validate_evm_names;
+pub use upgrades::{is_upgrade_action, validate_upgrades};
 mod warnings;
 
 pub use catalog_links::{
     catalog_pre_merge_check, check_catalog_links, check_instantiates_goal_divergence,
     check_noop_instantiates,
 };
-pub(crate) use entity::arms_cover_all;
+pub(crate) use entity::{arms_cover_all, walk_subexprs};
 pub use names::check_reserved_names;
-pub use registry::{rule_binding, run_rules, RuleBinding, RuleEntry, ValidateCtx, RULES};
-
-thread_local! {
-    /// Phase EVM-P0-A: pure-fn names visible in the program currently
-    /// being validated. Populated at the entry of every public
-    /// validation entry point (`validate`,
-    /// `check_evm_target_compat_with`, …) and consulted by the E23
-    /// shape gate (`is_inferable_tuple_rhs`).  Cleared between calls.
-    static PROGRAM_PURE_FN_NAMES: std::cell::RefCell<std::collections::HashSet<String>> =
-        std::cell::RefCell::new(std::collections::HashSet::new());
-}
-
-pub(super) fn set_program_pure_fn_names(program: &Program) {
-    PROGRAM_PURE_FN_NAMES.with(|c| {
-        let mut s = c.borrow_mut();
-        s.clear();
-        for pf in &program.pure_fns {
-            s.insert(pf.name.clone());
-        }
-    });
-}
+pub use registry::{rule_binding, run_rules, LeanSettings, RuleBinding, RuleEntry, ValidateCtx, RULES};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Severity {
@@ -154,33 +140,89 @@ pub fn validate(program: &Program) -> Vec<Diagnostic> {
 // F4 / F5 are packaging errors from the project loader (`project.rs`).
 // ---------------------------------------------------------------------------
 
+/// F8: `lean.external_calls` (P9-3, C32). Every summary is one of
+/// `havoc_all`, `havoc_others`, `nondet`, `unreachable`; every `routes` key is
+/// `Entity.route` or `Entity._` naming a declared `extern entity` or program
+/// entity and, for `Entity.route`, one of its routes. `nondet` on a scope that
+/// covers a non-view route (or on `default` / `raw_transfers`) is accepted with
+/// a warning: it is unsound for a callee that changes state.
+pub fn validate_external_calls(config: &crate::project::ProjectConfig, program: &Program) -> Vec<Diagnostic> {
+    use crate::codegen::lean::evm::host::Summary;
+    let mut diags = Vec::new();
+    let Some(cfg) = config.lean.as_ref().and_then(|l| l.external_calls.as_ref()) else {
+        return diags;
+    };
+    let kinds = "`havoc_all`, `havoc_others`, `nondet` or `unreachable`";
+    let mut check = |key: &str, value: &str, views: Option<bool>, diags: &mut Vec<Diagnostic>| {
+        match Summary::parse(value) {
+            None => diags.push(Diagnostic::error(
+                "F8",
+                format!("lean.external_calls.{key}: unknown summary '{value}', expected {kinds}"),
+            )),
+            Some(Summary::Nondet) if views != Some(true) => diags.push(Diagnostic::warning(
+                "F8",
+                format!("lean.external_calls.{key}: `nondet` keeps the world unchanged, which is unsound for a callee that changes state"),
+            )),
+            Some(_) => {}
+        }
+    };
+    if let Some(v) = &cfg.default {
+        check("default", v, None, &mut diags);
+    }
+    if let Some(v) = &cfg.raw_transfers {
+        check("raw_transfers", v, None, &mut diags);
+    }
+    for (key, value) in &cfg.routes {
+        let Some((owner, route)) = key.split_once('.') else {
+            diags.push(Diagnostic::error(
+                "F8",
+                format!("lean.external_calls.routes: key '{key}' is not `Entity.route` or `Entity._`"),
+            ));
+            continue;
+        };
+        let routes: Option<Vec<(&str, bool)>> = program
+            .extern_entities
+            .iter()
+            .find(|x| x.name == owner)
+            .map(|x| x.routes.iter().map(|r| (r.name.as_str(), r.is_view)).collect())
+            .or_else(|| {
+                program
+                    .entities
+                    .iter()
+                    .find(|e| e.name == owner)
+                    .map(|e| e.routes.iter().map(|r| (r.name.as_str(), r.is_view)).collect())
+            });
+        let Some(routes) = routes else {
+            diags.push(Diagnostic::error(
+                "F8",
+                format!("lean.external_calls.routes: '{owner}' in '{key}' is neither an `extern entity` nor an entity of the program"),
+            ));
+            continue;
+        };
+        let views = if route == "_" {
+            Some(routes.iter().all(|(_, v)| *v))
+        } else {
+            match routes.iter().find(|(n, _)| *n == route) {
+                Some((_, v)) => Some(*v),
+                None => {
+                    diags.push(Diagnostic::error(
+                        "F8",
+                        format!("lean.external_calls.routes: '{owner}' has no route '{route}' ('{key}')"),
+                    ));
+                    continue;
+                }
+            }
+        };
+        check(&format!("routes.{key}"), value, views, &mut diags);
+    }
+    diags
+}
+
 /// Validate the project YAML configuration against the chosen target.
 /// Diagnostics use codes F1/F3 and are intended to be merged into the main
 /// diagnostic stream by the project-mode entry point.
 pub fn validate_project_config(config: &crate::project::ProjectConfig) -> Vec<Diagnostic> {
     let mut diags = Vec::new();
-
-    // F1: revm_tests.coverage.enabled requires revm_tests.enabled.
-    if let Some(rt) = &config.revm_tests {
-        if let Some(cov) = &rt.coverage {
-            if cov.enabled && !rt.enabled {
-                diags.push(Diagnostic::error(
-                    "F1",
-                    "revm_tests.coverage.enabled requires revm_tests.enabled = true".to_string(),
-                ));
-            }
-            // F3: revm coverage engine.
-            if cov.enabled && !is_known_coverage_engine(&cov.engine) {
-                diags.push(Diagnostic::error(
-                    "F3",
-                    format!(
-                        "revm_tests.coverage.engine: unknown engine '{}', expected 'libfuzzer' or 'afl'",
-                        cov.engine
-                    ),
-                ));
-            }
-        }
-    }
 
     // F2: lean.emission_profile, when present, must be exactly "default" or
     // "predictable". Fail loud on anything else — no silent fallback to the
@@ -235,6 +277,19 @@ pub fn validate_project_config(config: &crate::project::ProjectConfig) -> Vec<Di
         }
     }
 
+    if let Some(sha256) = config.lean.as_ref().and_then(|l| l.sha256.as_deref()) {
+        if sha256 != "opaque" && sha256 != "concrete" {
+            diags.push(Diagnostic::error(
+                "F2",
+                format!("lean.sha256: unknown model '{sha256}', expected 'opaque' or 'concrete'"),
+            ));
+        } else if sha256 == "concrete" && crate::codegen::lean::lean_use_predictable_profile(config) {
+            diags.push(Diagnostic::error(
+                "F2",
+                "lean.sha256: 'concrete' is not available on the predictable profile".to_string(),
+            ));
+        }
+    }
     for w in &config.key_warnings {
         diags.push(Diagnostic::warning("F7", format!("project.yaml: {w}")));
     }
@@ -710,8 +765,8 @@ fn check_ns_expr(
     ctx: &str,
     diags: &mut Vec<Diagnostic>,
 ) {
-    match expr {
-        Expr::NamespacedCall {
+    match &expr.kind {
+        ExprKind::NamespacedCall {
             namespace, args, ..
         } => {
             if !ns_always_in_scope(namespace) && !imported.contains(namespace.as_str()) {
@@ -727,73 +782,73 @@ fn check_ns_expr(
                 check_ns_expr(a, imported, entity_name, ctx, diags);
             }
         }
-        Expr::EnumVariantWithData(ns, _, args) if imported.contains(ns.as_str()) => {
+        ExprKind::EnumVariantWithData(ns, _, args) if imported.contains(ns.as_str()) => {
             for a in args {
                 check_ns_expr(a, imported, entity_name, ctx, diags);
             }
         }
-        Expr::BinOp(l, _, r) => {
+        ExprKind::BinOp(l, _, r) => {
             check_ns_expr(l, imported, entity_name, ctx, diags);
             check_ns_expr(r, imported, entity_name, ctx, diags);
         }
-        Expr::UnaryOp(_, e) | Expr::FieldAccess(e, _) | Expr::Cast(e, _) | Expr::Some(e) => {
+        ExprKind::UnaryOp(_, e) | ExprKind::FieldAccess(e, _) | ExprKind::Cast(e, _) | ExprKind::Some(e) => {
             check_ns_expr(e, imported, entity_name, ctx, diags);
         }
-        Expr::Index(e, idx) => {
+        ExprKind::Index(e, idx) => {
             check_ns_expr(e, imported, entity_name, ctx, diags);
             check_ns_expr(idx, imported, entity_name, ctx, diags);
         }
-        Expr::MethodCall(e, _, args) => {
+        ExprKind::MethodCall(e, _, args) => {
             check_ns_expr(e, imported, entity_name, ctx, diags);
             for a in args {
                 check_ns_expr(a, imported, entity_name, ctx, diags);
             }
         }
-        Expr::MacroRef(_, args) => {
+        ExprKind::MacroRef(_, args) => {
             for a in args {
                 check_ns_expr(a, imported, entity_name, ctx, diags);
             }
         }
-        Expr::FnCall(_, args) | Expr::EnumVariantWithData(_, _, args) => {
+        ExprKind::FnCall(_, args) | ExprKind::EnumVariantWithData(_, _, args) => {
             for a in args {
                 check_ns_expr(a, imported, entity_name, ctx, diags);
             }
         }
-        Expr::If(c, t, e) => {
+        ExprKind::If(c, t, e) => {
             check_ns_expr(c, imported, entity_name, ctx, diags);
             check_ns_expr(t, imported, entity_name, ctx, diags);
             if let Some(el) = e {
                 check_ns_expr(el, imported, entity_name, ctx, diags);
             }
         }
-        Expr::Let(_, val, body) | Expr::For(_, val, body) => {
+        ExprKind::Let(_, val, body) | ExprKind::For(_, val, body) => {
             check_ns_expr(val, imported, entity_name, ctx, diags);
             check_ns_expr(body, imported, entity_name, ctx, diags);
         }
-        Expr::Block(stmts) | Expr::ArrayLit(stmts) | Expr::Tuple(stmts) => {
+        ExprKind::Block(stmts) | ExprKind::ArrayLit(stmts) | ExprKind::Tuple(stmts) => {
             for s in stmts {
                 check_ns_expr(s, imported, entity_name, ctx, diags);
             }
         }
-        Expr::RecordConstruct(_, fields) => {
+        ExprKind::RecordConstruct(_, fields) => {
             for (_, v) in fields {
                 check_ns_expr(v, imported, entity_name, ctx, diags);
             }
         }
-        Expr::RecordUpdate(base, fields) => {
+        ExprKind::RecordUpdate(base, fields) => {
             check_ns_expr(base, imported, entity_name, ctx, diags);
             for (_, v) in fields {
                 check_ns_expr(v, imported, entity_name, ctx, diags);
             }
         }
-        Expr::Match(subject, arms) => {
+        ExprKind::Match(subject, arms) => {
             check_ns_expr(subject, imported, entity_name, ctx, diags);
             for arm in arms {
                 check_ns_expr(&arm.body, imported, entity_name, ctx, diags);
             }
         }
-        Expr::Closure(_, body) => check_ns_expr(body, imported, entity_name, ctx, diags),
-        Expr::Range(s, e) => {
+        ExprKind::Closure(_, body) => check_ns_expr(body, imported, entity_name, ctx, diags),
+        ExprKind::Range(s, e) => {
             check_ns_expr(s, imported, entity_name, ctx, diags);
             check_ns_expr(e, imported, entity_name, ctx, diags);
         }
@@ -814,7 +869,20 @@ fn check_ns_action(
             name,
             args,
         } => {
-            if !ns_always_in_scope(namespace) && !imported.contains(namespace.as_str()) {
+            if namespace == "evm" && !is_upgrade_action(namespace, name) {
+                // `evm::` is never imported (`use evm` is V21): the action
+                // itself does not exist.
+                diags.push(Diagnostic::error(
+                    "V22",
+                    format!(
+                        "`evm::{}` in {}.{} is not an EVM action (the actions are `evm::upgradeTo` and `evm::upgradeToAndCall`; `evm::` needs no import)",
+                        name, entity_name, route_name
+                    ),
+                ));
+            } else if !ns_always_in_scope(namespace)
+                && !is_upgrade_action(namespace, name)
+                && !imported.contains(namespace.as_str())
+            {
                 diags.push(Diagnostic::error(
                     "V22",
                     format!(
@@ -879,6 +947,10 @@ fn check_ns_action(
             if let Some(opts) = send_options {
                 check_ns_expr(opts, imported, entity_name, route_name, diags);
             }
+        }
+        RouteAction::OnRevert { action, throw } => {
+            check_ns_action(action, imported, entity_name, route_name, diags);
+            check_ns_action(throw, imported, entity_name, route_name, diags)
         }
         RouteAction::Rescue { action, .. } => {
             check_ns_action(action, imported, entity_name, route_name, diags)
@@ -987,7 +1059,7 @@ fn check_for_body_action(
         for a in else_actions {
             check_for_body_action(a, entity_name, route_name, diags);
         }
-    } else if let RouteAction::Rescue { action: inner, .. } = action {
+    } else if let RouteAction::Rescue { action: inner, .. } | RouteAction::OnRevert { action: inner, .. } = action {
         check_for_body_action(inner, entity_name, route_name, diags);
     }
 }
@@ -1029,6 +1101,10 @@ fn check_for_body_inner(
             for a in else_actions {
                 check_for_body_inner(a, entity_name, route_name, diags);
             }
+        }
+        RouteAction::OnRevert { action: inner, throw } => {
+            check_for_body_inner(inner, entity_name, route_name, diags);
+            check_for_body_inner(throw, entity_name, route_name, diags);
         }
         RouteAction::Rescue { action: inner, .. } => {
             check_for_body_inner(inner, entity_name, route_name, diags);
@@ -1149,8 +1225,8 @@ fn check_phase_where_var_refs(
     phase_name: &str,
     diags: &mut Vec<Diagnostic>,
 ) {
-    match expr {
-        Expr::Ident(name)
+    match &expr.kind {
+        ExprKind::Ident(name)
             if all_var_names.contains(name.as_str()) && !allowed.contains(name.as_str()) =>
         {
             diags.push(Diagnostic::error(
@@ -1163,7 +1239,7 @@ fn check_phase_where_var_refs(
                 ),
             ));
         }
-        Expr::BinOp(l, _, r) => {
+        ExprKind::BinOp(l, _, r) => {
             check_phase_where_var_refs(
                 l,
                 all_var_names,
@@ -1183,7 +1259,7 @@ fn check_phase_where_var_refs(
                 diags,
             );
         }
-        Expr::UnaryOp(_, e) | Expr::FieldAccess(e, _) | Expr::Cast(e, _) | Expr::Some(e) => {
+        ExprKind::UnaryOp(_, e) | ExprKind::FieldAccess(e, _) | ExprKind::Cast(e, _) | ExprKind::Some(e) => {
             check_phase_where_var_refs(
                 e,
                 all_var_names,
@@ -1194,7 +1270,7 @@ fn check_phase_where_var_refs(
                 diags,
             );
         }
-        Expr::Index(b, i) => {
+        ExprKind::Index(b, i) => {
             check_phase_where_var_refs(
                 b,
                 all_var_names,
@@ -1214,7 +1290,7 @@ fn check_phase_where_var_refs(
                 diags,
             );
         }
-        Expr::MethodCall(b, _, args) => {
+        ExprKind::MethodCall(b, _, args) => {
             check_phase_where_var_refs(
                 b,
                 all_var_names,
@@ -1236,7 +1312,7 @@ fn check_phase_where_var_refs(
                 );
             }
         }
-        Expr::FnCall(_, args) | Expr::MacroRef(_, args) => {
+        ExprKind::FnCall(_, args) | ExprKind::MacroRef(_, args) => {
             for a in args {
                 check_phase_where_var_refs(
                     a,
@@ -1249,7 +1325,7 @@ fn check_phase_where_var_refs(
                 );
             }
         }
-        Expr::If(c, t, e) => {
+        ExprKind::If(c, t, e) => {
             check_phase_where_var_refs(
                 c,
                 all_var_names,
@@ -1291,37 +1367,37 @@ fn check_route_where_no_var_refs(
     route_name: &str,
     diags: &mut Vec<Diagnostic>,
 ) {
-    match expr {
-        Expr::Ident(name) if all_var_names.contains(name.as_str()) => {
+    match &expr.kind {
+        ExprKind::Ident(name) if all_var_names.contains(name.as_str()) => {
             diags.push(Diagnostic::error("V27",
                 format!(
                     "where clauses on {}.{} cannot reference var '{}' (vars are not yet defined when route-level wheres run); \
                      use a per-phase where on a later phase, or a conditional throw inside the var-defining phase.",
                     entity_name, route_name, name)));
         }
-        Expr::BinOp(l, _, r) => {
+        ExprKind::BinOp(l, _, r) => {
             check_route_where_no_var_refs(l, all_var_names, entity_name, route_name, diags);
             check_route_where_no_var_refs(r, all_var_names, entity_name, route_name, diags);
         }
-        Expr::UnaryOp(_, e) | Expr::FieldAccess(e, _) | Expr::Cast(e, _) | Expr::Some(e) => {
+        ExprKind::UnaryOp(_, e) | ExprKind::FieldAccess(e, _) | ExprKind::Cast(e, _) | ExprKind::Some(e) => {
             check_route_where_no_var_refs(e, all_var_names, entity_name, route_name, diags);
         }
-        Expr::Index(b, i) => {
+        ExprKind::Index(b, i) => {
             check_route_where_no_var_refs(b, all_var_names, entity_name, route_name, diags);
             check_route_where_no_var_refs(i, all_var_names, entity_name, route_name, diags);
         }
-        Expr::MethodCall(b, _, args) => {
+        ExprKind::MethodCall(b, _, args) => {
             check_route_where_no_var_refs(b, all_var_names, entity_name, route_name, diags);
             for a in args {
                 check_route_where_no_var_refs(a, all_var_names, entity_name, route_name, diags);
             }
         }
-        Expr::FnCall(_, args) | Expr::MacroRef(_, args) => {
+        ExprKind::FnCall(_, args) | ExprKind::MacroRef(_, args) => {
             for a in args {
                 check_route_where_no_var_refs(a, all_var_names, entity_name, route_name, diags);
             }
         }
-        Expr::If(c, t, e) => {
+        ExprKind::If(c, t, e) => {
             check_route_where_no_var_refs(c, all_var_names, entity_name, route_name, diags);
             check_route_where_no_var_refs(t, all_var_names, entity_name, route_name, diags);
             if let Some(e) = e {
@@ -1395,6 +1471,26 @@ fn collect_var_defs_and_check(
                 );
             }
         }
+        RouteAction::OnRevert { action, throw } => {
+            collect_var_defs_and_check(
+                action,
+                entity,
+                route,
+                route_params,
+                member_names,
+                defined_vars,
+                diags,
+            );
+            collect_var_defs_and_check(
+                throw,
+                entity,
+                route,
+                route_params,
+                member_names,
+                defined_vars,
+                diags,
+            );
+        }
         RouteAction::Rescue { action, .. } => {
             collect_var_defs_and_check(
                 action,
@@ -1440,6 +1536,7 @@ fn collect_var_names_in_action(action: &RouteAction, vars: &mut Vec<String>) {
                 collect_var_names_in_action(a, vars);
             }
         }
+        RouteAction::OnRevert { action, throw } => { collect_var_names_in_action(action, vars); collect_var_names_in_action(throw, vars); }
         RouteAction::Rescue { action, .. } => collect_var_names_in_action(action, vars),
         _ => {}
     }
@@ -1462,8 +1559,8 @@ fn check_var_refs_in_expr(
     member_name: &str,
     diags: &mut Vec<Diagnostic>,
 ) {
-    match expr {
-        Expr::Ident(name)
+    match &expr.kind {
+        ExprKind::Ident(name)
             if all_var_names.contains(name.as_str()) && !allowed.contains(name.as_str()) =>
         {
             diags.push(Diagnostic::error("V26",
@@ -1472,7 +1569,7 @@ fn check_var_refs_in_expr(
                      is not available at this point (defined in same or later phase, or in unphased route)",
                     name, member_name, route_name, entity_name)));
         }
-        Expr::BinOp(l, _, r) => {
+        ExprKind::BinOp(l, _, r) => {
             check_var_refs_in_expr(
                 l,
                 all_var_names,
@@ -1492,7 +1589,7 @@ fn check_var_refs_in_expr(
                 diags,
             );
         }
-        Expr::UnaryOp(_, e) | Expr::FieldAccess(e, _) | Expr::Cast(e, _) | Expr::Some(e) => {
+        ExprKind::UnaryOp(_, e) | ExprKind::FieldAccess(e, _) | ExprKind::Cast(e, _) | ExprKind::Some(e) => {
             check_var_refs_in_expr(
                 e,
                 all_var_names,
@@ -1503,7 +1600,7 @@ fn check_var_refs_in_expr(
                 diags,
             );
         }
-        Expr::Index(b, i) => {
+        ExprKind::Index(b, i) => {
             check_var_refs_in_expr(
                 b,
                 all_var_names,
@@ -1523,7 +1620,7 @@ fn check_var_refs_in_expr(
                 diags,
             );
         }
-        Expr::MethodCall(b, _, args) => {
+        ExprKind::MethodCall(b, _, args) => {
             check_var_refs_in_expr(
                 b,
                 all_var_names,
@@ -1545,7 +1642,7 @@ fn check_var_refs_in_expr(
                 );
             }
         }
-        Expr::FnCall(_, args) | Expr::MacroRef(_, args) => {
+        ExprKind::FnCall(_, args) | ExprKind::MacroRef(_, args) => {
             for a in args {
                 check_var_refs_in_expr(
                     a,
@@ -1558,7 +1655,7 @@ fn check_var_refs_in_expr(
                 );
             }
         }
-        Expr::If(c, t, e) => {
+        ExprKind::If(c, t, e) => {
             check_var_refs_in_expr(
                 c,
                 all_var_names,
@@ -1589,7 +1686,7 @@ fn check_var_refs_in_expr(
                 );
             }
         }
-        Expr::Let(_, val, body) => {
+        ExprKind::Let(_, val, body) => {
             check_var_refs_in_expr(
                 val,
                 all_var_names,
@@ -1609,7 +1706,7 @@ fn check_var_refs_in_expr(
                 diags,
             );
         }
-        Expr::Block(items) => {
+        ExprKind::Block(items) => {
             for item in items {
                 check_var_refs_in_expr(
                     item,
@@ -1622,7 +1719,7 @@ fn check_var_refs_in_expr(
                 );
             }
         }
-        Expr::RecordConstruct(_, fields) | Expr::RecordUpdate(_, fields) => {
+        ExprKind::RecordConstruct(_, fields) | ExprKind::RecordUpdate(_, fields) => {
             for (_, v) in fields {
                 check_var_refs_in_expr(
                     v,
@@ -1656,9 +1753,28 @@ pub fn check_target_compat(
     target: crate::target::Target,
     deterministic: bool,
 ) -> Vec<Diagnostic> {
+    check_target_compat_with(program, target, deterministic, LeanSettings::default())
+}
+
+/// [`check_target_compat`] with the project's Lean settings.
+pub fn check_target_compat_with(
+    program: &Program,
+    target: crate::target::Target,
+    deterministic: bool,
+    lean: LeanSettings,
+) -> Vec<Diagnostic> {
+    if target == crate::target::Target::Evm {
+        // The other rules read zero values and layouts, which such a type
+        // does not have.
+        let diags = entity::check_self_containing_types_solidity(program);
+        if !diags.is_empty() {
+            return diags;
+        }
+    }
     rules::clear_family_cache();
     let mut diags = Vec::new();
-    let ctx = ValidateCtx::with_target(program, target, deterministic);
+    let mut ctx = ValidateCtx::with_target(program, target, deterministic);
+    ctx.lean = lean;
     // Skip Universal — those already ran in `validate()`. Run every other
     // rule whose binding applies to `target` (domain / language / pair /
     // Targeted / NotDomain).
@@ -1734,21 +1850,21 @@ fn check_no_evm_field(
     target_name: &str,
     diags: &mut Vec<Diagnostic>,
 ) {
-    match expr {
+    match &expr.kind {
         // `evm::*(args)` is reserved for EVM-specific state-changing
         // intrinsics (mirrors how `gosh::*` is rejected on EVM via E02).
         // Reject any usage when emitting for a non-EVM target. Both
         // `NamespacedCall { namespace == "evm" }` (turbofish form) and
         // `EnumVariantWithData("evm", ...)` (bare form) parse routes
         // through here.
-        Expr::NamespacedCall {
+        ExprKind::NamespacedCall {
             namespace, name, ..
         } if namespace == "evm" => {
             diags.push(Diagnostic::error("E12", format!(
                 "entity '{}' route '{}': evm::{}(...) is EVM-target-specific and cannot be used when target='{}'",
                 entity_name, route_name, name, target_name)));
         }
-        Expr::EnumVariantWithData(en, name, args) if en == "evm" => {
+        ExprKind::EnumVariantWithData(en, name, args) if en == "evm" => {
             diags.push(Diagnostic::error("E12", format!(
                 "entity '{}' route '{}': evm::{}(...) is EVM-target-specific and cannot be used when target='{}'",
                 entity_name, route_name, name, target_name)));
@@ -1756,69 +1872,69 @@ fn check_no_evm_field(
                 check_no_evm_field(a, entity_name, route_name, target_name, diags);
             }
         }
-        Expr::BinOp(l, _, r) => {
+        ExprKind::BinOp(l, _, r) => {
             check_no_evm_field(l, entity_name, route_name, target_name, diags);
             check_no_evm_field(r, entity_name, route_name, target_name, diags);
         }
-        Expr::UnaryOp(_, e) | Expr::FieldAccess(e, _) | Expr::Some(e) | Expr::Cast(e, _) => {
+        ExprKind::UnaryOp(_, e) | ExprKind::FieldAccess(e, _) | ExprKind::Some(e) | ExprKind::Cast(e, _) => {
             check_no_evm_field(e, entity_name, route_name, target_name, diags);
         }
-        Expr::Index(b, i) => {
+        ExprKind::Index(b, i) => {
             check_no_evm_field(b, entity_name, route_name, target_name, diags);
             check_no_evm_field(i, entity_name, route_name, target_name, diags);
         }
-        Expr::MethodCall(b, _, args) => {
+        ExprKind::MethodCall(b, _, args) => {
             check_no_evm_field(b, entity_name, route_name, target_name, diags);
             for a in args {
                 check_no_evm_field(a, entity_name, route_name, target_name, diags);
             }
         }
-        Expr::FnCall(_, args)
-        | Expr::ArrayLit(args)
-        | Expr::Tuple(args)
-        | Expr::EnumVariantWithData(_, _, args)
-        | Expr::MacroRef(_, args) => {
+        ExprKind::FnCall(_, args)
+        | ExprKind::ArrayLit(args)
+        | ExprKind::Tuple(args)
+        | ExprKind::EnumVariantWithData(_, _, args)
+        | ExprKind::MacroRef(_, args) => {
             for a in args {
                 check_no_evm_field(a, entity_name, route_name, target_name, diags);
             }
         }
-        Expr::NamespacedCall { args, .. } => {
+        ExprKind::NamespacedCall { args, .. } => {
             for a in args {
                 check_no_evm_field(a, entity_name, route_name, target_name, diags);
             }
         }
-        Expr::If(c, t, e) => {
+        ExprKind::If(c, t, e) => {
             check_no_evm_field(c, entity_name, route_name, target_name, diags);
             check_no_evm_field(t, entity_name, route_name, target_name, diags);
             if let Some(e) = e {
                 check_no_evm_field(e, entity_name, route_name, target_name, diags);
             }
         }
-        Expr::Let(_, v, b) => {
+        ExprKind::Let(_, v, b) => {
             check_no_evm_field(v, entity_name, route_name, target_name, diags);
             check_no_evm_field(b, entity_name, route_name, target_name, diags);
         }
-        Expr::Block(items) => {
+        ExprKind::Block(items) => {
             for it in items {
                 check_no_evm_field(it, entity_name, route_name, target_name, diags);
             }
         }
-        Expr::Match(s, arms) => {
+        ExprKind::Match(s, arms) => {
             check_no_evm_field(s, entity_name, route_name, target_name, diags);
             for arm in arms {
                 check_no_evm_field(&arm.body, entity_name, route_name, target_name, diags);
             }
         }
-        Expr::RecordConstruct(_, fields) | Expr::RecordUpdate(_, fields) => {
+        ExprKind::RecordConstruct(_, fields) | ExprKind::RecordUpdate(_, fields) => {
             for (_, v) in fields {
                 check_no_evm_field(v, entity_name, route_name, target_name, diags);
             }
         }
-        Expr::Range(a, b) | Expr::For(_, a, b) => {
+        ExprKind::Range(a, b) | ExprKind::For(_, a, b) => {
             check_no_evm_field(a, entity_name, route_name, target_name, diags);
             check_no_evm_field(b, entity_name, route_name, target_name, diags);
         }
-        Expr::Closure(_, body) => {
+        ExprKind::Closure(_, body) => {
             check_no_evm_field(body, entity_name, route_name, target_name, diags);
         }
         _ => {}
@@ -1884,6 +2000,10 @@ fn check_no_evm_field_in_action(
             for a in constructor_args {
                 check_no_evm_field(a, entity_name, route_name, target_name, diags);
             }
+        }
+        RouteAction::OnRevert { action, throw } => {
+            check_no_evm_field_in_action(action, entity_name, route_name, target_name, diags);
+            check_no_evm_field_in_action(throw, entity_name, route_name, target_name, diags);
         }
         RouteAction::Rescue { action, .. } => {
             check_no_evm_field_in_action(action, entity_name, route_name, target_name, diags);
@@ -1952,10 +2072,9 @@ pub fn check_evm_target_compat(program: &Program) -> Vec<Diagnostic> {
 
 /// Phase EVM-2 K1: deterministic-aware variant. Pass `true` when the
 /// project / backend opts in via `deterministic_addresses: true` so
-/// E16 doesn't reject `Expr::AddressOf` (which lowers to a real
+/// E16 doesn't reject `ExprKind::AddressOf` (which lowers to a real
 /// CREATE2 expression in that mode).
 pub fn check_evm_target_compat_with(program: &Program, deterministic: bool) -> Vec<Diagnostic> {
-    set_program_pure_fn_names(program);
     let mut diags = Vec::new();
 
     // Phase EVM-2 K2 (E18-E21): type-erasure rejection. Walk every
@@ -1986,6 +2105,13 @@ pub fn check_evm_target_compat_with(program: &Program, deterministic: bool) -> V
         for entity in &program.entities {
             entity::check_factory_only_required_on_init(entity, &mut diags);
             entity::check_init_route_msg_sender_under_factory(entity, &mut diags);
+            for route in entity.routes.iter().filter(|r| crate::ast::is_init_route(r)) {
+                if let Err(reason) = crate::analysis::deployment_authority::resolve(program, entity, route) {
+                    diags.push(Diagnostic::error("V75", format!(
+                        "entity '{}' constructor authority: {}", entity.name, reason
+                    )).with_span(route.span));
+                }
+            }
         }
     }
 
@@ -1999,17 +2125,6 @@ pub fn check_evm_target_compat_with(program: &Program, deterministic: bool) -> V
                     format!(
                         "entity '{}' route '{}': from-clause sender verification maps to require(msg.sender == ...) on EVM",
                         entity.name, route.name)));
-            }
-
-            // V40 requires `accept` on `receive`, so it carries meaning there.
-            if route.is_accept && route.name != "receive" {
-                diags.push(Diagnostic::warning(
-                    "E05",
-                    format!(
-                        "entity '{}' route '{}': 'accept' modifier has no EVM equivalent (ignored)",
-                        entity.name, route.name
-                    ),
-                ));
             }
 
             if let Some(tag) = &route.recover_tag {
@@ -2029,6 +2144,9 @@ pub fn check_evm_target_compat_with(program: &Program, deterministic: bool) -> V
                 &route.name,
                 &mut diags,
             );
+            for action in route.body.all_actions() {
+                check_evm_send_options(action, &entity.name, &route.name, &mut diags);
+            }
 
             for wc in &route.where_clauses {
                 check_evm_compat_expr(
@@ -2071,69 +2189,86 @@ pub fn check_evm_target_compat_with(program: &Program, deterministic: bool) -> V
         check_evm_compat_expr(&pf.body, "pure_fn", &pf.name, deterministic, &mut diags);
     }
 
-    for test in &program.tests {
-        for step in &test.body {
-            match step {
-                crate::ast::TestStep::SetRegistry { entity_name, .. } => {
-                    diags.push(Diagnostic::warning(
-                        "E10",
-                        format!(
-                            "test '{}': registry {} block is TVM-specific, skipped on EVM target",
-                            test.name, entity_name
-                        ),
-                    ));
-                }
-                crate::ast::TestStep::ExpectEffects { elements } => {
-                    for elem in elements {
-                        if let crate::ast::TestEffectElement::Effect(
-                            crate::ast::TestEffect::PlatformEffect { name, .. },
-                        ) = elem
-                        {
-                            diags.push(Diagnostic::warning(
-                                "E11",
-                                format!(
-                                    "test '{}': effect '{}' is TVM-specific, skipped on EVM target",
-                                    test.name, name
-                                ),
-                            ));
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    // Same E10/E11 scan over property bodies (the canonical home of
-    // fuzz/property logical steps).
-    for prop in &program.properties {
-        for step in &prop.body {
-            match step {
-                crate::ast::TestStep::SetRegistry { entity_name, .. } => {
-                    diags.push(Diagnostic::warning("E10",
-                        format!(
-                            "property '{}': registry {} block is TVM-specific, skipped on EVM target",
-                            prop.name, entity_name)));
-                }
-                crate::ast::TestStep::ExpectEffects { elements } => {
-                    for elem in elements {
-                        if let crate::ast::TestEffectElement::Effect(
-                            crate::ast::TestEffect::PlatformEffect { name, .. },
-                        ) = elem
-                        {
-                            diags.push(Diagnostic::warning("E11",
-                                format!(
-                                    "property '{}': effect '{}' is TVM-specific, skipped on EVM target",
-                                    prop.name, name)));
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
+    let bodies = program.tests.iter().map(|t| ("test", t.name.as_str(), t.body.as_slice()))
+        .chain(program.properties.iter().map(|p| ("property", p.name.as_str(), p.body.as_slice())))
+        .chain(program.fuzz_tests.iter().map(|f| ("fuzz", f.name.as_str(), f.body.as_slice())));
+    for (kind, name, body) in bodies {
+        check_evm_test_body_compat(program, kind, name, body, &mut diags);
     }
 
     diags
+}
+
+/// E10 / E11 / X02 over one test, property or fuzz body. Foundry and the
+/// Lean call log check `expect effects` exactly, so an effect they cannot
+/// name is refused, not skipped.
+fn check_evm_test_body_compat(
+    program: &Program,
+    kind: &str,
+    name: &str,
+    body: &[crate::ast::TestStep],
+    diags: &mut Vec<Diagnostic>,
+) {
+    use crate::ast::{TestEffect, TestEffectElement, TestStep};
+    for (i, step) in body.iter().enumerate() {
+        match step {
+            TestStep::SetRegistry { entity_name, .. } => {
+                diags.push(Diagnostic::warning(
+                    "E10",
+                    format!("{kind} '{name}': registry {entity_name} block is TVM-specific, skipped on EVM target"),
+                ));
+            }
+            TestStep::ExpectEffects { elements } => {
+                let after_deploy = body[..i].iter().rev()
+                    .find(|s| !matches!(s, TestStep::ExpectState { .. } | TestStep::ExpectPred { .. }
+                        | TestStep::ExpectEffects { .. } | TestStep::ExpectThrow { .. } | TestStep::ExpectReturn { .. }
+                        | TestStep::ExpectReturnTuple { .. } | TestStep::ExpectReturnLens { .. } | TestStep::ExpectEmit { .. }))
+                    .is_some_and(|s| matches!(s, TestStep::DeployPeer { .. }));
+                if after_deploy {
+                    diags.push(Diagnostic::error(
+                        "X02",
+                        format!("{kind} '{name}': `expect effects` after a `deploy` step names no route call; assert the route call that deploys instead"),
+                    ));
+                }
+                for elem in elements {
+                    let TestEffectElement::Effect(effect) = elem else { continue };
+                    match effect {
+                        TestEffect::PlatformEffect { name: effect, .. } => {
+                            diags.push(Diagnostic::error(
+                                "E11",
+                                format!("{kind} '{name}': effect '{effect}' is a TVM platform effect with no EVM counterpart to observe"),
+                            ));
+                        }
+                        TestEffect::Send { message: Some(message), args, dest, .. } => {
+                            if let Err(why) = crate::analysis::send_target::effect_message(program, dest, message, args.len()) {
+                                diags.push(Diagnostic::error("X02", format!("{kind} '{name}': `expect effects`: {why}")));
+                            }
+                        }
+                        TestEffect::Deploy { entity, args, .. } => {
+                            match program.entities.iter().find(|e| &e.name == entity) {
+                                None => diags.push(Diagnostic::error(
+                                    "X02",
+                                    format!("{kind} '{name}': `expect effects`: `deploy {entity}(…)` names no program entity"),
+                                )),
+                                Some(e) => {
+                                    let want = e.members.iter().filter(|m| m.is_identity).count()
+                                        + e.routes.iter().find(|r| crate::ast::is_init_route(r)).map_or(0, |r| r.params.len());
+                                    if args.len() != want {
+                                        diags.push(Diagnostic::error(
+                                            "X02",
+                                            format!("{kind} '{name}': `expect effects`: `deploy {entity}(…)` takes {want} argument(s) (identity values, then constructor arguments), got {}", args.len()),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        TestEffect::Send { .. } => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2213,6 +2348,10 @@ fn check_evm_extern_action(
                 check_evm_extern_action(a, entity, route, known, diags);
             }
         }
+        RouteAction::OnRevert { action, throw } => {
+            check_evm_extern_action(action, entity, route, known, diags);
+            check_evm_extern_action(throw, entity, route, known, diags);
+        }
         RouteAction::Rescue { action, .. } => {
             check_evm_extern_action(action, entity, route, known, diags);
         }
@@ -2264,18 +2403,16 @@ fn check_evm_from_clause_arity(
                     if fc.args.len() != identity_count {
                         diags.push(Diagnostic::error("V33",
                             format!(
-                                "entity '{}' route '{}': `from {}({})` has {} argument(s); deterministic-addresses mode requires exactly {} (one per identity member of '{}').",
+                                "entity '{}' route '{}': `from {}` has {} identity argument(s); deterministic-addresses mode requires exactly {} (one per identity member of '{}').",
                                 entity.name, route.name, fc.entity_name,
-                                if fc.args.is_empty() { "" } else { "..." },
                                 fc.args.len(), identity_count, fc.entity_name,
                             )));
                     }
                 } else if fc.args.len() != 1 {
                     diags.push(Diagnostic::error("V33",
                         format!(
-                            "entity '{}' route '{}': `from {}({})` has {} argument(s); without `deterministic_addresses: true` the EVM lowering only supports a single address argument. Set `deterministic_addresses: true` in project.yaml to use multi-arg from-clauses.",
+                            "entity '{}' route '{}': `from {}` has {} argument(s); without `deterministic_addresses: true` the EVM lowering only supports a single address argument. Set `deterministic_addresses: true` in project.yaml to use multi-arg from-clauses.",
                             entity.name, route.name, fc.entity_name,
-                            if fc.args.is_empty() { "" } else { "..." },
                             fc.args.len(),
                         )));
                 }
@@ -2321,22 +2458,8 @@ fn check_evm_compat_actions(
                     check_evm_compat_expr(a, entity_name, route_name, deterministic, diags);
                 }
             }
-            RouteAction::Let { pattern, value } => {
+            RouteAction::Let { value, .. } => {
                 check_evm_compat_expr(value, entity_name, route_name, deterministic, diags);
-                // Phase EVM-P0-A (closes EVM_GAPS § 1.12): tuple-let
-                // destructure whose RHS shape can't be type-inferred
-                // is rejected with E23 — the codegen would otherwise
-                // emit `(uint256 a, uint256 b) = some_call();` and
-                // silently widen e.g. an `address` head to uint256.
-                if let Pattern::Tuple(_) = pattern {
-                    if !is_inferable_tuple_rhs(value) {
-                        diags.push(Diagnostic::error("E23",
-                            format!(
-                                "entity '{}' route '{}': `let (a, b, ...) = <expr>` destructure on EVM requires the RHS to be a tuple literal, a known pure-fn returning a tuple, or `divmod(...)`. \
-                                 Other shapes silently widen every slot to `uint256`. Bind the call to a single name and project the components separately, e.g. `let r = ...; let a = r.0;`.",
-                                entity_name, route_name)));
-                    }
-                }
             }
             RouteAction::Return { values } => {
                 for v in values {
@@ -2396,33 +2519,88 @@ fn check_evm_compat_actions(
     }
 }
 
-/// Phase EVM-P0-A (closes EVM_GAPS § 1.12): mirror of the codegen
-/// `infer_tuple_elem_types` shape gate — accept only RHS forms whose
-/// per-slot Solidity type the codegen can infer. Other shapes get
-/// rejected by E23 so users explicitly bind-then-project rather than
-/// having every slot silently widen to `uint256`.
-fn is_inferable_tuple_rhs(rhs: &Expr) -> bool {
-    match rhs {
-        Expr::Tuple(_) => true,
-        Expr::FnCall(name, _) => {
-            // `divmod` is a stdlib helper (`(uint256, uint256)` known
-            // statically) and any user-defined pure fn whose return
-            // type we can read from the program registry passes.
-            // The validator runs before codegen state is set up, so
-            // we re-read the program's pure-fn list directly via the
-            // `KNOWN_TUPLE_FNS` thread-local set when populated. Today
-            // we only need divmod + a structural pure-fn lookup: the
-            // pure-fn check is delegated to the compiled-out lookup,
-            // and the rest of the recognised set is just `Tuple` /
-            // `If` / `Block`. Recognising bare `FnCall` shapes
-            // catches over-approximation cases — codegen still falls
-            // back to `uint256` per-slot when the registry is empty,
-            // but the validator already accepted the call shape.
-            name == "divmod" || PROGRAM_PURE_FN_NAMES.with(|c| c.borrow().contains(name))
+/// Send options the Acki Nacki backend reads; none has an EVM or Lean meaning.
+const TVM_SEND_OPTIONS: &[&str] = &["bounce", "flags", "currencies", "stateInit", "code", "body"];
+
+/// E16: every send option is either lowered on EVM / Lean or refused, never
+/// silently dropped. A send takes `value`; a raw transfer (`~> dest with {..}`)
+/// also takes `data` (alias `payload`).
+fn check_evm_send_options(
+    action: &RouteAction,
+    entity_name: &str,
+    route_name: &str,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let (options, raw, what) = match action {
+        RouteAction::Send { message, send_options, .. } => {
+            (send_options, message.is_none(), if message.is_none() { "a transfer" } else { "a send" })
         }
-        Expr::If(_, then, _) => is_inferable_tuple_rhs(then),
-        Expr::Block(items) => items.last().map_or(false, is_inferable_tuple_rhs),
-        _ => false,
+        RouteAction::VarCall { send_options, .. } => (send_options, false, "a `var` call"),
+        RouteAction::Deploy { send_options, .. } => (send_options, false, "a `deploy`"),
+        RouteAction::Conditional { then_actions, else_actions, .. } => {
+            for a in then_actions.iter().chain(else_actions) {
+                check_evm_send_options(a, entity_name, route_name, diags);
+            }
+            return;
+        }
+        RouteAction::For { body, .. } => {
+            for a in body {
+                check_evm_send_options(a, entity_name, route_name, diags);
+            }
+            return;
+        }
+        RouteAction::Rescue { action, .. } | RouteAction::OnRevert { action, .. } => {
+            return check_evm_send_options(action, entity_name, route_name, diags);
+        }
+        _ => return,
+    };
+    let Some(options) = options else { return };
+    let mut error = |message: String| {
+        let d = Diagnostic::error("E16", format!("entity '{entity_name}' route '{route_name}': {message}"));
+        diags.push(match options.id.span() {
+            Some(span) => d.with_span(span),
+            None => d,
+        });
+    };
+    let allowed = if raw {
+        "`value` and `data` (or `payload`; EVM sends it as calldata, Lean does not model it)"
+    } else {
+        "only `value`"
+    };
+    let fields = match &options.kind {
+        ExprKind::RecordConstruct(_, fields) => fields,
+        ExprKind::EmptyCollection => return,
+        _ => {
+            return error(format!(
+                "the options of {what} must be written as `{{ value: … }}` on EVM and Lean"
+            ))
+        }
+    };
+    let mut data_seen = false;
+    let mut seen: HashSet<&str> = HashSet::new();
+    for (name, _) in fields {
+        let ok = name == "value" || (raw && (name == "data" || name == "payload"));
+        if !ok {
+            let reason = if TVM_SEND_OPTIONS.contains(&name.as_str()) {
+                format!("send option `{name}` is TVM-only (Acki Nacki)")
+            } else if name == "data" || name == "payload" {
+                format!("send option `{name}` applies only to a raw transfer `~> dest with {{ … }}`")
+            } else {
+                format!("unknown send option `{name}`")
+            };
+            error(format!("{reason}; on EVM and Lean {what} takes {allowed}"));
+            continue;
+        }
+        let duplicate = if name == "value" {
+            !seen.insert("value")
+        } else {
+            std::mem::replace(&mut data_seen, true)
+        };
+        if duplicate && name == "value" {
+            error("send option `value` is given twice".to_string());
+        } else if duplicate {
+            error("send options `data` and `payload` are the same option; give one".to_string());
+        }
     }
 }
 
@@ -2437,8 +2615,8 @@ fn is_inferable_tuple_rhs(rhs: &Expr) -> bool {
 /// `E07` warning for those.
 fn is_iterator_method_chain(iter: &Expr) -> bool {
     matches!(
-        iter,
-        Expr::MethodCall(_, name, _)
+        &iter.kind,
+        ExprKind::MethodCall(_, name, _)
             if matches!(
                 name.as_str(),
                 "iter" | "into_iter" | "map" | "filter" | "filter_map"
@@ -2454,56 +2632,69 @@ fn is_iterator_method_chain(iter: &Expr) -> bool {
 /// (`filter` / `map` / `iter` / `values` / `enumerate` / `take` stages),
 /// matching `codegen::evm_iter::parse_iter_chain`.
 fn is_evm12_fused_fold_chain(expr: &Expr) -> bool {
-    let Expr::MethodCall(base, name, args) = expr else {
+    let ExprKind::MethodCall(base, name, args) = &expr.kind else {
         return false;
     };
-    if name != "fold" || args.len() != 2 || !matches!(&args[1], Expr::Closure(p, _) if p.len() == 2)
+    if name != "fold" || args.len() != 2 || !matches!(&args[1].kind, ExprKind::Closure(p, _) if p.len() == 2)
     {
         return false;
     }
-    let mut cursor = base.as_ref();
+    fused_chain_stages(base)
+}
+
+/// `<chain>.collect()` over the same fused stages as a fold: the checked
+/// printer lowers it to a loop that fills a memory array.
+fn is_evm12_fused_collect_chain(expr: &Expr) -> bool {
+    matches!(&expr.kind, ExprKind::MethodCall(base, name, args)
+        if name == "collect" && args.is_empty() && fused_chain_stages(base))
+}
+
+/// Whether `base` is a chain of fused stages (`iter` / `values` /
+/// `enumerate` / `filter` / `map` / `take`), at least one, or a range.
+fn fused_chain_stages(base: &Expr) -> bool {
+    let mut cursor = base;
     let mut stages = 0usize;
     loop {
-        match cursor {
-            Expr::MethodCall(b, m, a) if m == "iter" && a.is_empty() => {
+        match &cursor.kind {
+            ExprKind::MethodCall(b, m, a) if m == "iter" && a.is_empty() => {
                 stages += 1;
                 cursor = b.as_ref();
             }
-            Expr::MethodCall(b, m, a) if m == "values" && a.is_empty() => {
+            ExprKind::MethodCall(b, m, a) if m == "values" && a.is_empty() => {
                 stages += 1;
                 cursor = b.as_ref();
             }
-            Expr::MethodCall(b, m, a) if m == "enumerate" && a.is_empty() => {
+            ExprKind::MethodCall(b, m, a) if m == "enumerate" && a.is_empty() => {
                 stages += 1;
                 cursor = b.as_ref();
             }
-            Expr::MethodCall(b, m, a)
+            ExprKind::MethodCall(b, m, a)
                 if m == "filter"
                     && a.len() == 1
-                    && matches!(&a[0], Expr::Closure(p, _) if p.len() == 1) =>
+                    && matches!(&a[0].kind, ExprKind::Closure(p, _) if p.len() == 1) =>
             {
                 stages += 1;
                 cursor = b.as_ref();
             }
-            Expr::MethodCall(b, m, a)
+            ExprKind::MethodCall(b, m, a)
                 if m == "map"
                     && a.len() == 1
-                    && matches!(&a[0], Expr::Closure(p, _) if p.len() == 1) =>
+                    && matches!(&a[0].kind, ExprKind::Closure(p, _) if p.len() == 1) =>
             {
                 stages += 1;
                 cursor = b.as_ref();
             }
-            Expr::MethodCall(b, m, a) if m == "take" && a.len() == 1 => {
+            ExprKind::MethodCall(b, m, a) if m == "take" && a.len() == 1 => {
                 stages += 1;
                 cursor = b.as_ref();
             }
-            Expr::MethodCall(_, m, _) if is_unsupported_iter_combinator(m) => {
+            ExprKind::MethodCall(_, m, _) if is_unsupported_iter_combinator(m) => {
                 return false;
             }
             _ => break,
         }
     }
-    stages > 0
+    stages > 0 || matches!(cursor.kind, ExprKind::Range(..))
 }
 
 fn is_unsupported_iter_combinator(name: &str) -> bool {
@@ -2539,25 +2730,30 @@ fn check_evm12_fused_chain_leaves(
     deterministic: bool,
     diags: &mut Vec<Diagnostic>,
 ) {
-    match expr {
-        Expr::MethodCall(b, m, args)
+    match &expr.kind {
+        ExprKind::MethodCall(b, m, args)
             if matches!(m.as_str(), "iter" | "values" | "enumerate") && args.is_empty() =>
         {
             check_evm12_fused_chain_leaves(b, entity_name, route_name, deterministic, diags);
         }
-        Expr::MethodCall(b, m, args)
+        ExprKind::MethodCall(b, m, args)
             if (m == "filter" || m == "map")
                 && args.len() == 1
-                && matches!(&args[0], Expr::Closure(p, _) if p.len() == 1) =>
+                && matches!(&args[0].kind, ExprKind::Closure(p, _) if p.len() == 1) =>
         {
             check_evm12_fused_chain_leaves(b, entity_name, route_name, deterministic, diags);
-            if let Expr::Closure(_, body) = &args[0] {
+            if let ExprKind::Closure(_, body) = &args[0].kind {
                 check_evm_compat_expr(body, entity_name, route_name, deterministic, diags);
             }
         }
-        Expr::MethodCall(b, m, args) if m == "take" && args.len() == 1 => {
+        ExprKind::MethodCall(b, m, args) if m == "take" && args.len() == 1 => {
             check_evm12_fused_chain_leaves(b, entity_name, route_name, deterministic, diags);
             check_evm_compat_expr(&args[0], entity_name, route_name, deterministic, diags);
+        }
+        // A range is the chain's source: only its endpoints are expressions.
+        ExprKind::Range(lo, hi) => {
+            check_evm_compat_expr(lo, entity_name, route_name, deterministic, diags);
+            check_evm_compat_expr(hi, entity_name, route_name, deterministic, diags);
         }
         _ => check_evm_compat_expr(expr, entity_name, route_name, deterministic, diags),
     }
@@ -2570,32 +2766,32 @@ fn check_evm_compat_expr(
     deterministic: bool,
     diags: &mut Vec<Diagnostic>,
 ) {
-    match expr {
-        Expr::MsgField(f) if f == "pubkey" => {
+    match &expr.kind {
+        ExprKind::MsgField(f) if f == "pubkey" => {
             diags.push(Diagnostic::error("E03",
                 format!(
                     "entity '{}' route '{}': msg::pubkey is TVM-specific (no EVM equivalent — addresses are derived from secp256k1 keys but the pubkey itself is not exposed). Remove the reference or guard it behind a target check.",
                     entity_name, route_name)));
         }
-        Expr::MsgField(f) if f == "currencies" => {
+        ExprKind::MsgField(f) if f == "currencies" => {
             diags.push(Diagnostic::error("E04",
                 format!(
                     "entity '{}' route '{}': msg::currencies is TVM-specific (ECC-7 currency map). EVM has no analogue; use msg::value for the native asset.",
                     entity_name, route_name)));
         }
-        Expr::MsgField(f) if f == "body" => {
+        ExprKind::MsgField(f) if f == "body" => {
             diags.push(Diagnostic::error("E13",
                 format!(
                     "entity '{}' route '{}': msg::body is TVM-specific (raw inbound cell). On EVM there is no equivalent — calldata is already decoded into typed parameters by the dispatcher.",
                     entity_name, route_name)));
         }
-        Expr::SysField(f) if f == "pubkey" || f == "seqno" => {
+        ExprKind::SysField(f) if f == "pubkey" || f == "seqno" => {
             diags.push(Diagnostic::error("E14",
                 format!(
                     "entity '{}' route '{}': sys::{} is TVM-specific (contract keypair / external-message seqno). EVM contracts have no keypair and no replay-protection seqno.",
                     entity_name, route_name, f)));
         }
-        Expr::SysField(f)
+        ExprKind::SysField(f)
             if !matches!(
                 f.as_str(),
                 "now"
@@ -2620,14 +2816,14 @@ fn check_evm_compat_expr(
         // `for x in iter { body }` where the iterator is a `Range` or a
         // `Vec<T>` — that case is handled below and recurses into the
         // body without warning.
-        Expr::Closure(_, body) => {
+        ExprKind::Closure(_, body) => {
             diags.push(Diagnostic::error("E07",
                 format!(
                     "entity '{}' route '{}': closure-as-value not lowerable to Solidity (use `for x in iter {{ ... }}` directly, or keep the algorithm in a TVM-only pure fn)",
                     entity_name, route_name)));
             check_evm_compat_expr(body, entity_name, route_name, deterministic, diags);
         }
-        Expr::For(_, iter, body) => {
+        ExprKind::For(_, iter, body) => {
             // Lowerable shapes: `for x in start..end` (Range) or
             // `for x in <vec-typed expression>`. Iterator-method chains
             // like `xs.iter().filter(...).map(...)` cannot be lowered
@@ -2642,8 +2838,8 @@ fn check_evm_compat_expr(
             // Walk into the iterator's sub-expressions, but skip the
             // `Range` wrapper itself — `start..end` is a valid `for`
             // iterator on EVM, only its endpoints need scanning.
-            match iter.as_ref() {
-                Expr::Range(lo, hi) => {
+            match &iter.as_ref().kind {
+                ExprKind::Range(lo, hi) => {
                     check_evm_compat_expr(lo, entity_name, route_name, deterministic, diags);
                     check_evm_compat_expr(hi, entity_name, route_name, deterministic, diags);
                 }
@@ -2654,7 +2850,7 @@ fn check_evm_compat_expr(
         // A bare `Range` outside a `for` (e.g. as a function argument or
         // let-binding) has no Solidity analogue; only the `for x in s..e`
         // form is supported.
-        Expr::Range(lo, hi) => {
+        ExprKind::Range(lo, hi) => {
             diags.push(Diagnostic::error("E07",
                 format!(
                     "entity '{}' route '{}': bare `start..end` range is only lowerable as a `for` iterator on EVM",
@@ -2662,7 +2858,7 @@ fn check_evm_compat_expr(
             check_evm_compat_expr(lo, entity_name, route_name, deterministic, diags);
             check_evm_compat_expr(hi, entity_name, route_name, deterministic, diags);
         }
-        Expr::EnumVariantWithData(en, v, args) => {
+        ExprKind::EnumVariantWithData(en, v, args) => {
             // The grammar collapses `<ns>::<name>(args)` into
             // `EnumVariantWithData` regardless of whether `<ns>` is a
             // user-defined enum or a reserved namespace (`gosh::`,
@@ -2698,7 +2894,7 @@ fn check_evm_compat_expr(
                 check_evm_compat_expr(a, entity_name, route_name, deterministic, diags);
             }
         }
-        Expr::NamespacedCall {
+        ExprKind::NamespacedCall {
             namespace, name, args, ..
         } if namespace == "evm"
             && !crate::codegen::solidity::core::expr::evm_ns_call_supported(name, args.len()) =>
@@ -2708,7 +2904,7 @@ fn check_evm_compat_expr(
                 check_evm_compat_expr(a, entity_name, route_name, deterministic, diags);
             }
         }
-        Expr::MsgField(f)
+        ExprKind::MsgField(f)
             if crate::codegen::solidity::core::expr::sol_msg_field(f).is_none()
                 && !matches!(f.as_str(), "pubkey" | "currencies" | "body") =>
         {
@@ -2720,7 +2916,7 @@ fn check_evm_compat_expr(
                 ),
             ));
         }
-        Expr::SysField(f)
+        ExprKind::SysField(f)
             if crate::codegen::solidity::core::expr::sol_sys_field(f).is_none()
                 && !matches!(f.as_str(), "pubkey" | "seqno") =>
         {
@@ -2732,7 +2928,7 @@ fn check_evm_compat_expr(
                 ),
             ));
         }
-        Expr::NamespacedCall {
+        ExprKind::NamespacedCall {
             namespace, name, ..
         } if namespace == "gosh" => {
             // Phase EVM-2 K1: `gosh::*` in expression position lowers
@@ -2742,31 +2938,31 @@ fn check_evm_compat_expr(
                     "entity '{}' route '{}': `gosh::{}(...)` has no EVM equivalent in expression position. Move the call to action position (e.g. as a top-level effect) or guard it behind a target check.",
                     entity_name, route_name, name)));
         }
-        Expr::BinOp(l, _, r) => {
+        ExprKind::BinOp(l, _, r) => {
             check_evm_compat_expr(l, entity_name, route_name, deterministic, diags);
             check_evm_compat_expr(r, entity_name, route_name, deterministic, diags);
         }
-        Expr::UnaryOp(_, e) => {
+        ExprKind::UnaryOp(_, e) => {
             check_evm_compat_expr(e, entity_name, route_name, deterministic, diags)
         }
-        Expr::FieldAccess(b, _) => {
+        ExprKind::FieldAccess(b, _) => {
             check_evm_compat_expr(b, entity_name, route_name, deterministic, diags)
         }
-        Expr::Index(b, i) => {
+        ExprKind::Index(b, i) => {
             check_evm_compat_expr(b, entity_name, route_name, deterministic, diags);
             check_evm_compat_expr(i, entity_name, route_name, deterministic, diags);
         }
         // `<iter>.fold(init, |acc, x| body)` lowers to an imperative
         // for-loop with an accumulator on EVM (see
         // `cambrian-transpiler/src/codegen/evm.rs::gen_fold_loop`). The
-        // supported iterator shapes mirror `Expr::For`: a `Range`
+        // supported iterator shapes mirror `ExprKind::For`: a `Range`
         // (`start..end`) or a `Vec<T>`-typed expression. Iterator-method
         // chain prefixes that EVM-12 fuses (`xs.filter(...).map(...).fold(...)`)
         // are also lowerable — only unsupported combinators keep E07.
-        Expr::MethodCall(b, name, args)
+        ExprKind::MethodCall(b, name, args)
             if name == "fold"
                 && args.len() == 2
-                && matches!(&args[1], Expr::Closure(p, _) if p.len() == 2) =>
+                && matches!(&args[1].kind, ExprKind::Closure(p, _) if p.len() == 2) =>
         {
             if is_iterator_method_chain(b) && !is_evm12_fused_fold_chain(expr) {
                 diags.push(Diagnostic::warning("E07",
@@ -2778,8 +2974,8 @@ fn check_evm_compat_expr(
             // immediate `Range` wrapper of `b` (only its endpoints need
             // scanning) and skip the closure-as-value warning since the
             // surrounding `.fold` shape is the supported lowering site.
-            match b.as_ref() {
-                Expr::Range(lo, hi) => {
+            match &b.as_ref().kind {
+                ExprKind::Range(lo, hi) => {
                     check_evm_compat_expr(lo, entity_name, route_name, deterministic, diags);
                     check_evm_compat_expr(hi, entity_name, route_name, deterministic, diags);
                 }
@@ -2797,11 +2993,14 @@ fn check_evm_compat_expr(
                 _ => check_evm_compat_expr(b, entity_name, route_name, deterministic, diags),
             }
             check_evm_compat_expr(&args[0], entity_name, route_name, deterministic, diags);
-            if let Expr::Closure(_, body) = &args[1] {
+            if let ExprKind::Closure(_, body) = &args[1].kind {
                 check_evm_compat_expr(body, entity_name, route_name, deterministic, diags);
             }
         }
-        Expr::MethodCall(b, method, args) => {
+        ExprKind::MethodCall(b, _, _) if is_evm12_fused_collect_chain(expr) => {
+            check_evm12_fused_chain_leaves(b, entity_name, route_name, deterministic, diags);
+        }
+        ExprKind::MethodCall(b, method, args) => {
             if let Some(hint) = evm_unlowered_method_hint(method) {
                 diags.push(Diagnostic::error(
                     "E28",
@@ -2816,47 +3015,47 @@ fn check_evm_compat_expr(
                 check_evm_compat_expr(a, entity_name, route_name, deterministic, diags);
             }
         }
-        Expr::FnCall(_, args) | Expr::MacroRef(_, args) => {
+        ExprKind::FnCall(_, args) | ExprKind::MacroRef(_, args) => {
             for a in args {
                 check_evm_compat_expr(a, entity_name, route_name, deterministic, diags);
             }
         }
-        Expr::If(c, t, e) => {
+        ExprKind::If(c, t, e) => {
             check_evm_compat_expr(c, entity_name, route_name, deterministic, diags);
             check_evm_compat_expr(t, entity_name, route_name, deterministic, diags);
             if let Some(e) = e {
                 check_evm_compat_expr(e, entity_name, route_name, deterministic, diags);
             }
         }
-        Expr::Let(_, val, body) => {
+        ExprKind::Let(_, val, body) => {
             check_evm_compat_expr(val, entity_name, route_name, deterministic, diags);
             check_evm_compat_expr(body, entity_name, route_name, deterministic, diags);
         }
-        Expr::Block(items) => {
+        ExprKind::Block(items) => {
             for item in items {
                 check_evm_compat_expr(item, entity_name, route_name, deterministic, diags);
             }
         }
-        Expr::RecordConstruct(_, fields) => {
+        ExprKind::RecordConstruct(_, fields) => {
             for (_, v) in fields {
                 check_evm_compat_expr(v, entity_name, route_name, deterministic, diags);
             }
         }
-        Expr::RecordUpdate(b, fields) => {
+        ExprKind::RecordUpdate(b, fields) => {
             check_evm_compat_expr(b, entity_name, route_name, deterministic, diags);
             for (_, v) in fields {
                 check_evm_compat_expr(v, entity_name, route_name, deterministic, diags);
             }
         }
-        Expr::Tuple(items) | Expr::ArrayLit(items) => {
+        ExprKind::Tuple(items) | ExprKind::ArrayLit(items) => {
             for item in items {
                 check_evm_compat_expr(item, entity_name, route_name, deterministic, diags);
             }
         }
-        Expr::Cast(e, _) | Expr::Some(e) => {
+        ExprKind::Cast(e, _) | ExprKind::Some(e) => {
             check_evm_compat_expr(e, entity_name, route_name, deterministic, diags);
         }
-        Expr::Match(s, arms) => {
+        ExprKind::Match(s, arms) => {
             check_evm_compat_expr(s, entity_name, route_name, deterministic, diags);
             for arm in arms {
                 check_evm_compat_expr(&arm.body, entity_name, route_name, deterministic, diags);
@@ -2869,7 +3068,7 @@ fn check_evm_compat_expr(
         // entirely; for now we reject them at the validator boundary
         // so a `--target evm` build fails fast with a focused error
         // instead of producing arithmetic on `0`.
-        Expr::Encode { value, .. } => {
+        ExprKind::Encode { value, .. } => {
             diags.push(Diagnostic::error(
                 "E16",
                 format!(
@@ -2879,7 +3078,7 @@ fn check_evm_compat_expr(
             ));
             check_evm_compat_expr(value, entity_name, route_name, deterministic, diags);
         }
-        Expr::AddressOf {
+        ExprKind::AddressOf {
             entity_name: ent,
             args,
             with_params,
@@ -2900,7 +3099,7 @@ fn check_evm_compat_expr(
                 check_evm_compat_expr(v, entity_name, route_name, deterministic, diags);
             }
         }
-        Expr::NamespacedCall {
+        ExprKind::NamespacedCall {
             namespace,
             name,
             args,
@@ -2916,7 +3115,7 @@ fn check_evm_compat_expr(
                 check_evm_compat_expr(a, entity_name, route_name, deterministic, diags);
             }
         }
-        Expr::NamespacedCall {
+        ExprKind::NamespacedCall {
             namespace,
             name,
             args,
@@ -2964,7 +3163,7 @@ fn push_e16_unknown_evm(
     diags.push(Diagnostic::error(
         "E16",
         format!(
-            "entity '{}' route '{}': `evm::{}` with {} argument(s) is not an EVM intrinsic (supported: ecrecover, keccak256, keccak256Packed, sha256, ripemd160, balance, blockhash)",
+            "entity '{}' route '{}': `evm::{}` with {} argument(s) is not an EVM intrinsic (supported: ecrecover, keccak256, keccak256Packed, sha256, ripemd160, balance, blockhash, codeSize, encodeCall)",
             entity_name, route_name, name, arity
         ),
     ));
@@ -2973,47 +3172,21 @@ fn push_e16_unknown_evm(
 // ---------------------------------------------------------------------------
 // Phase EVM-2 K1 (E17) / Phase M PM-006 (L15): HashMap member-transform shape
 //
-// Solidity `gen_mapping_transform_split` recognises a fixed set of shapes for
-// HashMap members: `m.insert/update/remove(...)`, nested versions,
-// `if cond { .. } else { .. }`, `block { .. }`, the bare member
-// identifier (identity), `EmptyCollection`, and `HashMap::new()`.
-// Anything else falls through to a `// mapping <m> transform: no-op`
-// comment — silent miscompile. E17 lifts that to a hard error on the
-// Solidity core. Lean lowers the same recognised shapes via
-// `lean/core/hashmap.rs`; ill-shaped bodies become ill-typed member defs
-// (or silently wrong maps), so L15 mirrors E17 on `Language(Lean)`.
+// A HashMap member transform is accepted iff `ir::place::lower_map_transform`
+// lowers it; both printers consume the same ops. E17 (Solidity) and L15 (Lean)
+// report its errors, including an empty map outside the constructor: a
+// Solidity mapping cannot be cleared, so `{}.insert(k, v)` would keep the old
+// entries. Solidity additionally cannot copy or replace a nested mapping.
 // ---------------------------------------------------------------------------
 
-pub(crate) fn is_recognised_hashmap_transform(body: &Expr, member_name: &str) -> bool {
-    match body {
-        // Insert/update/remove on the member (or any nested member-like
-        // base — gen_mapping_transform_split tolerates a let-substituted
-        // alias too).
-        Expr::MethodCall(_, m, _) if m == "insert" || m == "update" || m == "remove" => true,
-        Expr::If(_, then_b, else_b) => {
-            is_recognised_hashmap_transform(then_b, member_name)
-                && else_b
-                    .as_ref()
-                    .map_or(true, |e| is_recognised_hashmap_transform(e, member_name))
-        }
-        Expr::Block(items) => items
-            .iter()
-            .all(|i| is_recognised_hashmap_transform(i, member_name)),
-        Expr::Ident(name) if name == member_name => true,
-        Expr::EmptyCollection => true,
-        Expr::EnumVariantWithData(en, var, _) if en == "HashMap" && var == "new" => true,
-        // `let x = ...; <body>` — codegen substitutes inside the body,
-        // so the body's shape is what matters.
-        Expr::Let(_, _, body) => is_recognised_hashmap_transform(body, member_name),
-        _ => false,
-    }
-}
+use crate::ir::place::{ShapeError, StorageOp};
 
 fn check_hashmap_member_transforms(
     entity: &Entity,
     code: &'static str,
     backend: &str,
     consequence: &str,
+    solidity: bool,
     diags: &mut Vec<Diagnostic>,
 ) {
     for member in &entity.members {
@@ -3021,21 +3194,81 @@ fn check_hashmap_member_transforms(
             continue;
         }
         for t in &member.transforms {
-            if !is_recognised_hashmap_transform(&t.body, &member.name) {
-                diags.push(Diagnostic::error(
+            let in_constructor = entity
+                .routes
+                .iter()
+                .any(|r| r.name == t.route_name && crate::ast::is_init_route(r));
+            match crate::ir::place::lower_map_transform_in(&member.name, &entity.members, &t.params, &t.body, in_constructor) {
+                Ok(ops) => {
+                    let (mut replaces, mut destructures) = (false, false);
+                    for op in &ops {
+                        op.walk(&mut |op| {
+                            replaces |= op.replaces_nested_map(&member.ty);
+                            destructures |= matches!(
+                                op,
+                                StorageOp::Let(p, ..) if !matches!(p, Pattern::Ident(_) | Pattern::Wildcard)
+                            );
+                        });
+                    }
+                    if solidity && destructures {
+                        diags.push(
+                            Diagnostic::error(
+                                code,
+                                format!(
+                                    "entity '{}' member '{}' transform `in {}(..)`: a `let` in a map transform must bind a single name (or `_`) on the {} backend; destructure outside the transform or bind each part separately.",
+                                    entity.name, member.name, t.route_name, backend,
+                                ),
+                            )
+                            .with_span(t.span),
+                        );
+                    }
+                    if solidity && replaces {
+                        diags.push(
+                            Diagnostic::error(
+                                code,
+                                format!(
+                                    "entity '{}' member '{}' transform `in {}(..)`: a nested mapping cannot be copied or replaced on the {} backend. Update its entries through its own value, `{}.update(k, {}[k].update(j, v))`.",
+                                    entity.name, member.name, t.route_name, backend, member.name, member.name,
+                                ),
+                            )
+                            .with_span(t.span),
+                        );
+                    }
+                }
+                Err(ShapeError::Unrecognised) => diags.push(Diagnostic::error(
                     code,
                     format!(
                         "entity '{}' member '{}' transform `in {}(..)`: HashMap member transform body shape is not recognised by the {} backend ({}). Use `m.insert(k, v)` / `m.update(k, v)` / `m.remove(k)` (optionally wrapped in `if`, `block`, or `let`) instead.",
                         entity.name, member.name, t.route_name, backend, consequence,
                     ),
-                ));
+                )),
+                Err(ShapeError::DiscardedOperation) => diags.push(
+                    Diagnostic::error(
+                        code,
+                        format!(
+                            "entity '{}' member '{}' transform `in {}(..)`: a map operation before the last expression of a block is discarded (a block's value is its last expression). Chain the operations instead: `{}.insert(a, x).remove(b)`.",
+                            entity.name, member.name, t.route_name, member.name,
+                        ),
+                    )
+                    .with_span(t.span),
+                ),
+                Err(ShapeError::ResetOutsideConstructor) => diags.push(
+                    Diagnostic::error(
+                        code,
+                        format!(
+                            "entity '{}' member '{}' transform `in {}(..)`: a HashMap member cannot be reset outside the constructor; an empty map (`{{}}` or `HashMap::new()`) is only valid in the constructor's transform. Update entries with `{}.insert(k, v)` / `.update(k, v)` / `.remove(k)` instead.",
+                            entity.name, member.name, t.route_name, member.name,
+                        ),
+                    )
+                    .with_span(t.span),
+                ),
             }
         }
     }
 }
 
 fn check_evm_compat_member_transforms(entity: &Entity, diags: &mut Vec<Diagnostic>) {
-    check_hashmap_member_transforms(entity, "E17", "EVM", "would emit a no-op", diags);
+    check_hashmap_member_transforms(entity, "E17", "EVM", "would emit a no-op", true, diags);
 }
 
 fn check_lean_hashmap_member_transforms(entity: &Entity, diags: &mut Vec<Diagnostic>) {
@@ -3044,6 +3277,7 @@ fn check_lean_hashmap_member_transforms(entity: &Entity, diags: &mut Vec<Diagnos
         "L15",
         "Lean",
         "would lower to an ill-typed or silently wrong member def",
+        false,
         diags,
     );
 }
@@ -3060,7 +3294,7 @@ fn check_lean_hashmap_member_transforms(entity: &Entity, diags: &mut Vec<Diagnos
 
 const PRIMITIVE_SOL_TYPE_NAMES: &[&str] = &[
     // Cambrian unsigned / signed integer aliases.
-    "u8", "u16", "u32", "u64", "u128", "U256", "usize", "i8", "i16", "i32", "i64", "i128",
+    "u8", "u16", "u32", "u64", "u128", "U256", "usize", "i8", "i16", "i32", "i64", "i128", "i256",
     // Solidity-native names users sometimes write directly.
     "uint8", "uint16", "uint32", "uint64", "uint128", "uint256", "int8", "int16", "int32", "int64",
     "int128", "int256", "bytes32",
@@ -3187,10 +3421,46 @@ fn check_evm_compat_type_pos(
                         site, name,
                     ),
                 ));
+            } else if let Some((target, e)) = entity.and_then(|e| shadowed_alias_target(name, program, e).map(|t| (t, e))) {
+                diags.push(Diagnostic::error(
+                    "E20",
+                    format!(
+                        "{}: the program alias `{}` names the program's `{}`, which entity `{}` shadows with its own `{}`; the EVM output cannot tell the two apart. Rename one of them.",
+                        site, name, target, e.name, target,
+                    ),
+                ));
             }
         }
         Type::TypedAddress(_) => {}
     }
+}
+
+/// `name` is a program alias (not shadowed by one of `entity`'s) whose
+/// target names a program record or enum that `entity` redeclares.
+fn shadowed_alias_target(name: &str, program: &Program, entity: &Entity) -> Option<String> {
+    if entity.type_aliases.iter().any(|a| a.name == name) || !program.type_aliases.iter().any(|a| a.name == name) {
+        return None;
+    }
+    fn names(ty: &Type, program: &Program, depth: usize, out: &mut Vec<String>) {
+        if depth > 64 {
+            return;
+        }
+        match ty {
+            Type::Simple(n) => match program.type_aliases.iter().find(|a| a.name == *n) {
+                Some(a) => names(&a.ty, program, depth + 1, out),
+                None => out.push(n.clone()),
+            },
+            Type::Generic(_, ps) | Type::Tuple(ps) => ps.iter().for_each(|p| names(p, program, depth + 1, out)),
+            Type::TypedAddress(_) => {}
+        }
+    }
+    let mut found = Vec::new();
+    names(&Type::Simple(name.to_owned()), program, 0, &mut found);
+    found.into_iter().find(|n| {
+        let program_decl = program.records.iter().any(|r| r.name == *n) || program.enums.iter().any(|e| e.name == *n);
+        let entity_decl = entity.records.iter().any(|r| r.name == *n) || entity.enums.iter().any(|e| e.name == *n);
+        program_decl && entity_decl
+    })
 }
 
 fn resolve_alias_for_validate(ty: &Type, program: &Program, entity: Option<&Entity>) -> Type {
@@ -3220,20 +3490,23 @@ fn check_evm_compat_cast_target(
             "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "U256" | "uint8" | "uint16"
             | "uint32" | "uint64" | "uint128" | "uint256" => "uint256",
             "i8" | "i16" | "i32" | "i64" | "i128" | "int8" | "int16" | "int32" | "int64"
-            | "int128" | "int256" => "int256",
+            | "int128" | "int256" | "i256" => "int256",
             "bool" => "bool",
             "address" => "address",
             "pubkey" | "bytes32" => "bytes32",
             "bytes4" => "bytes4",
             _ => "_other_",
         },
+        // C37: `x as Address<I>`; the checker decides whether the entity of
+        // `x` provides `I`'s routes (Y03 otherwise).
+        Type::TypedAddress(_) => "address",
         _ => "_other_",
     };
     if !ALLOWED_CAST_SOL_TYPES.contains(&lowered) {
         diags.push(Diagnostic::error(
             "E21",
             format!(
-                "{}: `as {}` cast is not supported on EVM (silent identity drop). Cast targets must be one of: u8/u16/u32/u64/u128/U256, i8/i16/i32/i64/i128, bool, address, pubkey.",
+                "{}: `as {}` cast is not supported on EVM (silent identity drop). Cast targets must be one of: u8/u16/u32/u64/u128/U256, i8/i16/i32/i64/i128/i256, bool, address, pubkey.",
                 site,
                 pretty_type(ty),
             ),
@@ -3267,33 +3540,33 @@ fn check_evm_compat_expr_types(
     entity: Option<&Entity>,
     diags: &mut Vec<Diagnostic>,
 ) {
-    match expr {
-        Expr::Cast(inner, ty) => {
+    match &expr.kind {
+        ExprKind::Cast(inner, ty) => {
             check_evm_compat_cast_target(ty, site, program, entity, diags);
             check_evm_compat_expr_types(inner, site, program, entity, diags);
         }
-        Expr::BinOp(l, _, r) => {
+        ExprKind::BinOp(l, _, r) => {
             check_evm_compat_expr_types(l, site, program, entity, diags);
             check_evm_compat_expr_types(r, site, program, entity, diags);
         }
-        Expr::UnaryOp(_, e) => check_evm_compat_expr_types(e, site, program, entity, diags),
-        Expr::FieldAccess(b, _) => check_evm_compat_expr_types(b, site, program, entity, diags),
-        Expr::Index(b, k) => {
+        ExprKind::UnaryOp(_, e) => check_evm_compat_expr_types(e, site, program, entity, diags),
+        ExprKind::FieldAccess(b, _) => check_evm_compat_expr_types(b, site, program, entity, diags),
+        ExprKind::Index(b, k) => {
             check_evm_compat_expr_types(b, site, program, entity, diags);
             check_evm_compat_expr_types(k, site, program, entity, diags);
         }
-        Expr::MethodCall(b, _, args) => {
+        ExprKind::MethodCall(b, _, args) => {
             check_evm_compat_expr_types(b, site, program, entity, diags);
             for a in args {
                 check_evm_compat_expr_types(a, site, program, entity, diags);
             }
         }
-        Expr::FnCall(_, args) | Expr::MacroRef(_, args) => {
+        ExprKind::FnCall(_, args) | ExprKind::MacroRef(_, args) => {
             for a in args {
                 check_evm_compat_expr_types(a, site, program, entity, diags);
             }
         }
-        Expr::NamespacedCall {
+        ExprKind::NamespacedCall {
             args, type_params, ..
         } => {
             for a in args {
@@ -3303,56 +3576,56 @@ fn check_evm_compat_expr_types(
                 check_evm_compat_type(t, site, program, entity, diags);
             }
         }
-        Expr::EnumVariantWithData(_, _, args) => {
+        ExprKind::EnumVariantWithData(_, _, args) => {
             for a in args {
                 check_evm_compat_expr_types(a, site, program, entity, diags);
             }
         }
-        Expr::If(c, t, e) => {
+        ExprKind::If(c, t, e) => {
             check_evm_compat_expr_types(c, site, program, entity, diags);
             check_evm_compat_expr_types(t, site, program, entity, diags);
             if let Some(e) = e {
                 check_evm_compat_expr_types(e, site, program, entity, diags);
             }
         }
-        Expr::Let(_, v, b) => {
+        ExprKind::Let(_, v, b) => {
             check_evm_compat_expr_types(v, site, program, entity, diags);
             check_evm_compat_expr_types(b, site, program, entity, diags);
         }
-        Expr::Match(s, arms) => {
+        ExprKind::Match(s, arms) => {
             check_evm_compat_expr_types(s, site, program, entity, diags);
             for a in arms {
                 check_evm_compat_expr_types(&a.body, site, program, entity, diags);
             }
         }
-        Expr::Block(items) | Expr::ArrayLit(items) | Expr::Tuple(items) => {
+        ExprKind::Block(items) | ExprKind::ArrayLit(items) | ExprKind::Tuple(items) => {
             for i in items {
                 check_evm_compat_expr_types(i, site, program, entity, diags);
             }
         }
-        Expr::RecordConstruct(_, fields) => {
+        ExprKind::RecordConstruct(_, fields) => {
             for (_, e) in fields {
                 check_evm_compat_expr_types(e, site, program, entity, diags);
             }
         }
-        Expr::RecordUpdate(b, fields) => {
+        ExprKind::RecordUpdate(b, fields) => {
             check_evm_compat_expr_types(b, site, program, entity, diags);
             for (_, e) in fields {
                 check_evm_compat_expr_types(e, site, program, entity, diags);
             }
         }
-        Expr::Some(e) | Expr::Closure(_, e) => {
+        ExprKind::Some(e) | ExprKind::Closure(_, e) => {
             check_evm_compat_expr_types(e, site, program, entity, diags);
         }
-        Expr::Range(s, e) => {
+        ExprKind::Range(s, e) => {
             check_evm_compat_expr_types(s, site, program, entity, diags);
             check_evm_compat_expr_types(e, site, program, entity, diags);
         }
-        Expr::For(_, it, body) => {
+        ExprKind::For(_, it, body) => {
             check_evm_compat_expr_types(it, site, program, entity, diags);
             check_evm_compat_expr_types(body, site, program, entity, diags);
         }
-        Expr::AddressOf {
+        ExprKind::AddressOf {
             args, with_params, ..
         } => {
             for a in args {
@@ -3362,7 +3635,7 @@ fn check_evm_compat_expr_types(
                 check_evm_compat_expr_types(v, site, program, entity, diags);
             }
         }
-        Expr::Encode { value, target_type } => {
+        ExprKind::Encode { value, target_type } => {
             check_evm_compat_type(target_type, site, program, entity, diags);
             check_evm_compat_expr_types(value, site, program, entity, diags);
         }
@@ -3429,6 +3702,10 @@ fn check_evm_compat_action_types(
             for a in constructor_args {
                 check_evm_compat_expr_types(a, site, program, entity, diags);
             }
+        }
+        RouteAction::OnRevert { action, throw } => {
+            check_evm_compat_action_types(action, site, program, entity, diags);
+            check_evm_compat_action_types(throw, site, program, entity, diags);
         }
         RouteAction::Rescue { action, .. } => {
             check_evm_compat_action_types(action, site, program, entity, diags);
@@ -3520,6 +3797,28 @@ fn check_evm_compat_program_types(program: &Program, diags: &mut Vec<Diagnostic>
         );
         let site = format!("pure fn '{}' body", pf.name);
         check_evm_compat_expr_types(&pf.body, &site, program, None, diags);
+    }
+    // Specification parameters are typed in their subject's scope too.
+    let spec_params = program
+        .fuzz_tests
+        .iter()
+        .map(|f| (format!("fuzz \"{}\"", f.name), &f.entity_name, &f.params))
+        .chain(program.properties.iter().map(|p| (format!("property \"{}\"", p.name), &p.entity_name, &p.params)));
+    for (owner, subject, params) in spec_params {
+        let Some(entity) = program.entities.iter().find(|e| &e.name == subject) else { continue };
+        for p in params {
+            if let Type::Simple(name) = &p.ty {
+                if let Some(target) = shadowed_alias_target(name, program, entity) {
+                    diags.push(Diagnostic::error(
+                        "E20",
+                        format!(
+                            "{owner} param '{}': the program alias `{name}` names the program's `{target}`, which entity `{}` shadows with its own `{target}`; the EVM output cannot tell the two apart. Rename one of them.",
+                            p.name, entity.name,
+                        ),
+                    ));
+                }
+            }
+        }
     }
     // Entity-level
     for entity in &program.entities {
@@ -3716,6 +4015,10 @@ fn check_emit_action_recursive(
                 check_emit_action_recursive(a, entity, program, diags);
             }
         }
+        RouteAction::OnRevert { action, throw } => {
+            check_emit_action_recursive(action, entity, program, diags);
+            check_emit_action_recursive(throw, entity, program, diags);
+        }
         RouteAction::Rescue { action, .. } => {
             check_emit_action_recursive(action, entity, program, diags);
         }
@@ -3910,6 +4213,10 @@ fn check_throw_custom_recursive(
                 check_throw_custom_recursive(a, entity, program, diags);
             }
         }
+        RouteAction::OnRevert { action, throw } => {
+            check_throw_custom_recursive(action, entity, program, diags);
+            check_throw_custom_recursive(throw, entity, program, diags);
+        }
         RouteAction::Rescue { action, .. } => {
             check_throw_custom_recursive(action, entity, program, diags);
         }
@@ -3948,19 +4255,67 @@ fn check_throw_custom_recursive(
 ///   Warning, not error: emitting a TODO comment is fine because
 ///   the generated entity files are independent.
 /// * `L5` — `expect throw N` against a route whose Lean lowering is
-///   total (no `where` / `throw`). The theorem would be vacuous
-///   because the route can't fail, so we hard-reject in P2.
+///   total under the project's emission profile and numerics (the
+///   codegen fail-mode predicate). The theorem would be vacuous.
 /// * `L6` — `expect return …` against a route that doesn't declare
 ///   a `return_type`. The lowered call has no value to bind, so the
 ///   assertion has no Lean meaning.
-/// * `L7` — `skip from` on a `test` / `fuzz` / `invariant`. Currently
-///   not honoured by the Lean backend (`from`-clauses still gate
-///   route bodies). Warning so users know to either drop `skip from`
-///   or wait for a future phase.
+/// * `L7` — `skip from` on a `test` / `fuzz` / `invariant`. Not honoured
+///   by the Lean backend (`from`-clauses still gate route bodies).
+///   Hard error — drop `skip from` or satisfy the route `from` clause.
 /// * `L15` — HashMap member-transform body shape not recognised by the
 ///   Lean map lowering (mirror of Solidity `E17`).
+/// * `L17` — identity member type has no lossless encoding. Applies to both
+///   emission profiles: the default profile's `identityFields` and the
+///   predictable profile's salt need the same encoding.
 pub fn check_lean_target_compat(program: &Program) -> Vec<Diagnostic> {
+    check_lean_target_compat_with(program, LeanSettings::default(), false)
+}
+
+/// [`check_lean_target_compat`] under explicit project Lean settings (L5
+/// reads the emission profile, the numerics and the factory deploy path).
+pub fn check_lean_target_compat_with(
+    program: &Program,
+    lean: LeanSettings,
+    deterministic: bool,
+) -> Vec<Diagnostic> {
+    L16_PREDICTABLE.with(|c| c.set(lean.predictable));
+    let guard = deterministic && !lean.predictable;
     let mut diags = Vec::new();
+
+    for entity in &program.entities {
+        for member in entity.members.iter().filter(|m| m.is_identity) {
+            if let Err(reason) = crate::analysis::identity_encoding::identity_encoding(program, entity, &member.ty) {
+                diags.push(
+                    Diagnostic::error("L17", format!(
+                        "entity '{}' identity '{}': {reason}; Lean derives the entity's address from its identity members, so declare the identity as an integer, `bool`, `address`, `Address<E>`, `bytes4`, `bytes32` or a payload-free enum",
+                        entity.name, member.name,
+                    ))
+                    .with_span(member.span),
+                );
+            }
+        }
+    }
+
+    for entity in &program.entities {
+        let mut seen = std::collections::HashSet::new();
+        for route in &entity.routes {
+            for name in crate::analysis::error_payload::thrown_errors(route) {
+                let Some(decl) = crate::analysis::error_payload::error_decl(program, entity, &name) else { continue };
+                if !seen.insert(name.clone()) {
+                    continue;
+                }
+                for param in &decl.params {
+                    if let Err(what) = crate::analysis::error_payload::payload_shape(program, entity, &param.ty) {
+                        diags.push(Diagnostic::error("L18", format!(
+                            "entity '{}' throws error '{name}', whose parameter '{}' has {what}; Lean compares error payloads exactly, so a thrown error's parameters must be scalars, String, bytes, records, Vec, Option or enums of those",
+                            entity.name, param.name,
+                        )));
+                    }
+                }
+            }
+        }
+    }
 
     // L1 / L14 — unsupported generics and unknown simple types.
     for entity in &program.entities {
@@ -4127,11 +4482,12 @@ pub fn check_lean_target_compat(program: &Program) -> Vec<Diagnostic> {
     // assertion is paired with the correct call.
     for t in &program.tests {
         let where_ = format!("test '{}'", t.name);
-        check_lean_expect_targets(program, &t.entity_name, &t.body, &where_, &mut diags);
+        check_lean_expect_targets(program, lean, guard, false, false, &t.entity_name, &t.body, &where_, &mut diags);
     }
     for p in &program.properties {
         let where_ = format!("property '{}'", p.name);
-        check_lean_expect_targets(program, &p.entity_name, &p.body, &where_, &mut diags);
+        let sender = p.context.entries.iter().any(|e| e.namespace == "msg" && e.field == "sender");
+        check_lean_expect_targets(program, lean, guard, sender, crate::platform_throw::context_may_send_value(&p.context), &p.entity_name, &p.body, &where_, &mut diags);
     }
     for inv in &program.invariants {
         for action in &inv.actions {
@@ -4145,19 +4501,18 @@ pub fn check_lean_target_compat(program: &Program) -> Vec<Diagnostic> {
                 "invariant '{}' action '{}.{}'",
                 inv.name, action.instance, action.route,
             );
-            check_lean_expect_targets(program, &entity_name, &action.body, &where_, &mut diags);
+            check_lean_expect_targets(program, lean, false, false, false, &entity_name, &action.body, &where_, &mut diags);
         }
     }
 
-    // L7 — `skip from` is not yet honoured on Lean. Warn for every
-    // declaration that uses it. Spec generators also emit a TODO
-    // comment so the warning has a paper trail in the output.
+    // L7 — `skip from` is not honoured on Lean. Error for every
+    // declaration that uses it.
     for t in &program.tests {
         if t.skip_from {
-            diags.push(Diagnostic::warning(
+            diags.push(Diagnostic::error(
                 "L7",
                 format!(
-                    "test '{}': 'skip from' is not yet honoured by the Lean target — `from`-checks remain in place",
+                    "test '{}': 'skip from' is not supported on the Lean target — remove it or satisfy the route `from` clause",
                     t.name,
                 ),
             ));
@@ -4167,10 +4522,10 @@ pub fn check_lean_target_compat(program: &Program) -> Vec<Diagnostic> {
         for inst in &p.instances {
             if inst.skip_from {
                 let inst_label = inst.name.clone().unwrap_or_else(|| "<unnamed>".to_string());
-                diags.push(Diagnostic::warning(
+                diags.push(Diagnostic::error(
                     "L7",
                     format!(
-                        "property '{}' instance '{}': 'skip from' is not yet honoured by the Lean target — `from`-checks remain in place",
+                        "property '{}' instance '{}': 'skip from' is not supported on the Lean target — remove it or satisfy the route `from` clause",
                         p.name, inst_label,
                     ),
                 ));
@@ -4179,10 +4534,10 @@ pub fn check_lean_target_compat(program: &Program) -> Vec<Diagnostic> {
     }
     for inv in &program.invariants {
         if inv.skip_from {
-            diags.push(Diagnostic::warning(
+            diags.push(Diagnostic::error(
                 "L7",
                 format!(
-                    "invariant '{}': 'skip from' is not yet honoured by the Lean target — `from`-checks remain in place",
+                    "invariant '{}': 'skip from' is not supported on the Lean target — remove it or satisfy the route `from` clause",
                     inv.name,
                 ),
             ));
@@ -4192,14 +4547,13 @@ pub fn check_lean_target_compat(program: &Program) -> Vec<Diagnostic> {
     // L8 / L9 — typed-send target resolution + failing-route capture
     // safety. Both walk every entity's route bodies (incl. phased and
     // for-bodies) since the Lean codegen reaches into all of them.
-    // L10 — flag invariants whose action routes contain `~>` so users
-    // know the abstract atomic model glosses over re-entrancy.
     for entity in &program.entities {
         for route in &entity.routes {
             match &route.body {
                 RouteBody::Unphased(actions) => {
                     check_lean_send_actions(
                         program,
+                        lean,
                         entity,
                         route,
                         actions,
@@ -4212,6 +4566,7 @@ pub fn check_lean_target_compat(program: &Program) -> Vec<Diagnostic> {
                     for phase in phases {
                         check_lean_send_actions(
                             program,
+                            lean,
                             entity,
                             route,
                             &phase.actions,
@@ -4225,6 +4580,7 @@ pub fn check_lean_target_compat(program: &Program) -> Vec<Diagnostic> {
                     for phase in phases {
                         check_lean_send_actions(
                             program,
+                            lean,
                             entity,
                             route,
                             &phase.actions,
@@ -4235,6 +4591,7 @@ pub fn check_lean_target_compat(program: &Program) -> Vec<Diagnostic> {
                     }
                     check_lean_send_actions(
                         program,
+                        lean,
                         entity,
                         route,
                         trailing,
@@ -4245,9 +4602,6 @@ pub fn check_lean_target_compat(program: &Program) -> Vec<Diagnostic> {
                 }
             }
         }
-    }
-    for inv in &program.invariants {
-        check_lean_invariant_sends(program, inv, &mut diags);
     }
 
     // L13 — `std::crypto` (and future unsupported `std::` modules) have
@@ -4268,6 +4622,7 @@ pub fn check_lean_target_compat(program: &Program) -> Vec<Diagnostic> {
                     program,
                     &wc.condition,
                     &format!("entity '{}' route '{}' where", entity.name, route.name),
+                    true,
                     &mut diags,
                 );
             }
@@ -4281,6 +4636,7 @@ pub fn check_lean_target_compat(program: &Program) -> Vec<Diagnostic> {
                         "entity '{}' member '{}' transform for route '{}'",
                         entity.name, member.name, tr.route_name,
                     ),
+                    false,
                     &mut diags,
                 );
             }
@@ -4289,6 +4645,7 @@ pub fn check_lean_target_compat(program: &Program) -> Vec<Diagnostic> {
                     program,
                     d,
                     &format!("entity '{}' member '{}' default", entity.name, member.name),
+                    false,
                     &mut diags,
                 );
             }
@@ -4298,6 +4655,7 @@ pub fn check_lean_target_compat(program: &Program) -> Vec<Diagnostic> {
                 program,
                 &c.value,
                 &format!("entity '{}' constant '{}'", entity.name, c.name),
+                false,
                 &mut diags,
             );
         }
@@ -4306,6 +4664,7 @@ pub fn check_lean_target_compat(program: &Program) -> Vec<Diagnostic> {
                 program,
                 &mac.body,
                 &format!("entity '{}' macro '{}'", entity.name, mac.name),
+                false,
                 &mut diags,
             );
         }
@@ -4315,6 +4674,7 @@ pub fn check_lean_target_compat(program: &Program) -> Vec<Diagnostic> {
             program,
             &pf.body,
             &format!("pure fn '{}'", pf.name),
+            false,
             &mut diags,
         );
     }
@@ -4324,6 +4684,7 @@ pub fn check_lean_target_compat(program: &Program) -> Vec<Diagnostic> {
                 program,
                 &pf.body,
                 &format!("library '{}' pure fn '{}'", lib.name, pf.name),
+                false,
                 &mut diags,
             );
         }
@@ -4347,6 +4708,7 @@ fn lean_sys_field_supported(field: &str) -> bool {
         field,
         "balance"
             | "address"
+            | "origin"
             | "now"
             | "timestamp"
             | "chainid"
@@ -4359,21 +4721,36 @@ fn lean_sys_field_supported(field: &str) -> bool {
     )
 }
 
+thread_local! {
+    /// `lean.emission_profile: predictable` for the L16 walk, which keeps
+    /// the frozen profile's admission (R1).
+    static L16_PREDICTABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `evm::` intrinsics only the default Lean profile lowers (P12); the frozen
+/// predictable prelude has no byte encoders.
+fn lean_default_profile_only_evm(name: &str) -> bool {
+    matches!(name, "encodeCall" | "sha256" | "codeSize")
+}
+
+/// `route`: a route action or `where` clause, which the checked Lean route
+/// printer lowers (it takes `format` with any number of values).
 fn check_lean_std_compat_expr(
     program: &Program,
     expr: &Expr,
     where_: &str,
+    route: bool,
     diags: &mut Vec<Diagnostic>,
 ) {
-    match expr {
+    match &expr.kind {
         // The grammar parses single-level `evm::f(args)` as an enum variant.
-        Expr::EnumVariantWithData(ns, name, args)
+        ExprKind::EnumVariantWithData(ns, name, args)
             if ns == "evm"
-                && !crate::codegen::lean::expr::lean_namespaced_call_supported(
+                && (!crate::codegen::lean::expr::lean_namespaced_call_supported(
                     ns,
                     name,
                     args.len(),
-                ) =>
+                ) || L16_PREDICTABLE.with(|c| c.get()) && lean_default_profile_only_evm(name)) =>
         {
             diags.push(Diagnostic::error(
                 "L16",
@@ -4385,22 +4762,22 @@ fn check_lean_std_compat_expr(
                 ),
             ));
             for a in args {
-                check_lean_std_compat_expr(program, a, where_, diags);
+                check_lean_std_compat_expr(program, a, where_, route, diags);
             }
         }
-        Expr::MsgField(f) if !lean_msg_field_supported(f) => {
+        ExprKind::MsgField(f) if !lean_msg_field_supported(f) => {
             diags.push(Diagnostic::error(
                 "L16",
                 format!("{}: `msg::{}` is not modelled on the Lean target", where_, f),
             ));
         }
-        Expr::SysField(f) if !lean_sys_field_supported(f) => {
+        ExprKind::SysField(f) if !lean_sys_field_supported(f) => {
             diags.push(Diagnostic::error(
                 "L16",
                 format!("{}: `sys::{}` is not modelled on the Lean target", where_, f),
             ));
         }
-        Expr::NamespacedCall {
+        ExprKind::NamespacedCall {
             namespace,
             name,
             args,
@@ -4414,11 +4791,13 @@ fn check_lean_std_compat_expr(
                         where_, name,
                     ),
                 ));
-            } else if !crate::codegen::lean::expr::lean_namespaced_call_supported(
-                namespace,
-                name,
-                args.len(),
-            ) && !crate::codegen::lean::expr::lean_library_pure_call_supported(
+            } else if !(route && namespace == "std::str" && name == "format")
+                && !crate::codegen::lean::expr::lean_namespaced_call_supported(
+                    namespace,
+                    name,
+                    args.len(),
+                )
+                && !crate::codegen::lean::expr::lean_library_pure_call_supported(
                 program,
                 namespace,
                 name,
@@ -4438,61 +4817,61 @@ fn check_lean_std_compat_expr(
                 ));
             }
             for a in args {
-                check_lean_std_compat_expr(program, a, where_, diags);
+                check_lean_std_compat_expr(program, a, where_, route, diags);
             }
         }
-        Expr::BinOp(l, _, r) => {
-            check_lean_std_compat_expr(program, l, where_, diags);
-            check_lean_std_compat_expr(program, r, where_, diags);
+        ExprKind::BinOp(l, _, r) => {
+            check_lean_std_compat_expr(program, l, where_, route, diags);
+            check_lean_std_compat_expr(program, r, where_, route, diags);
         }
-        Expr::UnaryOp(_, e) | Expr::FieldAccess(e, _) | Expr::Cast(e, _) | Expr::Some(e) => {
-            check_lean_std_compat_expr(program, e, where_, diags);
+        ExprKind::UnaryOp(_, e) | ExprKind::FieldAccess(e, _) | ExprKind::Cast(e, _) | ExprKind::Some(e) => {
+            check_lean_std_compat_expr(program, e, where_, route, diags);
         }
-        Expr::Index(b, k) => {
-            check_lean_std_compat_expr(program, b, where_, diags);
-            check_lean_std_compat_expr(program, k, where_, diags);
+        ExprKind::Index(b, k) => {
+            check_lean_std_compat_expr(program, b, where_, route, diags);
+            check_lean_std_compat_expr(program, k, where_, route, diags);
         }
-        Expr::MethodCall(b, _, args) => {
-            check_lean_std_compat_expr(program, b, where_, diags);
+        ExprKind::MethodCall(b, _, args) => {
+            check_lean_std_compat_expr(program, b, where_, route, diags);
             for a in args {
-                check_lean_std_compat_expr(program, a, where_, diags);
+                check_lean_std_compat_expr(program, a, where_, route, diags);
             }
         }
-        Expr::If(c, t, e) => {
-            check_lean_std_compat_expr(program, c, where_, diags);
-            check_lean_std_compat_expr(program, t, where_, diags);
+        ExprKind::If(c, t, e) => {
+            check_lean_std_compat_expr(program, c, where_, route, diags);
+            check_lean_std_compat_expr(program, t, where_, route, diags);
             if let Some(el) = e {
-                check_lean_std_compat_expr(program, el, where_, diags);
+                check_lean_std_compat_expr(program, el, where_, route, diags);
             }
         }
-        Expr::Let(_, v, b) | Expr::For(_, v, b) => {
-            check_lean_std_compat_expr(program, v, where_, diags);
-            check_lean_std_compat_expr(program, b, where_, diags);
+        ExprKind::Let(_, v, b) | ExprKind::For(_, v, b) => {
+            check_lean_std_compat_expr(program, v, where_, route, diags);
+            check_lean_std_compat_expr(program, b, where_, route, diags);
         }
-        Expr::Match(s, arms) => {
-            check_lean_std_compat_expr(program, s, where_, diags);
+        ExprKind::Match(s, arms) => {
+            check_lean_std_compat_expr(program, s, where_, route, diags);
             for arm in arms {
-                check_lean_std_compat_expr(program, &arm.body, where_, diags);
+                check_lean_std_compat_expr(program, &arm.body, where_, route, diags);
             }
         }
-        Expr::Tuple(items) | Expr::ArrayLit(items) | Expr::Block(items) => {
+        ExprKind::Tuple(items) | ExprKind::ArrayLit(items) | ExprKind::Block(items) => {
             for i in items {
-                check_lean_std_compat_expr(program, i, where_, diags);
+                check_lean_std_compat_expr(program, i, where_, route, diags);
             }
         }
-        Expr::RecordConstruct(_, fields) | Expr::RecordUpdate(_, fields) => {
+        ExprKind::RecordConstruct(_, fields) | ExprKind::RecordUpdate(_, fields) => {
             for (_, v) in fields {
-                check_lean_std_compat_expr(program, v, where_, diags);
+                check_lean_std_compat_expr(program, v, where_, route, diags);
             }
         }
-        Expr::Closure(_, body) => check_lean_std_compat_expr(program, body, where_, diags),
-        Expr::Range(a, b) => {
-            check_lean_std_compat_expr(program, a, where_, diags);
-            check_lean_std_compat_expr(program, b, where_, diags);
+        ExprKind::Closure(_, body) => check_lean_std_compat_expr(program, body, where_, route, diags),
+        ExprKind::Range(a, b) => {
+            check_lean_std_compat_expr(program, a, where_, route, diags);
+            check_lean_std_compat_expr(program, b, where_, route, diags);
         }
-        Expr::FnCall(_, args) | Expr::EnumVariantWithData(_, _, args) | Expr::MacroRef(_, args) => {
+        ExprKind::FnCall(_, args) | ExprKind::EnumVariantWithData(_, _, args) | ExprKind::MacroRef(_, args) => {
             for a in args {
-                check_lean_std_compat_expr(program, a, where_, diags);
+                check_lean_std_compat_expr(program, a, where_, route, diags);
             }
         }
         _ => {}
@@ -4503,7 +4882,7 @@ fn check_lean_std_compat_action(program: &Program, action: &RouteAction, where_:
     match action {
         RouteAction::Return { values } => {
             for v in values {
-                check_lean_std_compat_expr(program, v, where_, diags);
+                check_lean_std_compat_expr(program, v, where_, true, diags);
             }
         }
         RouteAction::Send {
@@ -4519,11 +4898,11 @@ fn check_lean_std_compat_action(program: &Program, action: &RouteAction, where_:
             ..
         } => {
             for a in args {
-                check_lean_std_compat_expr(program, a, where_, diags);
+                check_lean_std_compat_expr(program, a, where_, true, diags);
             }
-            check_lean_std_compat_expr(program, dest, where_, diags);
+            check_lean_std_compat_expr(program, dest, where_, true, diags);
             if let Some(opts) = send_options {
-                check_lean_std_compat_expr(program, opts, where_, diags);
+                check_lean_std_compat_expr(program, opts, where_, true, diags);
             }
         }
         RouteAction::Conditional {
@@ -4531,7 +4910,7 @@ fn check_lean_std_compat_action(program: &Program, action: &RouteAction, where_:
             then_actions,
             else_actions,
         } => {
-            check_lean_std_compat_expr(program, condition, where_, diags);
+            check_lean_std_compat_expr(program, condition, where_, true, diags);
             for a in then_actions {
                 check_lean_std_compat_action(program, a, where_, diags);
             }
@@ -4539,10 +4918,10 @@ fn check_lean_std_compat_action(program: &Program, action: &RouteAction, where_:
                 check_lean_std_compat_action(program, a, where_, diags);
             }
         }
-        RouteAction::Let { value, .. } => check_lean_std_compat_expr(program, value, where_, diags),
+        RouteAction::Let { value, .. } => check_lean_std_compat_expr(program, value, where_, true, diags),
         RouteAction::Effect { args, .. } => {
             for a in args {
-                check_lean_std_compat_expr(program, a, where_, diags);
+                check_lean_std_compat_expr(program, a, where_, true, diags);
             }
         }
         RouteAction::Deploy {
@@ -4551,18 +4930,19 @@ fn check_lean_std_compat_action(program: &Program, action: &RouteAction, where_:
             ..
         } => {
             for a in constructor_args {
-                check_lean_std_compat_expr(program, a, where_, diags);
+                check_lean_std_compat_expr(program, a, where_, true, diags);
             }
             if let Some(opts) = send_options {
-                check_lean_std_compat_expr(program, opts, where_, diags);
+                check_lean_std_compat_expr(program, opts, where_, true, diags);
             }
         }
+        RouteAction::OnRevert { action, throw } => { check_lean_std_compat_action(program, action, where_, diags); check_lean_std_compat_action(program, throw, where_, diags); }
         RouteAction::Rescue { action, .. } => check_lean_std_compat_action(program, action, where_, diags),
         RouteAction::CallRoute { args, .. }
         | RouteAction::Emit { args, .. }
         | RouteAction::ThrowCustom { args, .. } => {
             for a in args {
-                check_lean_std_compat_expr(program, a, where_, diags);
+                check_lean_std_compat_expr(program, a, where_, true, diags);
             }
         }
         RouteAction::UpdateCode {
@@ -4571,14 +4951,14 @@ fn check_lean_std_compat_action(program: &Program, action: &RouteAction, where_:
             ..
         } => {
             for a in update_args {
-                check_lean_std_compat_expr(program, a, where_, diags);
+                check_lean_std_compat_expr(program, a, where_, true, diags);
             }
             for a in callback_args {
-                check_lean_std_compat_expr(program, a, where_, diags);
+                check_lean_std_compat_expr(program, a, where_, true, diags);
             }
         }
         RouteAction::For { iter, body, .. } => {
-            check_lean_std_compat_expr(program, iter, where_, diags);
+            check_lean_std_compat_expr(program, iter, where_, true, diags);
             for a in body {
                 check_lean_std_compat_action(program, a, where_, diags);
             }
@@ -4608,7 +4988,7 @@ fn check_lean_std_compat_action(program: &Program, action: &RouteAction, where_:
 ///   address-typed expression — it lowers to `WorldState.transfer`
 ///   without entity resolution.
 /// * `L9` (error, **evm×lean pair**): `var x = msg(args) ~> dest` where the
-///   target route can fail (`lean_route_can_fail`) and the enclosing route
+///   target route can fail (`analysis::lean_route_fail_mode`) and the enclosing route
 ///   is not a fail surface. In atomic EVM/Lean step semantics the failure
 ///   must propagate (`where`/`throw` on the caller). `rescue` is E26 on
 ///   this domain and is not a workaround.
@@ -4616,6 +4996,7 @@ fn check_lean_std_compat_action(program: &Program, action: &RouteAction, where_:
 ///   failing same-entity route without a fail surface.
 fn check_lean_send_actions(
     program: &Program,
+    lean: LeanSettings,
     entity: &Entity,
     route: &Route,
     actions: &[RouteAction],
@@ -4627,6 +5008,7 @@ fn check_lean_send_actions(
     for action in actions {
         check_lean_send_action(
             program,
+            lean,
             entity,
             route,
             action,
@@ -4646,6 +5028,7 @@ fn check_lean_send_actions(
 
 fn check_lean_send_action(
     program: &Program,
+    lean: LeanSettings,
     entity: &Entity,
     route: &Route,
     action: &RouteAction,
@@ -4695,6 +5078,7 @@ fn check_lean_send_action(
                 if let Some(target) = entity.routes.iter().find(|r| &r.name == msg) {
                     check_lean_internal_call_fail_surface(
                         program,
+                        lean,
                         entity,
                         route,
                         target,
@@ -4716,6 +5100,7 @@ fn check_lean_send_action(
             if let Some(target) = entity.routes.iter().find(|r| &r.name == name) {
                 check_lean_internal_call_fail_surface(
                     program,
+                    lean,
                     entity,
                     route,
                     target,
@@ -4775,8 +5160,12 @@ fn check_lean_send_action(
             }
             // L9 — failing-target capture needs a fail surface (not `rescue`;
             // E26 rejects rescue/recover on the EVM domain).
-            if let Some(target) = entity.routes.iter().find(|r| &r.name == message) {
-                if lean_route_can_fail(program, entity, target) && !inside_rescue {
+            let same_entity = matches!(target, crate::analysis::SendTarget::SameEntity { .. });
+            if let Some(target) = entity.routes.iter().find(|r| &r.name == message).filter(|_| same_entity) {
+                if crate::analysis::lean_route_fail_mode(program, entity, target, lean)
+                    && !crate::analysis::lean_route_fail_mode(program, entity, route, lean)
+                    && !inside_rescue
+                {
                     diags.push(Diagnostic::error(
                         "L9",
                         format!(
@@ -4787,11 +5176,21 @@ fn check_lean_send_action(
                 }
             }
         }
+        RouteAction::OnRevert { action: inner, throw } => {
+            // E26 already rejects `rescue` on the EVM domain. Recurse so
+            // inner sends still see L8; `inside_rescue` is retained only
+            // as a walk flag for force-codegen.
+            check_lean_send_action(program, lean, entity, route, inner, true, let_env, diags);
+            // E26 already rejects `rescue` on the EVM domain. Recurse so
+            // throw sends still see L8; `inside_rescue` is retained only
+            // as a walk flag for force-codegen.
+            check_lean_send_action(program, lean, entity, route, throw, true, let_env, diags);
+        }
         RouteAction::Rescue { action: inner, .. } => {
             // E26 already rejects `rescue` on the EVM domain. Recurse so
             // inner sends still see L8; `inside_rescue` is retained only
             // as a walk flag for force-codegen.
-            check_lean_send_action(program, entity, route, inner, true, let_env, diags);
+            check_lean_send_action(program, lean, entity, route, inner, true, let_env, diags);
         }
         RouteAction::Conditional {
             then_actions,
@@ -4800,6 +5199,7 @@ fn check_lean_send_action(
         } => {
             check_lean_send_actions(
                 program,
+                lean,
                 entity,
                 route,
                 then_actions,
@@ -4809,6 +5209,7 @@ fn check_lean_send_action(
             );
             check_lean_send_actions(
                 program,
+                lean,
                 entity,
                 route,
                 else_actions,
@@ -4818,7 +5219,7 @@ fn check_lean_send_action(
             );
         }
         RouteAction::For { body, .. } => {
-            check_lean_send_actions(program, entity, route, body, inside_rescue, let_env, diags);
+            check_lean_send_actions(program, lean, entity, route, body, inside_rescue, let_env, diags);
         }
         _ => {}
     }
@@ -4836,6 +5237,7 @@ fn check_lean_send_action(
 /// `rescue` is not a Lean/EVM workaround (E26).
 fn check_lean_internal_call_fail_surface(
     program: &Program,
+    lean: LeanSettings,
     entity: &Entity,
     route: &Route,
     target: &Route,
@@ -4844,9 +5246,9 @@ fn check_lean_internal_call_fail_surface(
     inside_rescue: bool,
     diags: &mut Vec<Diagnostic>,
 ) {
-    if lean_route_can_fail(program, entity, target)
+    if crate::analysis::lean_route_fail_mode(program, entity, target, lean)
         && !inside_rescue
-        && !lean_route_can_fail(program, entity, route)
+        && !crate::analysis::lean_route_fail_mode(program, entity, route, lean)
     {
         diags.push(Diagnostic::error(
             "L11",
@@ -4913,7 +5315,7 @@ fn lean_dest_ident_type(
     let_env: &HashMap<String, Expr>,
     program: &Program,
 ) -> Option<crate::ast::Type> {
-    let Expr::Ident(name) = dest else {
+    let ExprKind::Ident(name) = &dest.kind else {
         return None;
     };
     if let Some(rhs) = let_env.get(name) {
@@ -4932,81 +5334,21 @@ fn lean_dest_ident_type(
     None
 }
 
-/// L10 — informational warning for invariants whose declared
-/// `action`s pick routes that contain `~>` (any send). The Lean
-/// model uses atomic `WorldState → WorldState` semantics, so any
-/// re-entrancy properties such an invariant is trying to express
-/// are stated against the post-atomic state, not against a
-/// fine-grained interleaving trace.
-fn check_lean_invariant_sends(
-    program: &Program,
-    inv: &crate::ast::InvariantDecl,
-    diags: &mut Vec<Diagnostic>,
-) {
-    let mut flagged = std::collections::HashSet::new();
-    for ia in &inv.actions {
-        // Resolve the invariant action to its entity + route. For
-        // single-entity invariants `instance` is the synthesised
-        // `_self`; multi-entity ones (already `L4`-warned) use named
-        // instances.
-        let entity_name = inv
-            .instances
-            .iter()
-            .find(|i| i.name == ia.instance)
-            .map(|i| i.entity.as_str())
-            .unwrap_or("");
-        let Some(entity) = program.entities.iter().find(|e| e.name == entity_name) else {
-            continue;
-        };
-        let Some(route) = entity.routes.iter().find(|r| r.name == ia.route) else {
-            continue;
-        };
-        if route_contains_send(route) {
-            let key = format!("{}::{}", entity_name, route.name);
-            if flagged.insert(key) {
-                diags.push(Diagnostic::warning(
-                    "L10",
-                    format!(
-                        "invariant '{}' steps through `{}.{}` which contains `~>` actions; Lean P3 lowers these to atomic `WorldState → WorldState` transitions (no fine-grained re-entrancy modelled)",
-                        inv.name, entity_name, route.name,
-                    ),
-                ));
-            }
-        }
-    }
-}
-
-fn route_contains_send(route: &Route) -> bool {
-    route
-        .body
-        .all_actions()
-        .iter()
-        .any(|a| action_contains_send(a))
-}
-
-fn action_contains_send(a: &RouteAction) -> bool {
-    match a {
-        RouteAction::Send { .. } | RouteAction::VarCall { .. } => true,
-        RouteAction::Rescue { action, .. } => action_contains_send(action),
-        RouteAction::Conditional {
-            then_actions,
-            else_actions,
-            ..
-        } => {
-            then_actions.iter().any(action_contains_send)
-                || else_actions.iter().any(action_contains_send)
-        }
-        RouteAction::For { body, .. } => body.iter().any(action_contains_send),
-        _ => false,
-    }
-}
+// L10 retired (P9-3): a call outside the program goes through the host, whose
+// `havoc_all` default over-approximates reentrancy; in-program callees run
+// their real routes.
 
 /// L5 / L6: walk a sequence of [`TestStep`]s in declaration order,
-/// remembering the most recent `Call` so any subsequent
-/// `expect throw` / `expect return` can be checked against the
-/// targeted route's signature.
+/// remembering the most recent `Call` or `deploy` (its init route) so any
+/// subsequent `expect throw` / `expect return` can be checked against the
+/// targeted route's signature. A target that does not resolve is not checked.
+#[allow(clippy::too_many_arguments)]
 fn check_lean_expect_targets(
     program: &Program,
+    lean: LeanSettings,
+    factory_guard: bool,
+    mut sender_may_differ: bool,
+    mut pending_value: bool,
     entity_name: &str,
     steps: &[TestStep],
     where_: &str,
@@ -5016,20 +5358,64 @@ fn check_lean_expect_targets(
         Some(e) => e,
         None => return,
     };
-    let mut current_route: Option<&Route> = None;
-    for step in steps {
+    let mut peers: HashMap<&str, &Entity> = HashMap::new();
+    let mut current_route: Option<(&Entity, &Route)> = None;
+    let mut guarded = false;
+    let mut subject_initialized = false;
+    for (idx, step) in steps.iter().enumerate() {
         match step {
-            TestStep::Call { route, .. } => {
-                current_route = entity.routes.iter().find(|r| &r.name == route);
+            TestStep::SetContext { namespace, fields } if namespace == "msg" => {
+                sender_may_differ |= fields.iter().any(|(k, _)| k == "sender");
+                if let Some(v) = crate::platform_throw::set_value(fields) {
+                    pending_value = crate::platform_throw::may_be_nonzero(v);
+                }
             }
-            TestStep::ExpectThrow { code } => {
-                if let Some(r) = current_route {
-                    if !lean_route_can_fail(program, entity, r) {
+            TestStep::Call { target, route, .. } => {
+                let callee = match target {
+                    None => Some(entity),
+                    Some(binding) => peers.get(binding.as_str()).copied(),
+                };
+                current_route = callee
+                    .and_then(|e| e.routes.iter().find(|r| &r.name == route).map(|r| (e, r)));
+                let following = &steps[idx + 1..];
+                let init = target.is_none() && current_route.is_some_and(|(_, r)| crate::ast::is_init_route(r));
+                guarded = factory_guard
+                    && sender_may_differ
+                    && init
+                    && crate::platform_throw::init_call_through_factory(subject_initialized, following);
+                subject_initialized |= init && !crate::platform_throw::call_expects_throw(following);
+                // A value the entry rejects: the Lean call is guarded on it.
+                guarded |= std::mem::take(&mut pending_value)
+                    && !lean.predictable
+                    && current_route.is_some_and(|(e, r)| crate::platform_throw::entry_rejects_value(e, r));
+            }
+            TestStep::DeployPeer { binding, entity: peer, .. } => {
+                pending_value = false;
+                let peer = program.entities.iter().find(|e| &e.name == peer);
+                if let Some(p) = peer {
+                    peers.insert(binding.as_str(), p);
+                    subject_initialized |= p.name == entity.name;
+                }
+                guarded = false;
+                current_route = peer.and_then(|e| {
+                    e.routes
+                        .iter()
+                        .find(|r| crate::ast::is_init_route(r))
+                        .map(|r| (e, r))
+                });
+            }
+            TestStep::ExpectThrow { target } => {
+                if let Some((entity, r)) = current_route {
+                    if !guarded && !crate::analysis::lean_route_fail_mode(program, entity, r, lean) {
+                        let spelling = match target {
+                            ExpectThrowRef::Panic(_) => "expect panic".to_string(),
+                            other => format!("expect throw {other}"),
+                        };
                         diags.push(Diagnostic::error(
                             "L5",
                             format!(
-                                "{}: 'expect throw {}' targets route '{}' which cannot fail in Lean (no `where` / `throw` / unrescued extern CALL)",
-                                where_, code, r.name,
+                                "{}: '{}' targets route '{}' which cannot fail in Lean under this project's numerics (no `where` / `throw` / failing CALL; checked arithmetic fails only under `lean.numerics: overflow-panic`, division by zero and narrowing only under BitVec numerics)",
+                                where_, spelling, r.name,
                             ),
                         ));
                     }
@@ -5038,7 +5424,7 @@ fn check_lean_expect_targets(
             TestStep::ExpectReturn { .. }
             | TestStep::ExpectReturnTuple { .. }
             | TestStep::ExpectReturnLens { .. } => {
-                if let Some(r) = current_route {
+                if let Some((_, r)) = current_route {
                     if r.return_type.is_none() {
                         diags.push(Diagnostic::error(
                             "L6",
@@ -5051,109 +5437,6 @@ fn check_lean_expect_targets(
                 }
             }
             _ => {}
-        }
-    }
-}
-
-/// Mirror of `codegen::lean::route::route_fail_mode` — true when the
-/// route's Lean signature is wrapped in `Cambrian.RouteResult`. Recurses
-/// into same-entity `call` targets so a wrapper that only delegates to a
-/// failing helper is itself a fail surface (T-X-010 / T-VAL-003).
-///
-/// Includes the evm×lean PN-106 overlay: unrescued typed extern sends.
-fn lean_route_can_fail(program: &Program, entity: &Entity, route: &Route) -> bool {
-    let mut visiting = std::collections::HashSet::new();
-    lean_route_can_fail_rec(program, entity, route, &mut visiting)
-}
-
-fn lean_route_can_fail_rec(
-    program: &Program,
-    entity: &Entity,
-    route: &Route,
-    visiting: &mut std::collections::HashSet<String>,
-) -> bool {
-    if !visiting.insert(route.name.clone()) {
-        return false;
-    }
-    if crate::analysis::route_can_fail_evm_lean(entity, route) {
-        return true;
-    }
-    if crate::analysis::route_has_unrescued_extern_send(program, entity, route) {
-        return true;
-    }
-    let mut found = false;
-    walk_lean_call_callees_for_fail(program, entity, route, visiting, &mut found);
-    found
-}
-
-fn walk_lean_call_callees_for_fail(
-    program: &Program,
-    entity: &Entity,
-    route: &Route,
-    visiting: &mut std::collections::HashSet<String>,
-    found: &mut bool,
-) {
-    fn walk(
-        action: &RouteAction,
-        program: &Program,
-        entity: &Entity,
-        visiting: &mut std::collections::HashSet<String>,
-        found: &mut bool,
-    ) {
-        if *found {
-            return;
-        }
-        match action {
-            RouteAction::CallRoute { name, .. } => {
-                if let Some(target) = entity.routes.iter().find(|r| r.name == *name) {
-                    if lean_route_can_fail_rec(program, entity, target, visiting) {
-                        *found = true;
-                    }
-                }
-            }
-            RouteAction::Conditional {
-                then_actions,
-                else_actions,
-                ..
-            } => {
-                for a in then_actions {
-                    walk(a, program, entity, visiting, found);
-                }
-                for a in else_actions {
-                    walk(a, program, entity, visiting, found);
-                }
-            }
-            RouteAction::For { body, .. } => {
-                for a in body {
-                    walk(a, program, entity, visiting, found);
-                }
-            }
-            RouteAction::Rescue { .. } => {}
-            _ => {}
-        }
-    }
-    match &route.body {
-        RouteBody::Unphased(actions) => {
-            for a in actions {
-                walk(a, program, entity, visiting, found);
-            }
-        }
-        RouteBody::Phased(phases) => {
-            for p in phases {
-                for a in &p.actions {
-                    walk(a, program, entity, visiting, found);
-                }
-            }
-        }
-        RouteBody::Mixed(phases, trailing) => {
-            for p in phases {
-                for a in &p.actions {
-                    walk(a, program, entity, visiting, found);
-                }
-            }
-            for a in trailing {
-                walk(a, program, entity, visiting, found);
-            }
         }
     }
 }
@@ -5304,6 +5587,10 @@ fn check_lean_no_loops_in_action(action: &RouteAction, where_: &str, diags: &mut
                 check_lean_no_loops_in_expr(opts, where_, diags);
             }
         }
+        RouteAction::OnRevert { action, throw } => {
+            check_lean_no_loops_in_action(action, where_, diags);
+            check_lean_no_loops_in_action(throw, where_, diags);
+        }
         RouteAction::Rescue { action, .. } => {
             check_lean_no_loops_in_action(action, where_, diags);
         }
@@ -5344,9 +5631,9 @@ fn check_lean_no_loops_in_expr_inner(
     diags: &mut Vec<Diagnostic>,
     allow_closure: bool,
 ) {
-    match expr {
-        Expr::For(_, _, _) => {}
-        Expr::Closure(_, body) => {
+    match &expr.kind {
+        ExprKind::For(_, _, _) => {}
+        ExprKind::Closure(_, body) => {
             if allow_closure {
                 check_lean_no_loops_in_expr_inner(body, where_, diags, false);
             } else {
@@ -5359,65 +5646,65 @@ fn check_lean_no_loops_in_expr_inner(
                 ));
             }
         }
-        Expr::Range(lo, hi) => {
+        ExprKind::Range(lo, hi) => {
             // P4c lifted the restriction: `lo..hi` lowers to a Lean
             // `List Nat` via `lean_expr::gen_range_list` and composes
             // with `for` / `.fold` / `.map` / `.filter` chains.
             check_lean_no_loops_in_expr_inner(lo, where_, diags, allow_closure);
             check_lean_no_loops_in_expr_inner(hi, where_, diags, allow_closure);
         }
-        Expr::MethodCall(receiver, name, args) => {
+        ExprKind::MethodCall(receiver, name, args) => {
             let allow_closure_arg = matches!(name.as_str(), "filter" | "map" | "fold" | "for_each");
             check_lean_no_loops_in_expr_inner(receiver, where_, diags, false);
             for a in args {
                 check_lean_no_loops_in_expr_inner(a, where_, diags, allow_closure_arg);
             }
         }
-        Expr::BinOp(l, _, r) | Expr::Index(l, r) => {
+        ExprKind::BinOp(l, _, r) | ExprKind::Index(l, r) => {
             check_lean_no_loops_in_expr_inner(l, where_, diags, allow_closure);
             check_lean_no_loops_in_expr_inner(r, where_, diags, allow_closure);
         }
-        Expr::UnaryOp(_, e) | Expr::FieldAccess(e, _) | Expr::Some(e) | Expr::Cast(e, _) => {
+        ExprKind::UnaryOp(_, e) | ExprKind::FieldAccess(e, _) | ExprKind::Some(e) | ExprKind::Cast(e, _) => {
             check_lean_no_loops_in_expr_inner(e, where_, diags, allow_closure);
         }
-        Expr::FnCall(_, args)
-        | Expr::ArrayLit(args)
-        | Expr::Tuple(args)
-        | Expr::EnumVariantWithData(_, _, args)
-        | Expr::MacroRef(_, args)
-        | Expr::NamespacedCall { args, .. } => {
+        ExprKind::FnCall(_, args)
+        | ExprKind::ArrayLit(args)
+        | ExprKind::Tuple(args)
+        | ExprKind::EnumVariantWithData(_, _, args)
+        | ExprKind::MacroRef(_, args)
+        | ExprKind::NamespacedCall { args, .. } => {
             for a in args {
                 check_lean_no_loops_in_expr_inner(a, where_, diags, allow_closure);
             }
         }
-        Expr::If(c, t, e) => {
+        ExprKind::If(c, t, e) => {
             check_lean_no_loops_in_expr_inner(c, where_, diags, allow_closure);
             check_lean_no_loops_in_expr_inner(t, where_, diags, allow_closure);
             if let Some(e) = e {
                 check_lean_no_loops_in_expr_inner(e, where_, diags, allow_closure);
             }
         }
-        Expr::Let(_, v, b) => {
+        ExprKind::Let(_, v, b) => {
             check_lean_no_loops_in_expr_inner(v, where_, diags, allow_closure);
             check_lean_no_loops_in_expr_inner(b, where_, diags, allow_closure);
         }
-        Expr::Block(items) => {
+        ExprKind::Block(items) => {
             for it in items {
                 check_lean_no_loops_in_expr_inner(it, where_, diags, allow_closure);
             }
         }
-        Expr::Match(s, arms) => {
+        ExprKind::Match(s, arms) => {
             check_lean_no_loops_in_expr_inner(s, where_, diags, allow_closure);
             for arm in arms {
                 check_lean_no_loops_in_expr_inner(&arm.body, where_, diags, allow_closure);
             }
         }
-        Expr::RecordConstruct(_, fields) | Expr::RecordUpdate(_, fields) => {
+        ExprKind::RecordConstruct(_, fields) | ExprKind::RecordUpdate(_, fields) => {
             for (_, v) in fields {
                 check_lean_no_loops_in_expr_inner(v, where_, diags, allow_closure);
             }
         }
-        Expr::AddressOf {
+        ExprKind::AddressOf {
             args, with_params, ..
         } => {
             for a in args {
@@ -5427,24 +5714,24 @@ fn check_lean_no_loops_in_expr_inner(
                 check_lean_no_loops_in_expr_inner(v, where_, diags, allow_closure);
             }
         }
-        Expr::Encode { value, .. } => {
+        ExprKind::Encode { value, .. } => {
             check_lean_no_loops_in_expr_inner(value, where_, diags, allow_closure);
         }
-        Expr::IntLiteral(_)
+        ExprKind::IntLiteral(_)
        
        
-        | Expr::StringLiteral(_)
-        | Expr::BytesLiteral(_)
-        | Expr::BoolLiteral(_)
-        | Expr::EmptyCollection
-        | Expr::Ident(_)
-        | Expr::TemporalRef(_)
-        | Expr::MsgField(_)
-        | Expr::SysField(_)
-        | Expr::TraceField(_)
-        | Expr::TraceCall { .. }
-        | Expr::EnumVariant(_, _)
-        | Expr::None => {}
+        | ExprKind::StringLiteral(_)
+        | ExprKind::BytesLiteral(_)
+        | ExprKind::BoolLiteral(_)
+        | ExprKind::EmptyCollection
+        | ExprKind::Ident(_)
+        | ExprKind::TemporalRef(_)
+        | ExprKind::MsgField(_)
+        | ExprKind::SysField(_)
+        | ExprKind::TraceField(_)
+        | ExprKind::TraceCall { .. }
+        | ExprKind::EnumVariant(_, _)
+        | ExprKind::None => {}
     }
 }
 
@@ -5527,7 +5814,7 @@ mod tests {
         assert!(a_pos < b_pos, "m_a should be computed before m_b");
     }
 
-    // ===== V43: Temporal refs only in transform bodies =====
+    // ===== V43: Temporal refs in transform bodies and route actions only =====
 
     #[test]
     fn v43_temporal_in_transform_ok() {
@@ -5567,7 +5854,7 @@ mod tests {
     }
 
     #[test]
-    fn v43_temporal_in_route_let_rejected() {
+    fn v43_admits_temporal_in_route_actions() {
         let prog = parse(
             r#"
             entity E {
@@ -5583,9 +5870,7 @@ mod tests {
         "#,
         );
         let diags = validate(&prog);
-        let errors: Vec<_> = diags.iter().filter(|d| d.code == "V43").collect();
-        assert_eq!(errors.len(), 1);
-        assert!(errors[0].message.contains("let"));
+        assert!(diags.iter().all(|d| d.code != "V43"), "{diags:?}");
     }
 
     #[test]
@@ -5941,6 +6226,29 @@ mod tests {
         let diags = validate(&prog);
         let warnings: Vec<_> = diags.iter().filter(|d| d.code == "W3").collect();
         assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn w3_constant_used_from_another_entity_no_warning() {
+        let prog = parse(
+            r#"
+            entity Token {
+                const A: u64 = 100
+                const B: u64 = 1
+                routes { go() => [] }
+            }
+            entity User {
+                routes {
+                    go() where m_val < Token.A : throw 1 => []
+                }
+                m_val: u64 {}
+            }
+        "#,
+        );
+        let diags = validate(&prog);
+        let warnings: Vec<_> = diags.iter().filter(|d| d.code == "W3").collect();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].message.contains("'B'"));
     }
 
     // ===== V13: Duplicate phase names =====

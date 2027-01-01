@@ -1,0 +1,35 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// EVM-only unit tests (listed in project.evm.yaml only — not project.lean.yaml).
+
+test "factory guard unauthorized token deploy" for RehearsalToken {
+    let deployer: address = 0x0000000000000000000000000000000000000000000000000000000000000d01
+    let attacker: address = 0x0000000000000000000000000000000000000000000000000000000000000bad
+
+    msg { sender: attacker }
+    call constructor(deployer)
+    expect throw platform::FactoryUnauthorized
+}
+
+test "re-init constructor rejected" for RehearsalToken {
+    let deployer: address = 0x0000000000000000000000000000000000000000000000000000000000000d01
+
+    call constructor(deployer)
+    msg { sender: deployer }
+    call constructor(deployer)
+    expect throw platform::AlreadyInitialized
+}
+
+// CTI: deploy-peer + expect return (Q14 nearest-effect; mirrors PROP-RHT-M01 as plain test)
+test "registry deploy positional expect return" for RehearsalToken {
+    let deployer: address = 0x0000000000000000000000000000000000000000000000000000000000000d01
+
+    call constructor(deployer)
+    msg { sender: deployer }
+    deploy reg = RhtRegistry(RehearsalToken.address())
+    call reg.tokenAddr()
+    expect return RehearsalToken.address()
+    call totalSupply()
+    expect return RehearsalToken.INITIAL_SUPPLY
+}

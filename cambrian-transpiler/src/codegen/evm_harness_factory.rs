@@ -81,7 +81,7 @@ pub fn emit_factory_deploy_entity(
     let fn_name = factory_deploy_fn_name(entity_name);
     if deploy_args.is_empty() {
         out.push_str(&format!(
-            "        {} = {}(address({}.{}()));\n",
+            "        {} = {}(payable(address({}.{}())));\n",
             var_name,
             entity_name,
             CAMBRIAN_FACTORY_VAR,
@@ -89,12 +89,77 @@ pub fn emit_factory_deploy_entity(
         ));
     } else {
         out.push_str(&format!(
-            "        {} = {}(address({}.{}({})));\n",
+            "        {} = {}(payable(address({}.{}({}))));\n",
             var_name,
             entity_name,
             CAMBRIAN_FACTORY_VAR,
             fn_name,
             deploy_args.join(", ")
         ));
+    }
+}
+
+/// A test-side value is literally zero (`0`, `uint256(0)`).
+pub(crate) fn is_zero_value(v: &str) -> bool {
+    matches!(v.trim(), "0" | "uint256(0)")
+}
+
+/// `<target> = <Entity>(payable(address(factory.deploy<E>(args))))` carrying
+/// `value`. A payable `deploy*` takes `{value: v}`; a nonpayable one
+/// (`evm.allow_constructor_payable: false`) is reached by a low-level call
+/// that reverts as the EVM does, unless the value is literally zero.
+/// `decl` is the target's type when the assignment declares it.
+pub(crate) fn emit_factory_deploy_valued(
+    entity_name: &str,
+    decl: Option<&str>,
+    target: &str,
+    deploy_args: &[String],
+    value: Option<&str>,
+    payable: bool,
+    out: &mut String,
+) {
+    let fn_name = factory_deploy_fn_name(entity_name);
+    let args = deploy_args.join(", ");
+    let lhs = match decl {
+        Some(ty) => format!("{ty} {target}"),
+        None => target.to_string(),
+    };
+    match value {
+        Some(v) if payable => out.push_str(&format!(
+            "        {lhs} = {entity_name}(payable(address({CAMBRIAN_FACTORY_VAR}.{fn_name}{{value: {v}}}({args}))));\n"
+        )),
+        Some(v) if !is_zero_value(v) => {
+            if let Some(ty) = decl {
+                out.push_str(&format!("        {ty} {target};\n"));
+            }
+            let sep = if args.is_empty() { "" } else { ", " };
+            out.push_str(&format!(
+                "        {{\n            (bool __cbr_ok, bytes memory __cbr_data) = address({CAMBRIAN_FACTORY_VAR}).call{{value: {v}}}(abi.encodeWithSelector({CAMBRIAN_FACTORY_VAR}.{fn_name}.selector{sep}{args}));\n            if (!__cbr_ok) {{ assembly (\"memory-safe\") {{ revert(add(__cbr_data, 32), mload(__cbr_data)) }} }}\n            {target} = {entity_name}(payable(abi.decode(__cbr_data, (address))));\n        }}\n"
+            ));
+        }
+        _ => out.push_str(&format!(
+            "        {lhs} = {entity_name}(payable(address({CAMBRIAN_FACTORY_VAR}.{fn_name}({args}))));\n"
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn factory_deploy_casts_through_payable_address() {
+        let mut out = String::new();
+        emit_factory_deploy_entity(
+            "MultisigWallet",
+            "_wallet",
+            &["OWNER_1".into()],
+            &mut out,
+        );
+        assert!(
+            out.contains("MultisigWallet(payable(address(_cambrianFactory."),
+            "{out}"
+        );
+        assert!(!out.contains("MultisigWallet(address("), "{out}");
     }
 }

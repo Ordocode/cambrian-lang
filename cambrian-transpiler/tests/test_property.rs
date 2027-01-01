@@ -285,7 +285,7 @@ property "incr" (amount: u64) for Counter with { m_count: 0 } {
     assert_eq!(f.params.len(), 1);
     assert_eq!(
         f.init_state,
-        vec![("m_count".to_string(), ast::Expr::IntLiteral(U256::ZERO))]
+        vec![("m_count".to_string(), ast::Expr::new(ast::ExprKind::IntLiteral(U256::ZERO)))]
     );
     // First step is the synthesized bound, then the assume + call survive.
     assert!(matches!(&f.body[0], TestStep::Bound { var, .. } if var == "amount"));
@@ -468,7 +468,7 @@ property "reset from any start" for Counter with { m_count: * } {
         "forall state field becomes a fuzz parameter");
     assert!(
         f.init_state.iter().any(|(n, v)| n == "m_count"
-            && matches!(v, ast::Expr::Ident(id) if id == "m_count")),
+            && matches!(v, ast::Expr { kind: ast::ExprKind::Ident(id), .. } if id == "m_count")),
         "forall state field is pinned to the sampled parameter",
     );
 }
@@ -888,13 +888,14 @@ fn expect_predicate_lowers_on_lean_and_foundry() {
         .find(|s| s.contains("holds"))
         .expect("holds theorem");
     for needle in [
-        "_result_0 !=",
+        // C34: spec statements are Prop (`≠`, `∧`, `=`).
+        "_result_0 ≠",
         "_result_0 >",
-        "&&",
+        " ∧ ",
         ".m_count",
         "≥",
         ".m_count +",
-        "==",
+        ") = (",
     ] {
         assert!(
             holds_thm.contains(needle),
@@ -947,51 +948,6 @@ fn expect_predicate_lowers_on_lean_and_foundry() {
     );
 }
 
-#[cfg(feature = "revm")]
-#[test]
-fn expect_predicate_lowers_on_revm() {
-    use cambrian_transpiler::codegen::evm_revm_test_codegen::generate_revm_tests;
-    use cambrian_transpiler::project::{FuzzConfig, InvariantConfig, RevmTestConfig};
-
-    let mut prog = pred_suite();
-    desugar_properties(&mut prog);
-    let files = generate_revm_tests(
-        &prog,
-        "counter",
-        false,
-        &RevmTestConfig {
-            enabled: true,
-            ..Default::default()
-        },
-        &FuzzConfig::default(),
-        &InvariantConfig::default(),
-    );
-    let rust = files
-        .iter()
-        .find(|(p, _)| p == "revm-tests/tests/counter.rs")
-        .map(|(_, src)| src.as_str())
-        .expect("counter revm test");
-    for needle in [
-        "let _ret = t.call(ICounter::getCountCall {  });",
-        "assert!((_ret != 0u64), \"test 'holds': expect predicate failed\");",
-        "let m_count = { let _got = t.call(ICounter::m_countCall {}); _got };",
-        "assert!(((_ret > 0u64) && (m_count >= 1u64)), \"test 'holds': expect predicate failed\");",
-        "assert!(((m_count + 0u64) == m_count), \"test 'holds': expect predicate failed\");",
-        "assert!((_ret.0 > 1u64), \"test 'lens': expect predicate failed\");",
-    ] {
-        assert!(rust.contains(needle), "revm holds missing {needle:?}:\n{rust}");
-    }
-    let eq = rust
-        .split("fn test_eq_stays_eq")
-        .nth(1)
-        .expect("eq test");
-    assert!(eq.contains("assert_eq!"), "equality expect stays assert_eq:\n{eq}");
-    let eq_head = eq.split("fn test_").next().unwrap_or(eq);
-    assert!(
-        !eq_head.contains("expect predicate failed"),
-        "equality expect must not emit a predicate assert:\n{eq_head}"
-    );
-}
 
 #[cfg(feature = "rust-targets")]
 #[test]

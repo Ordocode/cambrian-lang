@@ -30,7 +30,7 @@ entity StdlibDemo {
             return(m_data.is_empty())
         ]
         getBalance() -> u128 => [
-            return(sys::balance)
+            return(sys::balance as u128)
         ]
         calcFee(amount: u64, rate: u64, base: u64) -> u64 => [
             return(std::math::muldiv(amount, rate, base))

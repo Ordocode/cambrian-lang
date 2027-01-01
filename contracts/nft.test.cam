@@ -5,7 +5,6 @@
 
 test "constructor sets collection metadata" for NftCollection {
     let owner = 0x0000000000000000000000000000000000000000000000000000000000000001
-    msg { sender: owner }
     call constructor("CoolNFTs", "CNFT")
     expect state { m_total_supply: 0 }
 }
@@ -14,8 +13,8 @@ test "mint creates a new token" for NftCollection {
     let owner = 0x0000000000000000000000000000000000000000000000000000000000000001
     let alice = 0x0000000000000000000000000000000000000000000000000000000000000002
 
-    msg { sender: owner }
     call constructor("CoolNFTs", "CNFT")
+    msg { sender: owner }
 
     msg { sender: owner }
     call mint(alice, 1, "ipfs://token1")
@@ -26,8 +25,8 @@ test "mint by non-owner throws" for NftCollection {
     let owner = 0x0000000000000000000000000000000000000000000000000000000000000001
     let alice = 0x0000000000000000000000000000000000000000000000000000000000000002
 
-    msg { sender: owner }
     call constructor("CoolNFTs", "CNFT")
+    msg { sender: owner }
 
     msg { sender: alice }
     call mint(alice, 1, "ipfs://token1")
@@ -38,8 +37,8 @@ test "mint duplicate token id throws" for NftCollection {
     let owner = 0x0000000000000000000000000000000000000000000000000000000000000001
     let alice = 0x0000000000000000000000000000000000000000000000000000000000000002
 
-    msg { sender: owner }
     call constructor("CoolNFTs", "CNFT")
+    msg { sender: owner }
 
     msg { sender: owner }
     call mint(alice, 1, "ipfs://token1")
@@ -54,8 +53,8 @@ test "transfer moves ownership" for NftCollection {
     let alice = 0x0000000000000000000000000000000000000000000000000000000000000002
     let bob   = 0x0000000000000000000000000000000000000000000000000000000000000003
 
-    msg { sender: owner }
     call constructor("CoolNFTs", "CNFT")
+    msg { sender: owner }
 
     msg { sender: owner }
     call mint(alice, 1, "ipfs://token1")
@@ -68,8 +67,8 @@ test "transfer to self throws" for NftCollection {
     let owner = 0x0000000000000000000000000000000000000000000000000000000000000001
     let alice = 0x0000000000000000000000000000000000000000000000000000000000000002
 
-    msg { sender: owner }
     call constructor("CoolNFTs", "CNFT")
+    msg { sender: owner }
 
     msg { sender: owner }
     call mint(alice, 1, "ipfs://token1")
@@ -82,8 +81,8 @@ test "transfer nonexistent token throws" for NftCollection {
     let owner = 0x0000000000000000000000000000000000000000000000000000000000000001
     let alice = 0x0000000000000000000000000000000000000000000000000000000000000002
 
-    msg { sender: owner }
     call constructor("CoolNFTs", "CNFT")
+    msg { sender: owner }
 
     call transfer(alice, owner, 999)
     expect throw 4
@@ -93,8 +92,8 @@ test "burn decreases supply" for NftCollection {
     let owner = 0x0000000000000000000000000000000000000000000000000000000000000001
     let alice = 0x0000000000000000000000000000000000000000000000000000000000000002
 
-    msg { sender: owner }
     call constructor("CoolNFTs", "CNFT")
+    msg { sender: owner }
 
     msg { sender: owner }
     call mint(alice, 1, "ipfs://token1")
@@ -107,8 +106,8 @@ test "burn decreases supply" for NftCollection {
 test "burn nonexistent token throws" for NftCollection {
     let owner = 0x0000000000000000000000000000000000000000000000000000000000000001
 
-    msg { sender: owner }
     call constructor("CoolNFTs", "CNFT")
+    msg { sender: owner }
 
     call burn(999)
     expect throw 4
@@ -118,8 +117,8 @@ test "totalSupply tracks mints and burns" for NftCollection {
     let owner = 0x0000000000000000000000000000000000000000000000000000000000000001
     let alice = 0x0000000000000000000000000000000000000000000000000000000000000002
 
-    msg { sender: owner }
     call constructor("CoolNFTs", "CNFT")
+    msg { sender: owner }
 
     call totalSupply()
     expect return 0

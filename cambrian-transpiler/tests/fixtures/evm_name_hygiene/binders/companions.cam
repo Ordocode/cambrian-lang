@@ -1,0 +1,40 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Separately labeled companions; the original incident source is untouched.
+pure fn binder_combine(after: u64, _after: u64) -> u64 {
+    after * 100 + _after
+}
+
+pure fn binder_fold(values: Vec<u64>) -> u64 {
+    values.fold(0, |after, _after| after * 100 + _after)
+}
+
+entity BinderCases {
+    routes {
+        view ordered(after: u64, _after: u64) -> u64 => [
+            return(after * 100 + _after)
+        ]
+        view reverse(_after: u64, after: u64) -> u64 => [
+            return(after * 100 + _after)
+        ]
+        view underscores(after: u64, _after: u64, __after: u64, ___after: u64) -> u64 => [
+            return(after * 1000 + _after * 100 + __after * 10 + ___after)
+        ]
+        view localJoin(first: u64, second: u64) -> u64 => [
+            let after = first;
+            let _after = second;
+            return(binder_combine(after, _after))
+        ]
+        view pureJoin(after: u64, _after: u64) -> u64 => [
+            return(binder_combine(after, _after))
+        ]
+        view iterJoin(values: Vec<u64>) -> u64 => [
+            return(binder_fold(values))
+        ]
+        phaseJoin(first: u64, second: u64) -> u64 => [
+            first: [ let after = first; let _after = second; ]
+            second: [ return(binder_combine(after, _after)) ]
+        ]
+    }
+}

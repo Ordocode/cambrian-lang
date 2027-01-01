@@ -405,8 +405,8 @@ fn det_factory_uses_create2() {
     let files = backend.gen_project(&project);
     let (_, code) = &files[0];
     assert!(
-        code.contains("salt: bytes32(0)"),
-        "factory should use CREATE2 with salt"
+        code.contains("create2(callvalue(), add(_cam_initcode, 32), mload(_cam_initcode), 0)"),
+        "factory should use CREATE2 with salt 0"
     );
     assert!(
         code.contains("0xff"),
@@ -719,13 +719,13 @@ fn det_gap5_both_spellings_produce_identical_create2() {
     let code = det_member_init_code();
     let owner = extract_contract(&code, "Owner");
 
-    let needle = "next_m_other_dot = ";
-    let dot_start = owner.find(needle).expect("next_m_other_dot assignment");
+    let needle = "m_other_dot = ";
+    let dot_start = owner.find(needle).expect("m_other_dot assignment");
     let dot_end = owner[dot_start..].find(';').map(|i| dot_start + i).unwrap();
     let dot_rhs = &owner[dot_start + needle.len()..dot_end];
 
-    let needle = "next_m_other_aof = ";
-    let aof_start = owner.find(needle).expect("next_m_other_aof assignment");
+    let needle = "m_other_aof = ";
+    let aof_start = owner.find(needle).expect("m_other_aof assignment");
     let aof_end = owner[aof_start..].find(';').map(|i| aof_start + i).unwrap();
     let aof_rhs = &owner[aof_start + needle.len()..aof_end];
 
@@ -772,7 +772,7 @@ fn det_gap6_singleton_predict_uses_zero_arg_create2() {
     // For zero identity args, the CREATE2 inner abi.encode call should only
     // contain the factory address (no identity args).
     assert!(factory.contains(
-        "keccak256(abi.encodePacked(type(GlobalRegistry).creationCode, abi.encode(address(this))))"),
+        "keccak256(abi.encodePacked(_loadCreationCode(keccak256(\"GlobalRegistry\")), abi.encode(address(this))))"),
         "Singleton predict should encode only factory address (no identity args); got:\n{}", factory);
 }
 
@@ -1040,21 +1040,30 @@ fn program_with_entity_first_reorders() {
 }
 
 // ===========================================================================
-// revm test backend (config + generated crate layout)
+// Removed revm test backend
 // ===========================================================================
 
 #[test]
-fn revm_tests_disabled_by_default() {
-    let project = Project::load(&fixture("project.yaml")).unwrap();
-    assert!(project.config.revm_tests.is_none());
+fn revm_tests_key_is_ignored_with_a_warning() {
+    let yaml = "target: evm\nsources:\n  - counter.cam\n  - counter.test.cam\nrevm_tests:\n  enabled: true\n";
+    let dir = tempdir();
+    let yaml_path = dir.join("project.yaml");
+    std::fs::write(&yaml_path, yaml).unwrap();
+    for name in ["counter.cam", "counter.test.cam"] {
+        std::fs::copy(fixture(name), dir.join(name)).unwrap();
+    }
+
+    let project = Project::load(&yaml_path).unwrap();
+    assert_eq!(
+        project.config.key_warnings,
+        ["`revm_tests` is ignored: the revm test harness was removed; the Foundry harness runs the generated tests"],
+    );
     let backend = EvmSolidityBackend {
         deterministic_addresses: true,
     };
     let files = backend.gen_project(&project);
-    assert!(
-        !files.iter().any(|(p, _)| p.starts_with("revm-tests/")),
-        "revm-tests/ should NOT be generated unless the project YAML opts in"
-    );
+    assert!(files.iter().any(|(p, _)| p.starts_with("test/")));
+    assert!(!files.iter().any(|(p, _)| p.starts_with("revm-tests/")));
 }
 
 // ===========================================================================
@@ -1151,8 +1160,7 @@ fn invariant_yaml_loads_and_resolves_defaults() {
 }
 
 /// Forall-ized invariant initial state (`init { m_count: * }`) seeds a
-/// fuzzer-random starting value on the dynamic Foundry / revm targets
-/// (rather than being Lean-only).
+/// fuzzer-random starting value on Foundry (rather than being Lean-only).
 #[test]
 fn dynamic_forall_invariant_init_seeds_random_state() {
     let project = Project::load(&fixture("project_invariant.yaml")).unwrap();
@@ -1176,31 +1184,12 @@ fn dynamic_forall_invariant_init_seeds_random_state() {
         ),
         "the random forall value should be written into the SUT storage slot:\n{sol}"
     );
-
-    // revm: the forall field becomes an extra proptest input written before
-    // the action sequence runs.
-    #[cfg(feature = "revm")]
-    {
-        let (_, rs) = files
-            .iter()
-            .find(|(p, _)| p == "revm-tests/tests/counter.rs")
-            .expect("revm-tests/tests/counter.rs must exist");
-        assert!(
-            rs.contains("__fa_m_count in any::<[u8; 32]>().prop_map(|b| U256::from_be_bytes(b))"),
-            "forall field should be sampled as a proptest input:\n{rs}"
-        );
-        assert!(
-            rs.contains("t.write_storage(U256::from(0u64), __fa_m_count);"),
-            "the sampled forall value should be written into storage before the trace:\n{rs}"
-        );
-    }
 }
 
 /// A forall-ized `ctx { ... }` block on an invariant seeds the blockchain
 /// context dynamically: `sys::now: *` randomizes the initial timestamp and
 /// `msg::sender: *` varies the caller. Foundry randomizes the timestamp in
-/// `setUp` and leaves the sender pool unrestricted; revm samples both as
-/// proptest inputs and applies them before the trace.
+/// `setUp` and leaves the sender pool unrestricted.
 #[test]
 fn dynamic_forall_invariant_ctx_seeds_random_context() {
     let project = Project::load(&fixture("project_invariant.yaml")).unwrap();
@@ -1222,31 +1211,6 @@ fn dynamic_forall_invariant_ctx_seeds_random_context() {
         sol.contains("senders left unrestricted"),
         "forall msg::sender should leave Foundry's sender pool unrestricted:\n{sol}"
     );
-
-    // revm: both ctx params become proptest inputs applied before the trace.
-    #[cfg(feature = "revm")]
-    {
-        let (_, rs) = files
-            .iter()
-            .find(|(p, _)| p == "revm-tests/tests/counter.rs")
-            .expect("revm-tests/tests/counter.rs must exist");
-        assert!(
-            rs.contains("__ctx_sys_now in any::<u64>()"),
-            "forall sys::now should be sampled as a proptest input:\n{rs}"
-        );
-        assert!(
-            rs.contains("t.set_timestamp(__ctx_sys_now);"),
-            "the sampled timestamp should be applied before the trace:\n{rs}"
-        );
-        assert!(
-            rs.contains("__ctx_msg_sender in any::<[u8; 20]>().prop_map(Address::from)"),
-            "forall msg::sender should be sampled as a proptest input:\n{rs}"
-        );
-        assert!(
-            rs.contains("t.set_sender(__ctx_msg_sender);"),
-            "the sampled sender should be applied before the trace:\n{rs}"
-        );
-    }
 }
 
 /// Forall-ized state members are sampled according to their declared type so
@@ -1270,7 +1234,7 @@ invariant "fields stay" for Registry {
     check m_big >= 0
 }
 "#;
-    let yaml = "target: evm\nsources:\n  - reg.cam\ninvariant:\n  runs: 8\n  depth: 4\nrevm_tests:\n  enabled: true\n";
+    let yaml = "target: evm\nsources:\n  - reg.cam\ninvariant:\n  runs: 8\n  depth: 4\n";
     let dir = tempdir();
     std::fs::write(dir.join("reg.cam"), src).unwrap();
     let yaml_path = dir.join("project.yaml");
@@ -1282,26 +1246,7 @@ invariant "fields stay" for Registry {
     };
     let files = backend.gen_project(&project);
 
-    // revm: address → clean 20-byte, bool → 0/1, U256 → full 32-byte.
-    #[cfg(feature = "revm")]
-    {
-        let (_, rs) = files
-            .iter()
-            .find(|(p, _)| p == "revm-tests/tests/registry.rs")
-            .expect("revm-tests/tests/registry.rs must exist");
-        assert!(
-            rs.contains("__fa_m_owner in any::<[u8; 20]>().prop_map(|b| U256::from_be_slice(&b))"),
-            "address forall should sample a clean 160-bit value:\n{rs}"
-        );
-        assert!(rs.contains("__fa_m_active in any::<bool>().prop_map(|b| if b { U256::from(1u64) } else { U256::ZERO })"),
-        "bool forall should sample a clean 0/1 value:\n{rs}");
-        assert!(
-            rs.contains("__fa_m_big in any::<[u8; 32]>().prop_map(|b| U256::from_be_bytes(b))"),
-            "wide-int forall should keep a full 32-byte sample:\n{rs}"
-        );
-    }
-
-    // Foundry: address → uint160-masked, bool → % 2, U256 → raw.
+    // Foundry: address → uint160-masked, bool → a `bool` sample, U256 → raw.
     let (_, sol) = files
         .iter()
         .find(|(p, _)| p == "test/Invariant_Registry_fields_stay.t.sol")
@@ -1311,8 +1256,8 @@ invariant "fields stay" for Registry {
         "address forall should mask to 160 bits on Foundry:\n{sol}"
     );
     assert!(
-        sol.contains("uint256 __fa_m_active = vm.randomUint() % 2;"),
-        "bool forall should collapse to 0/1 on Foundry:\n{sol}"
+        sol.contains("bool __fa_m_active = vm.randomUint() % 2 == 1;"),
+        "bool forall should be sampled as a bool on Foundry:\n{sol}"
     );
     assert!(
         sol.contains("uint256 __fa_m_big = vm.randomUint();"),
@@ -1409,11 +1354,11 @@ fn foundry_codegen_emits_handler_and_invariant_test() {
 }
 
 /// Trace-aware invariant conditions (`trace::length` / `count` /
-/// `lastWas`) wire per-run accumulator counters into both dynamic EVM
-/// backends, and `assume` conditions go through the same state-getter
+/// `lastWas`) wire per-run accumulator counters into the Foundry handler,
+/// and `assume` conditions go through the same state-getter
 /// substitution as `check`.
 #[test]
-fn dynamic_trace_invariant_emits_counters_on_foundry_and_revm() {
+fn dynamic_trace_invariant_emits_counters_on_foundry() {
     let project = Project::load(&fixture("project_trace_invariant.yaml")).unwrap();
     let backend = EvmSolidityBackend {
         deterministic_addresses: true,
@@ -1450,39 +1395,6 @@ fn dynamic_trace_invariant_emits_counters_on_foundry_and_revm() {
         sol.contains("_traceCount_increment++;"),
         "Foundry should bump the per-route counter:\n{sol}"
     );
-
-    // --- revm: proptest-loop locals + prop_assume! + bumps. ---
-    #[cfg(feature = "revm")]
-    {
-        let (_, rs) = files
-            .iter()
-            .find(|(p, _)| p == "revm-tests/tests/counter.rs")
-            .expect("revm-tests/tests/counter.rs must exist");
-        assert!(
-            rs.contains("let mut trace_len: U256 = U256::ZERO;"),
-            "revm should declare a trace_len local:\n{rs}"
-        );
-        assert!(
-            rs.contains("let mut trace_count_increment: U256 = U256::ZERO;"),
-            "revm should declare per-route trace_count locals:\n{rs}"
-        );
-        assert!(
-            rs.contains("let mut trace_last_reset: bool = false;"),
-            "revm should declare trace_last flags:\n{rs}"
-        );
-        assert!(
-            rs.contains("prop_assume!((trace_len < U256::from(8u64)));"),
-            "revm should lower trace::length assume to prop_assume!:\n{rs}"
-        );
-        assert!(
-            rs.contains("trace_len += U256::from(1u8);"),
-            "revm should bump trace_len after a successful call:\n{rs}"
-        );
-        assert!(
-            rs.contains("trace_count_increment += U256::from(1u8);"),
-            "revm should bump the per-route counter:\n{rs}"
-        );
-    }
 }
 
 /// End-to-end snapshot for the Foundry
@@ -1709,8 +1621,8 @@ fn ackinacki_target_rejects_multi_entity_invariant_with_I7() {
 }
 
 #[test]
-fn validation_rejects_coverage_without_revm_tests() {
-    // F1: revm_tests.coverage.enabled requires revm_tests.enabled = true.
+fn validation_rejects_ackinacki_coverage_on_another_target() {
+    // F1: ackinacki.coverage.enabled requires target = "ackinacki".
     let yaml = "\
 name: counter-bad-f1
 target: evm
@@ -1718,8 +1630,7 @@ output_dir: build_bad_f1/
 sources:
   - counter.cam
 
-revm_tests:
-  enabled: false
+ackinacki:
   coverage:
     enabled: true
     engine: libfuzzer
@@ -1733,22 +1644,22 @@ revm_tests:
     let diags = cambrian_transpiler::validate::validate_project_config(&project.config);
     let f1: Vec<_> = diags.iter().filter(|d| d.code == "F1").collect();
     assert!(!f1.is_empty(),
-        "validator should emit F1 when revm_tests.coverage.enabled but revm_tests is disabled, got diags: {:?}",
+        "validator should emit F1 when ackinacki.coverage is enabled on target evm, got diags: {:?}",
         diags.iter().map(|d| (d.code.to_string(), d.message.to_string())).collect::<Vec<_>>());
 }
 
+#[cfg(feature = "rust-targets")]
 #[test]
 #[allow(non_snake_case)]
 fn validation_rejects_unknown_coverage_engine_with_F3() {
     let yaml = "\
 name: counter-bad-f3
-target: evm
+target: ackinacki
 output_dir: build_bad_f3/
 sources:
   - counter.cam
 
-revm_tests:
-  enabled: true
+ackinacki:
   coverage:
     enabled: true
     engine: notarealengine
@@ -1767,28 +1678,6 @@ revm_tests:
     );
 }
 
-#[cfg(not(feature = "revm"))]
-#[test]
-fn revm_tests_enabled_does_not_emit_crate_without_feature() {
-    let project = Project::load(&fixture("project_revm.yaml")).unwrap();
-    assert!(
-        project
-            .config
-            .revm_tests
-            .as_ref()
-            .is_some_and(|c| c.enabled),
-        "YAML must still parse revm_tests.enabled"
-    );
-    let backend = EvmSolidityBackend {
-        deterministic_addresses: true,
-    };
-    let files = backend.gen_project(&project);
-    assert!(
-        !files.iter().any(|(p, _)| p.starts_with("revm-tests/")),
-        "revm-tests/ must not be emitted without the revm feature, got: {:#?}",
-        files.iter().map(|(p, _)| p).collect::<Vec<_>>()
-    );
-}
 
 #[cfg(not(feature = "predictable-profile"))]
 #[test]

@@ -135,6 +135,10 @@ fn merge_invariant_overlay(catalog: &InvariantDecl, supplemental: &InvariantDecl
     merged.emit_policy = InvariantEmitPolicy::Emit;
     merged.span = supplemental.span;
 
+    if !supplemental.constructions.is_empty() {
+        merged.constructions = supplemental.constructions.clone();
+    }
+
     if supplemental.skip_from {
         merged.skip_from = true;
     }
@@ -190,7 +194,13 @@ fn merge_invariant_overlay(catalog: &InvariantDecl, supplemental: &InvariantDecl
     } else {
         // Supplemental checks replace the catalog predicate when the linked
         // shell carries an EVM-lowering-safe equivalent (CAM-H-02 delta).
-        merged.checks = supplemental.checks.clone();
+        if merged.constructions.is_empty() {
+            merged.checks = supplemental.checks.clone();
+        } else {
+            // Explicit setup instantiates the catalog; it cannot weaken its predicates.
+            merged.checks.extend(supplemental.checks.iter()
+                .filter(|c| !catalog.checks.contains(c)).cloned());
+        }
     }
 
     merged

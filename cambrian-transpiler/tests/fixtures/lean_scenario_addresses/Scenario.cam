@@ -1,0 +1,41 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Address-distinctness premises (plan `lean-scenario-address-distinctness`):
+// each generated statement assumes the CREATE2 addresses of the instances it
+// deploys differ from zero, from the scenario's address literals and from
+// each other; the generated Foundry test asserts the literal and
+// cross-entity pairs against the factory's predictions.
+
+entity Coin {
+    routes {
+        #[factory_only] constructor() => []
+        credit(to: address) => []
+        count() -> u64 => [ return(m_n) ]
+    }
+    m_n: u64 { in constructor() => 0  in credit(to) => m_n + 1 }
+}
+
+entity Book {
+    routes {
+        #[factory_only] constructor(c: Address<Coin>) => []
+        poke(to: address) => [ credit(to) ~> m_coin ]
+    }
+    m_coin: Address<Coin> { in constructor(c) => c }
+}
+
+test "a literal account is not an instance" for Book {
+    let alice: address = 0x00000000000000000000000000000000000a11ce
+    deploy coin = Coin()
+    deploy book = Book(coin)
+    call book.poke(alice)
+    call coin.count()
+    expect return 1
+}
+
+test "a literal that is the coin's address" for Book {
+    let fake: address = 0x0000000000000000000000000000000000001234
+    deploy coin = Coin()
+    deploy book = Book(coin)
+    call book.poke(fake)
+}

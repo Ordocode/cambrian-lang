@@ -71,9 +71,9 @@ pub fn unlowered_value_report(found: &[UnloweredValue]) -> String {
         out.push_str(&format!("  {}:{}: {}\n", entry.file, entry.line, entry.comment));
     }
     out.push_str(
-        "\nThe generated Solidity would compile and run, returning 0 where a value was expected.\n\
-         Either lower the expression for the EVM target, or reject it in the validator\n\
-         (`check_evm_compat_expr`, E16) so the failure names the source construct.\n",
+        "\nThe generated Solidity would compile and run, returning 0 where a value was expected,\n\
+         so nothing was written. The EVM backend cannot lower this expression yet; the comment\n\
+         on each line above names the construct. Rewrite it or report it.\n",
     );
     out
 }

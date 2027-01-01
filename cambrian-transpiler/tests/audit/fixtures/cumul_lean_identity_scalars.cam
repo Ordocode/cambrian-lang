@@ -1,0 +1,18 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+type Serial = U256
+entity ScalarKey {
+    enum Mode { Open, Closed }
+    type Flag = bool
+    identity serial: Serial
+    identity delta: i64
+    identity enabled: Flag
+    identity mode: Mode
+    identity peer: Address<ScalarKey>
+    identity index: usize
+    routes {
+        #[factory_only]
+        constructor() => []
+    }
+}

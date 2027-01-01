@@ -1,0 +1,12 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// The former salt encoding truncated Nat before hashing. Preserve full inputs;
+// collision freedom still cannot be asserted for finite digests or addresses.
+entity Sequence {
+    identity serial: U256
+    routes {
+        #[factory_only]
+        constructor(value: U256) => []
+    }
+}

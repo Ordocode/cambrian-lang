@@ -1,0 +1,26 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Invariant `init { … }` pins are written over what the constructor stored,
+// as Foundry's `setUp` writes them after `initialize`. `m_count` is left
+// unpinned so the constructor runs; `m_seed` feeds its argument (3, past the
+// guard); `m_cap` is written 7 by the constructor and pinned to 5.
+
+entity PinOver {
+    routes {
+        #[factory_only]
+        constructor(seed: U256) where (seed > 0) : throw 1 => []
+        bump() => []
+    }
+    m_cap: U256 { in constructor(s) => 7 }
+    m_seed: U256 { in constructor(s) => s }
+    m_count: U256 { in constructor(s) => 1
+                    in bump() => m_count + 1 }
+}
+
+invariant "pin wins over the constructor" for PinOver {
+    init { m_cap: 5, m_seed: 3 }
+    senders { 0x0000000000000000000000000000000000000a01 }
+    action bump() { }
+    check m_cap == 5 && m_seed == 3
+}

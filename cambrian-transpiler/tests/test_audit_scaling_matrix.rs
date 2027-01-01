@@ -54,14 +54,6 @@ fn scaling_stress_enabled() -> bool {
     std::env::var("CAMBRIAN_TEST_SCALING_STRESS").as_deref() == Ok("1")
 }
 
-fn has_lake() -> bool {
-    Command::new("lake")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
-
 fn transpiler_bin() -> PathBuf {
     // Compile-time path from Cargo (the runtime `CARGO_BIN_EXE_*` env var is
     // never set); follows the active target dir (`target/debug`,

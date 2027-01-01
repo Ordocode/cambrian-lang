@@ -1,0 +1,8 @@
+# Copyright (C) 2025-2026 The Cambrian Authors
+# SPDX-License-Identifier: GPL-3.0-only
+
+name: ordinary_hash_control
+target: evm
+deterministic_addresses: true
+sources: [ordinary_hash_control.cam]
+output_dir: out_ordinary_hash_control

@@ -1,0 +1,38 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+enum Outcome { Unresolved, Yes, No, Void }
+type Decision = Outcome
+record Report { outcome: Decision, amount: u64 }
+event Resolved(outcome: Decision);
+event Detailed(report: Report);
+event Labels(label: String, values: Vec<u64>);
+error GlobalDenied(outcome: Decision, report: Report);
+error GlobalText(label: String, values: Vec<u64>);
+
+entity EventProbe {
+    enum LocalOutcome { Cold, Hot }
+    type LocalDecision = LocalOutcome
+    event LocalChanged(outcome: LocalDecision);
+    error LocalDenied(outcome: LocalDecision);
+    routes {
+        #[factory_only] constructor() => []
+        fire(outcome: Decision) => [ emit Resolved(outcome); ]
+        fireMember() => [ emit Resolved(m_outcome); ]
+        fireLiteral() => [ emit Resolved(Outcome::Void); ]
+        fireDetailed(report: Report) => [ emit Detailed(report); ]
+        fireLabels(label: String, values: Vec<u64>) => [ emit Labels(label, values); ]
+        fireLocal(outcome: LocalDecision) => [ emit LocalChanged(outcome); ]
+        failBody(outcome: Decision, report: Report) => [ throw GlobalDenied(outcome, report) ]
+        failGuard(outcome: Decision, report: Report) where false : throw GlobalDenied(outcome, report) => []
+        failPhase(outcome: Decision, report: Report) => [ check where false : throw GlobalDenied(outcome, report): [] ]
+        failText(label: String, values: Vec<u64>) => [ throw GlobalText(label, values) ]
+        failLocal(outcome: LocalDecision) => [ throw LocalDenied(outcome) ]
+    }
+    m_outcome: Decision { in constructor() => Outcome::Yes }
+}
+
+test "declared event observer" for EventProbe {
+    expect emit Resolved(Outcome::No)
+    call fire(Outcome::No)
+}

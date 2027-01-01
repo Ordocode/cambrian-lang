@@ -6,118 +6,50 @@
 import Cambrian.Prelude
 import Cambrian.Generated.UniswapV2Factory
 import Cambrian.Generated.World
-import Cambrian.Generated.Dispatch
+import Cambrian.Generated.UniswapV2PairRoutes
+import Cambrian.Generated.Host
 
 set_option linter.unusedVariables false
-
-namespace UniswapV2Factory.Local
-
-def constructor (s : UniswapV2Factory.State) (ctx : Cambrian.MsgCtx) (inst : UniswapV2Factory.Identity) (fee_to_setter : Cambrian.Address) : UniswapV2Factory.State :=
-  let s := { s with m_fee_to_setter := UniswapV2Factory.Members.M_m_fee_to_setter.constructor s ctx inst fee_to_setter }
-  s
-
-attribute [cambrian_route_simp] constructor
-
-def createPair_pre_0 (s : UniswapV2Factory.State) (ctx : Cambrian.MsgCtx) (inst : UniswapV2Factory.Identity) (tokenA : Cambrian.Address) (tokenB : Cambrian.Address) : Bool :=
-  (tokenA != tokenB)
-
-def createPair_pre_1 (s : UniswapV2Factory.State) (ctx : Cambrian.MsgCtx) (inst : UniswapV2Factory.Identity) (tokenA : Cambrian.Address) (tokenB : Cambrian.Address) : Bool :=
-  (tokenA != 0)
-
-def createPair_pre_2 (s : UniswapV2Factory.State) (ctx : Cambrian.MsgCtx) (inst : UniswapV2Factory.Identity) (tokenA : Cambrian.Address) (tokenB : Cambrian.Address) : Bool :=
-  (tokenB != 0)
-
-def createPair_pre_3 (s : UniswapV2Factory.State) (ctx : Cambrian.MsgCtx) (inst : UniswapV2Factory.Identity) (tokenA : Cambrian.Address) (tokenB : Cambrian.Address) : Bool :=
-  ((Cambrian.AddressMap.lookup s.m_get_pair (Cambrian.Generated.Pure.pair_key tokenA tokenB) |>.get!) == 0)
-
-attribute [cambrian_pre_simp] createPair_pre_0 createPair_pre_1 createPair_pre_2 createPair_pre_3
-
-def setFeeTo_pre_0 (s : UniswapV2Factory.State) (ctx : Cambrian.MsgCtx) (inst : UniswapV2Factory.Identity) (new_fee_to : Cambrian.Address) : Bool :=
-  (ctx.sender == s.m_fee_to_setter)
-
-def setFeeTo (s : UniswapV2Factory.State) (ctx : Cambrian.MsgCtx) (inst : UniswapV2Factory.Identity) (new_fee_to : Cambrian.Address) : Cambrian.RouteResult (UniswapV2Factory.State) :=
-  do
-    if !(setFeeTo_pre_0 s ctx inst new_fee_to) then throw (Cambrian.ThrowCode.ofNat 10)
-    let s := { s with m_fee_to := UniswapV2Factory.Members.M_m_fee_to.setFeeTo s ctx inst new_fee_to }
-    pure s
-
-
-attribute [cambrian_route_simp] setFeeTo
-attribute [cambrian_pre_simp] setFeeTo_pre_0
-
-def setFeeToSetter_pre_0 (s : UniswapV2Factory.State) (ctx : Cambrian.MsgCtx) (inst : UniswapV2Factory.Identity) (new_setter : Cambrian.Address) : Bool :=
-  (ctx.sender == s.m_fee_to_setter)
-
-def setFeeToSetter (s : UniswapV2Factory.State) (ctx : Cambrian.MsgCtx) (inst : UniswapV2Factory.Identity) (new_setter : Cambrian.Address) : Cambrian.RouteResult (UniswapV2Factory.State) :=
-  do
-    if !(setFeeToSetter_pre_0 s ctx inst new_setter) then throw (Cambrian.ThrowCode.ofNat 10)
-    let s := { s with m_fee_to_setter := UniswapV2Factory.Members.M_m_fee_to_setter.setFeeToSetter s ctx inst new_setter }
-    pure s
-
-
-attribute [cambrian_route_simp] setFeeToSetter
-attribute [cambrian_pre_simp] setFeeToSetter_pre_0
-
-def getPair (s : UniswapV2Factory.State) (ctx : Cambrian.MsgCtx) (inst : UniswapV2Factory.Identity) (tokenA : Cambrian.Address) (tokenB : Cambrian.Address) : UniswapV2Factory.State × Cambrian.Address :=
-  (s, (Cambrian.AddressMap.lookup s.m_get_pair ((Cambrian.hashOf2 (Cambrian.Generated.Pure.min_addr tokenA tokenB) (Cambrian.Generated.Pure.max_addr tokenA tokenB))).toNat |>.get!))
-
-attribute [cambrian_route_simp] getPair
-
-def allPairs (s : UniswapV2Factory.State) (ctx : Cambrian.MsgCtx) (inst : UniswapV2Factory.Identity) (index : Nat) : Cambrian.RouteResult (UniswapV2Factory.State × Cambrian.Address) :=
-  do
-    let s := s
-    let __ret ← (Cambrian.checkedListGet (s.m_all_pairs) (index))
-    return (s, __ret)
-
-
-attribute [cambrian_route_simp] allPairs
-
-def allPairsLength (s : UniswapV2Factory.State) (ctx : Cambrian.MsgCtx) (inst : UniswapV2Factory.Identity) : UniswapV2Factory.State × Nat :=
-  (s, ((s.m_all_pairs).length : Nat))
-
-attribute [cambrian_route_simp] allPairsLength
-
-def feeTo (s : UniswapV2Factory.State) (ctx : Cambrian.MsgCtx) (inst : UniswapV2Factory.Identity) : UniswapV2Factory.State × Cambrian.Address :=
-  (s, s.m_fee_to)
-
-attribute [cambrian_route_simp] feeTo
-
-def feeToSetter (s : UniswapV2Factory.State) (ctx : Cambrian.MsgCtx) (inst : UniswapV2Factory.Identity) : UniswapV2Factory.State × Cambrian.Address :=
-  (s, s.m_fee_to_setter)
-
-attribute [cambrian_route_simp] feeToSetter
-
-end UniswapV2Factory.Local
 
 namespace UniswapV2Factory.Routes
 
 def constructor (w : Cambrian.Generated.World) (inst : UniswapV2Factory.Identity) (ctx : Cambrian.MsgCtx) (fee_to_setter : Cambrian.Address) : Cambrian.Generated.World :=
-  let s := w.storage.uniswapV2Factory inst
-  let s := UniswapV2Factory.Local.constructor s ctx inst fee_to_setter
-  Cambrian.Generated.World.withUniswapV2Factory w inst s
-
+  Id.run do
+    let ctx := { ctx with timestamp := w.block.timestamp }
+    let mut w := w
+    let s₀ := w.storage.uniswapV2Factory inst
+    let s := s₀
+    let s := { s with m_fee_to_setter := UniswapV2Factory.Members.M_m_fee_to_setter.constructor s ctx w.block inst fee_to_setter }
+    w := Cambrian.Generated.World.withUniswapV2Factory w inst s
+    pure w
 
 
 attribute [cambrian_route_simp] constructor
 
 def createPair (w : Cambrian.Generated.World) (inst : UniswapV2Factory.Identity) (ctx : Cambrian.MsgCtx) (tokenA : Cambrian.Address) (tokenB : Cambrian.Address) : Cambrian.RouteResult (Cambrian.Generated.World) :=
   do
-    let s := w.storage.uniswapV2Factory inst
-    if !(UniswapV2Factory.Local.createPair_pre_0 s ctx inst tokenA tokenB) then throw (Cambrian.ThrowCode.ofNat 1)
-    if !(UniswapV2Factory.Local.createPair_pre_1 s ctx inst tokenA tokenB) then throw (Cambrian.ThrowCode.ofNat 2)
-    if !(UniswapV2Factory.Local.createPair_pre_2 s ctx inst tokenA tokenB) then throw (Cambrian.ThrowCode.ofNat 2)
-    if !(UniswapV2Factory.Local.createPair_pre_3 s ctx inst tokenA tokenB) then throw (Cambrian.ThrowCode.ofNat 3)
-    let s := { s with m_get_pair := UniswapV2Factory.Members.M_m_get_pair.createPair s ctx inst tokenA tokenB, m_all_pairs := UniswapV2Factory.Members.M_m_all_pairs.createPair s ctx inst tokenA tokenB }
-    let w := Cambrian.Generated.World.withUniswapV2Factory w inst s
-    let id' : UniswapV2Pair.Identity := { m_token0 := (Cambrian.Generated.Pure.min_addr tokenA tokenB), m_token1 := (Cambrian.Generated.Pure.max_addr tokenA tokenB) }
-    let _deployed_uniswapV2Pair : Cambrian.Address := UniswapV2Pair.address id'
-    let deploy_ctx := { ctx with sender := UniswapV2Factory.address inst }
-    if w.storage.uniswapV2Pair_deployed id' then throw (Cambrian.ThrowCode.ofNat 91)
-    let w := Cambrian.Generated.World.withUniswapV2Pair w id' { UniswapV2Pair.State.default with m_token0 := (Cambrian.Generated.Pure.min_addr tokenA tokenB), m_token1 := (Cambrian.Generated.Pure.max_addr tokenA tokenB) }
-    let s := w.storage.uniswapV2Factory inst
-    let w := Cambrian.Generated.World.withUniswapV2Factory w inst s
+    let ctx := { ctx with timestamp := w.block.timestamp }
+    let mut w := w
+    let s₀ := w.storage.uniswapV2Factory inst
+    if !(tokenA != tokenB) then throw (Cambrian.ThrowCode.ofNat 1)
+    if !(tokenA != (0 : Cambrian.Address)) then throw (Cambrian.ThrowCode.ofNat 2)
+    if !(tokenB != (0 : Cambrian.Address)) then throw (Cambrian.ThrowCode.ofNat 2)
+    if !((Cambrian.AddressMap.lookup s₀.m_get_pair (Cambrian.Generated.Pure.pair_key tokenA tokenB) |>.get!) == (0 : Cambrian.Address)) then throw (Cambrian.ThrowCode.ofNat 3)
+    let s := s₀
+    let s := { s with m_get_pair := UniswapV2Factory.Members.M_m_get_pair.createPair s ctx w.block inst tokenA tokenB, m_all_pairs := UniswapV2Factory.Members.M_m_all_pairs.createPair s ctx w.block inst tokenA tokenB }
+    w := Cambrian.Generated.World.withUniswapV2Factory w inst s
+    let _cam_deploy_arg1 : Cambrian.Address := (Cambrian.Generated.Pure.min_erc20 tokenA tokenB)
+    let _cam_deploy_arg2 : Cambrian.Address := (Cambrian.Generated.Pure.max_erc20 tokenA tokenB)
+    let id' : UniswapV2Pair.Identity := { m_token0 := _cam_deploy_arg1, m_token1 := _cam_deploy_arg2 }
+    let deploy_ctx := { ctx with sender := UniswapV2Factory.address inst, value := 0#256, depth := ctx.depth + 1 }
+    w := Cambrian.WorldState.logCall w { depth := ctx.depth, source := UniswapV2Factory.address inst, target := UniswapV2Pair.address id', value := 0#256, kind := (Cambrian.Generated.Call.deploy_UniswapV2Pair _cam_deploy_arg1 _cam_deploy_arg2) }
+    w ← do
+      let w_deploy := w
+      if w_deploy.storage.uniswapV2Pair_deployed id' then throw (Cambrian.ThrowCode.ofNat 90002)
+      let w_deploy := Cambrian.Generated.World.withUniswapV2Pair w_deploy id' { UniswapV2Pair.State.default with m_token0 := id'.m_token0, m_token1 := id'.m_token1 }
+      let w_deploy := UniswapV2Pair.Routes.constructor w_deploy id' deploy_ctx
+      pure w_deploy
     pure w
-
 
 
 attribute [cambrian_route_simp] createPair
@@ -133,63 +65,64 @@ theorem createPair_isOk_iff (w : Cambrian.Generated.World) (inst : UniswapV2Fact
 
 def setFeeTo (w : Cambrian.Generated.World) (inst : UniswapV2Factory.Identity) (ctx : Cambrian.MsgCtx) (new_fee_to : Cambrian.Address) : Cambrian.RouteResult (Cambrian.Generated.World) :=
   do
-    let s := w.storage.uniswapV2Factory inst
-    let s ← UniswapV2Factory.Local.setFeeTo s ctx inst new_fee_to
-    pure (Cambrian.Generated.World.withUniswapV2Factory w inst s)
-
+    let ctx := { ctx with timestamp := w.block.timestamp }
+    let mut w := w
+    let s₀ := w.storage.uniswapV2Factory inst
+    if !(ctx.sender == s₀.m_fee_to_setter) then throw (Cambrian.ThrowCode.ofNat 10)
+    let s := s₀
+    let s := { s with m_fee_to := UniswapV2Factory.Members.M_m_fee_to.setFeeTo s ctx w.block inst new_fee_to }
+    w := Cambrian.Generated.World.withUniswapV2Factory w inst s
+    pure w
 
 
 attribute [cambrian_route_simp] setFeeTo
 
 def setFeeTo.Pre (w : Cambrian.Generated.World) (inst : UniswapV2Factory.Identity) (ctx : Cambrian.MsgCtx) (new_fee_to : Cambrian.Address) : Prop :=
-  let s := w.storage.uniswapV2Factory inst
-  UniswapV2Factory.Local.setFeeTo_pre_0 s ctx inst new_fee_to = true
+  (setFeeTo w inst ctx new_fee_to).isOk = true
 
 instance (w : Cambrian.Generated.World) (inst : UniswapV2Factory.Identity) (ctx : Cambrian.MsgCtx) (new_fee_to : Cambrian.Address) : Decidable (setFeeTo.Pre w inst ctx new_fee_to) := by
   unfold setFeeTo.Pre; infer_instance
 
 theorem setFeeTo_isOk_iff (w : Cambrian.Generated.World) (inst : UniswapV2Factory.Identity) (ctx : Cambrian.MsgCtx) (new_fee_to : Cambrian.Address) :
-    (setFeeTo w inst ctx new_fee_to).isOk = true ↔ setFeeTo.Pre w inst ctx new_fee_to := by
-  unfold setFeeTo setFeeTo.Pre
-  simp [cambrian_route_simp, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq]
+    (setFeeTo w inst ctx new_fee_to).isOk = true ↔ setFeeTo.Pre w inst ctx new_fee_to := Iff.rfl
 
 def setFeeToSetter (w : Cambrian.Generated.World) (inst : UniswapV2Factory.Identity) (ctx : Cambrian.MsgCtx) (new_setter : Cambrian.Address) : Cambrian.RouteResult (Cambrian.Generated.World) :=
   do
-    let s := w.storage.uniswapV2Factory inst
-    let s ← UniswapV2Factory.Local.setFeeToSetter s ctx inst new_setter
-    pure (Cambrian.Generated.World.withUniswapV2Factory w inst s)
-
+    let ctx := { ctx with timestamp := w.block.timestamp }
+    let mut w := w
+    let s₀ := w.storage.uniswapV2Factory inst
+    if !(ctx.sender == s₀.m_fee_to_setter) then throw (Cambrian.ThrowCode.ofNat 10)
+    let s := s₀
+    let s := { s with m_fee_to_setter := UniswapV2Factory.Members.M_m_fee_to_setter.setFeeToSetter s ctx w.block inst new_setter }
+    w := Cambrian.Generated.World.withUniswapV2Factory w inst s
+    pure w
 
 
 attribute [cambrian_route_simp] setFeeToSetter
 
 def setFeeToSetter.Pre (w : Cambrian.Generated.World) (inst : UniswapV2Factory.Identity) (ctx : Cambrian.MsgCtx) (new_setter : Cambrian.Address) : Prop :=
-  let s := w.storage.uniswapV2Factory inst
-  UniswapV2Factory.Local.setFeeToSetter_pre_0 s ctx inst new_setter = true
+  (setFeeToSetter w inst ctx new_setter).isOk = true
 
 instance (w : Cambrian.Generated.World) (inst : UniswapV2Factory.Identity) (ctx : Cambrian.MsgCtx) (new_setter : Cambrian.Address) : Decidable (setFeeToSetter.Pre w inst ctx new_setter) := by
   unfold setFeeToSetter.Pre; infer_instance
 
 theorem setFeeToSetter_isOk_iff (w : Cambrian.Generated.World) (inst : UniswapV2Factory.Identity) (ctx : Cambrian.MsgCtx) (new_setter : Cambrian.Address) :
-    (setFeeToSetter w inst ctx new_setter).isOk = true ↔ setFeeToSetter.Pre w inst ctx new_setter := by
-  unfold setFeeToSetter setFeeToSetter.Pre
-  simp [cambrian_route_simp, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq]
+    (setFeeToSetter w inst ctx new_setter).isOk = true ↔ setFeeToSetter.Pre w inst ctx new_setter := Iff.rfl
 
 def getPair (w : Cambrian.Generated.World) (inst : UniswapV2Factory.Identity) (ctx : Cambrian.MsgCtx) (tokenA : Cambrian.Address) (tokenB : Cambrian.Address) : Cambrian.Generated.World × Cambrian.Address :=
-  let s := w.storage.uniswapV2Factory inst
-  let (s, payload) := UniswapV2Factory.Local.getPair s ctx inst tokenA tokenB
-  (Cambrian.Generated.World.withUniswapV2Factory w inst s, payload)
-
+  Id.run do
+    let ctx := { ctx with timestamp := w.block.timestamp }
+    let s₀ := w.storage.uniswapV2Factory inst
+    return (w, (Cambrian.AddressMap.lookup s₀.m_get_pair ((Cambrian.keccakBytes (Cambrian.abiEncodeTuple [Cambrian.AbiTuplePart.staticPart (Cambrian.abiPackedNat 32 ((Cambrian.Generated.Pure.min_addr tokenA tokenB)).toNat), Cambrian.AbiTuplePart.staticPart (Cambrian.abiPackedNat 32 ((Cambrian.Generated.Pure.max_addr tokenA tokenB)).toNat)]))).toNat |>.get!))
 
 
 attribute [cambrian_route_simp] getPair
 
 def allPairs (w : Cambrian.Generated.World) (inst : UniswapV2Factory.Identity) (ctx : Cambrian.MsgCtx) (index : Nat) : Cambrian.RouteResult (Cambrian.Generated.World × Cambrian.Address) :=
   do
-    let s := w.storage.uniswapV2Factory inst
-    let (s, payload) ← UniswapV2Factory.Local.allPairs s ctx inst index
-    pure (Cambrian.Generated.World.withUniswapV2Factory w inst s, payload)
-
+    let ctx := { ctx with timestamp := w.block.timestamp }
+    let s₀ := w.storage.uniswapV2Factory inst
+    return (w, (← Cambrian.checkedListGet s₀.m_all_pairs index))
 
 
 attribute [cambrian_route_simp] allPairs
@@ -204,28 +137,28 @@ theorem allPairs_isOk_iff (w : Cambrian.Generated.World) (inst : UniswapV2Factor
     (allPairs w inst ctx index).isOk = true ↔ allPairs.Pre w inst ctx index := Iff.rfl
 
 def allPairsLength (w : Cambrian.Generated.World) (inst : UniswapV2Factory.Identity) (ctx : Cambrian.MsgCtx) : Cambrian.Generated.World × Nat :=
-  let s := w.storage.uniswapV2Factory inst
-  let (s, payload) := UniswapV2Factory.Local.allPairsLength s ctx inst
-  (Cambrian.Generated.World.withUniswapV2Factory w inst s, payload)
-
+  Id.run do
+    let ctx := { ctx with timestamp := w.block.timestamp }
+    let s₀ := w.storage.uniswapV2Factory inst
+    return (w, (s₀.m_all_pairs).length)
 
 
 attribute [cambrian_route_simp] allPairsLength
 
 def feeTo (w : Cambrian.Generated.World) (inst : UniswapV2Factory.Identity) (ctx : Cambrian.MsgCtx) : Cambrian.Generated.World × Cambrian.Address :=
-  let s := w.storage.uniswapV2Factory inst
-  let (s, payload) := UniswapV2Factory.Local.feeTo s ctx inst
-  (Cambrian.Generated.World.withUniswapV2Factory w inst s, payload)
-
+  Id.run do
+    let ctx := { ctx with timestamp := w.block.timestamp }
+    let s₀ := w.storage.uniswapV2Factory inst
+    return (w, s₀.m_fee_to)
 
 
 attribute [cambrian_route_simp] feeTo
 
 def feeToSetter (w : Cambrian.Generated.World) (inst : UniswapV2Factory.Identity) (ctx : Cambrian.MsgCtx) : Cambrian.Generated.World × Cambrian.Address :=
-  let s := w.storage.uniswapV2Factory inst
-  let (s, payload) := UniswapV2Factory.Local.feeToSetter s ctx inst
-  (Cambrian.Generated.World.withUniswapV2Factory w inst s, payload)
-
+  Id.run do
+    let ctx := { ctx with timestamp := w.block.timestamp }
+    let s₀ := w.storage.uniswapV2Factory inst
+    return (w, s₀.m_fee_to_setter)
 
 
 attribute [cambrian_route_simp] feeToSetter

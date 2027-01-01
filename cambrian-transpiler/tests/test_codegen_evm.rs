@@ -10,6 +10,18 @@ fn parse(src: &str) -> cambrian_transpiler::ast::Program {
     program
 }
 
+/// Every diagnostic the CLI reports for `src` on `--target evm`.
+fn evm_diags(src: &str) -> Vec<cambrian_transpiler::validate::Diagnostic> {
+    let program = parse(src);
+    let mut diags = cambrian_transpiler::validate::validate(&program);
+    diags.extend(cambrian_transpiler::validate::check_target_compat(
+        &program,
+        cambrian_transpiler::target::Target::Evm,
+        true,
+    ));
+    diags
+}
+
 #[test]
 fn evm_codegen_generates_contract_scaffold() {
     let src = r#"
@@ -97,47 +109,52 @@ entity Messenger {
 
     assert!(sol.contains("require((amount > 0), \"throw(10)\");"), "missing where lowering: {sol}");
     assert!(
-        sol.contains("(bool ok, ) = payable(to).call{value: amount}(bytes(\"\"));"),
+        sol.contains("(bool ok, ) = payable(to).call{value: uint256(amount)}(bytes(\"\"));"),
         "missing plain transfer lowering: {sol}"
     );
     assert!(
         sol.contains("abi.encodeWithSignature(\"notify(uint64)\", amount)"),
         "missing named send lowering: {sol}"
     );
-    assert!(sol.contains("require(ok, \"named send notify failed\");"), "missing named send check: {sol}");
+    assert!(
+        sol.contains("if (!ok) revert(\"named send notify failed\");"),
+        "missing named send check: {sol}"
+    );
 }
 
 #[test]
-fn evm_codegen_lowers_from_clause_and_or_chain() {
+fn evm_from_clause_naming_an_unknown_entity_is_refused() {
+    // `from X(a)` with no entity `X` in the program: legacy EVM compared
+    // `msg.sender` with `a`; the checked IR refuses the route (X01), as Lean
+    // does since P11b-6c.
     let src = r#"
 entity Auth {
     routes {
         authorize(owner: address, admin: address)
             from ownerEntity(owner) | adminEntity(admin)
-            => [
-                return(1)
-            ]
+            => []
     }
     m_dummy: u64 {}
 }
 "#;
-    let program = parse(src);
-    let sol = gen_evm_solidity(&program, true);
+    let diags = evm_diags(src);
     assert!(
-        sol.contains("require((msg.sender == owner) || (msg.sender == admin), \"from clause failed\");"),
-        "missing from OR lowering: {sol}"
+        diags.iter().any(|d| d.code == "X01" && d.message.contains("`Auth::authorize`")
+            && d.message.contains("outside the program")),
+        "unknown `from` entity must be X01: {diags:?}"
     );
 }
 
 #[test]
 fn evm_codegen_supports_index_fncall_and_methodcall_len() {
     let src = r#"
+pure fn helper(x: u64) -> u64 { x + 1 }
 entity Exprs {
     routes {
-        eval(arr: Vec<u64>, i: u64, x: u64) -> u64 => [
+        eval(arr: Vec<u64>, i: usize, x: u64) -> U256 => [
             let a = arr[i];
             let b = helper(x);
-            return(a + b + arr.len())
+            return(a as U256 + b as U256 + arr.len() as U256)
         ]
     }
     m_dummy: u64 {}
@@ -145,8 +162,8 @@ entity Exprs {
 "#;
     let program = parse(src);
     let sol = gen_evm_solidity(&program, true);
-    assert!(sol.contains("uint256 a = arr[i];"), "missing index lowering: {sol}");
-    assert!(sol.contains("uint256 b = helper(x);"), "missing fn call lowering: {sol}");
+    assert!(sol.contains("uint64 a = arr[i];"), "missing index lowering: {sol}");
+    assert!(sol.contains("uint64 b = helper(x);"), "missing fn call lowering: {sol}");
     assert!(sol.contains("arr.length"), "missing len() lowering: {sol}");
 }
 
@@ -155,23 +172,22 @@ fn evm_codegen_expands_msg_and_sys_fields() {
     let src = r#"
 entity Ctx {
     routes {
-        probe() -> u64 => [
+        probe() -> U256 => [
             let a = msg::timestamp;
-            let b = msg::logicaltime;
             let c = sys::now;
-            let d = sys::logicaltime;
-            let e = sys::address;
-            return(a + b + c + d)
+            let d = sys::block_number;
+            return(a + c + d)
         ]
+        view me() -> address => [ return(sys::address) ]
     }
     m_dummy: u64 {}
 }
 "#;
     let program = parse(src);
     let sol = gen_evm_solidity(&program, true);
-    assert!(sol.contains("block.timestamp"), "missing timestamp lowering: {sol}");
-    assert!(sol.contains("block.number"), "missing logicaltime lowering: {sol}");
-    assert!(sol.contains("address(this)"), "missing sys::address support path: {sol}");
+    assert!(sol.contains("uint256 a = block.timestamp;"), "missing timestamp lowering: {sol}");
+    assert!(sol.contains("uint256 d = block.number;"), "missing block number lowering: {sol}");
+    assert!(sol.contains("return address(this);"), "missing sys::address lowering: {sol}");
 }
 
 #[test]
@@ -240,8 +256,8 @@ entity Vault {
         "init route params must lower to initialize(): {sol}"
     );
     let init = initialize_fn_body(&sol);
-    assert!(init.contains("address next_m_owner = owner;"), "missing init member update: {init}");
-    assert!(init.contains("uint64 next_m_limit = limit;"), "missing limit member update: {init}");
+    assert!(init.contains("m_owner = owner"), "missing init member update: {init}");
+    assert!(init.contains("m_limit = limit"), "missing limit member update: {init}");
     // setup route should NOT also be emitted as a regular function
     assert!(!sol.contains("function setup("), "init route should not be a regular function: {sol}");
     // deposit route still emitted
@@ -449,23 +465,9 @@ entity Registry {
 "#;
     let program = parse(src);
     let sol = gen_evm_solidity(&program, true);
-    // Mapping writes are deferred so all transforms see pre-route state.
-    // `key`/`val` are snapshotted into `_cam_tmpN` locals first; the
-    // actual storage write fires after the field-mutation stage's read
-    // substage. We assert on the eventual write to a `_cam_tmp*` slot
-    // and on the snapshot bindings so we know both halves are present.
-    assert!(
-        sol.contains("address _cam_tmp") && sol.contains("= key;"),
-        "key not snapshotted: {sol}"
-    );
-    assert!(
-        sol.contains("uint64 _cam_tmp") && sol.contains("= val;"),
-        "val not snapshotted: {sol}"
-    );
-    assert!(
-        sol.contains("m_data[_cam_tmp"),
-        "deferred storage write missing: {sol}"
-    );
+    // Route parameters keep their value through the commit, so the write
+    // reads them directly.
+    assert!(sol.contains("        m_data[key] = val;\n"), "storage write missing: {sol}");
 }
 
 #[test]
@@ -483,14 +485,10 @@ entity Balances {
     let program = parse(src);
     let sol = gen_evm_solidity(&program, true);
     // Chained `update(sender, 0).update(recipient, amount)` lowers to two
-    // deferred writes via `_cam_tmp*` snapshots. The exact temp indices
-    // depend on global counter state, so we just verify both writes land
-    // somewhere into m_bal and the value snapshots are present.
-    assert!(sol.contains("address _cam_tmp") && sol.contains("= sender;"), "sender snap: {sol}");
-    assert!(sol.contains("address _cam_tmp") && sol.contains("= recipient;"), "recipient snap: {sol}");
-    assert!(sol.contains("uint64 _cam_tmp") && sol.contains("= 0;"), "zero snap: {sol}");
-    assert!(sol.contains("uint64 _cam_tmp") && sol.contains("= amount;"), "amount snap: {sol}");
-    assert!(sol.matches("m_bal[_cam_tmp").count() >= 2, "two writes to m_bal: {sol}");
+    // writes in source order.
+    let first = sol.find("m_bal[sender] = 0;").expect(&sol);
+    let second = sol.find("m_bal[recipient] = amount;").expect(&sol);
+    assert!(first < second, "writes out of order: {sol}");
 }
 
 #[test]
@@ -498,7 +496,7 @@ fn evm3_hashmap_exists_emits_companion() {
     let src = r#"
 entity Store {
     routes {
-        check(k: address) -> u64 => [
+        check(k: address) -> bool => [
             let exists = m_data.exists(k);
             return(exists)
         ]
@@ -543,7 +541,7 @@ entity D {
         "where-clause use should emit `_exists` sidecar: {sol}"
     );
     assert!(
-        sol.contains("require((!m_data_exists[k])"),
+        sol.contains("require(!m_data_exists[k], \"throw(1)\");"),
         "where lowers to `_exists` lookup: {sol}"
     );
 }
@@ -650,7 +648,7 @@ fn evm3_g2_let_bound_hashmap_alias_is_inlined() {
 entity Nested {
     routes {
         constructor() => []
-        op(a: address, b: address)
+        op(a: address, b: address) -> U256
             where m_x.exists(a) : throw 1 => [
             return(m_x[a][b])
         ]
@@ -747,7 +745,7 @@ entity Allow2 {
     );
     // The final write goes through the canonical 2-key form.
     let two_key_re =
-        regex::Regex::new(r"m_allow\[_cam_tmp\d+\]\[_cam_tmp\d+\] = _cam_tmp\d+;").unwrap();
+        regex::Regex::new(r"m_allow\[_cam_tmp\d+\]\[spender\] = _cam_tmp\d+;").unwrap();
     assert!(
         two_key_re.is_match(&sol),
         "two-key nested write present: {sol}"
@@ -774,10 +772,7 @@ entity Rm {
 "#;
     let program = parse(src);
     let sol = gen_evm_solidity(&program, true);
-    // `remove(key)` snapshots the key into a temp and emits the
-    // `delete m_data[_cam_tmp*]` at the end of the field-mutation stage.
-    assert!(sol.contains("address _cam_tmp") && sol.contains("= key;"), "key snap: {sol}");
-    assert!(sol.contains("delete m_data[_cam_tmp"), "deferred delete: {sol}");
+    assert!(sol.contains("delete m_data[key];"), "delete missing: {sol}");
 }
 
 // ---------------------------------------------------------------------------
@@ -856,7 +851,118 @@ entity Calc {
 }
 
 #[test]
-fn evm5_entity_macro_emitted_as_view_function() {
+fn evm_checked_pure_fn_reads_a_storage_map_in_place() {
+    let src = r#"
+pure fn balance_of(balances: HashMap<address, U256>, owner: address) -> U256 {
+    balances[owner]
+}
+
+pure fn spendable(balances: HashMap<address, U256>, owner: address, held: U256) -> U256 {
+    let bal = balance_of(balances, owner);
+    if held >= bal { 0 } else { bal - held }
+}
+
+pure fn shadowed(balances: HashMap<address, U256>, owner: address) -> U256 {
+    let balances = 1 as U256;
+    balances
+}
+
+entity Tok {
+    m_balances: HashMap<address, U256> {}
+    routes {
+        view free(owner: address, held: U256) -> U256 => [
+            return(spendable(m_balances, owner, held) + shadowed(m_balances, owner))
+        ]
+    }
+}
+"#;
+    let program = parse(src);
+    let typed = cambrian_transpiler::ir::checked::check_program(
+        &program,
+        cambrian_transpiler::target::Domain::Evm,
+    );
+    let checked: Vec<&str> = typed.pure_fns.iter().map(|f| f.name.as_str()).collect();
+    assert!(
+        checked.contains(&"balance_of") && checked.contains(&"spendable"),
+        "storage-map pure fns not checked: {checked:?}"
+    );
+    assert!(
+        typed.unselected.iter().any(|u| u.name == "shadowed"
+            && u.reason
+                == cambrian_transpiler::ir::checked::Rejection::Form("shadowed storage parameter")),
+        "a let shadowing a storage parameter must stay on the legacy printer"
+    );
+    let sol = gen_evm_solidity(&program, true);
+    assert!(
+        sol.contains(
+            "function balance_of(mapping(address => uint256) storage balances, address owner) view returns (uint256) {\n    return balances[owner];"
+        ),
+        "{sol}"
+    );
+    assert!(
+        sol.contains("function spendable(mapping(address => uint256) storage balances, address owner, uint256 held) view returns (uint256)"),
+        "{sol}"
+    );
+    assert!(sol.contains("balance_of(balances, owner)"), "{sol}");
+}
+
+#[test]
+fn evm_checked_address_to_narrow_integer_cast_is_checked() {
+    let src = r#"
+pure fn low(a: address) -> u64 {
+    a as u64
+}
+
+entity A {
+    m_x: u64 {}
+    routes {
+        view get(a: address) -> u64 => [ return(low(a)) ]
+    }
+}
+"#;
+    let program = parse(src);
+    let typed = cambrian_transpiler::ir::checked::check_program(
+        &program,
+        cambrian_transpiler::target::Domain::Evm,
+    );
+    assert!(typed.errors.is_empty(), "{:?}", typed.errors);
+    assert!(typed.pure_fns.iter().any(|f| f.name == "low"));
+    let sol = gen_evm_solidity(&program, true);
+    assert!(sol.contains("_toUint64(uint256(uint160(a)))"), "{sol}");
+}
+
+#[test]
+fn checked_route_reads_carry_their_state_version() {
+    let src = r#"
+entity Vault {
+    m_total: U256 { in drain(amount) => m_total - amount }
+    routes {
+        drain(amount: U256) -> U256 => [
+            let before = m_total;
+            return(^m_total + before - m_total)
+        ]
+    }
+}
+"#;
+    let program = parse(src);
+    let typed = cambrian_transpiler::ir::checked::check_program(
+        &program,
+        cambrian_transpiler::target::Domain::Evm,
+    );
+    assert!(typed.errors.is_empty(), "{:?}", typed.errors);
+    let route = typed.routes.iter().find(|r| r.name == "drain").expect("drain checked");
+    let actions = format!("{:?}", route.phases[0].actions);
+    let versions: Vec<&str> = actions
+        .match_indices("version: ")
+        .map(|(i, _)| &actions[i + 9..][..5])
+        .collect();
+    assert_eq!(versions, ["Entry", "Commi", "Entry"], "{actions}");
+    let transform = format!("{:?}", route.phases[0].transforms);
+    assert!(transform.contains("version: Entry") && !transform.contains("Committed"), "{transform}");
+}
+
+#[test]
+fn evm5_entity_macro_is_outlined_before_the_commit() {
     let src = r#"
 entity Tok {
     macro doubled(x: u64) -> u64 = { x * 2 }
@@ -871,11 +977,15 @@ entity Tok {
 "#;
     let program = parse(src);
     let sol = gen_evm_solidity(&program, true);
+    // A call before the phase writes storage is a call to an internal function
+    // printed from the expansion; a call after the commit stays inline
+    // (`harness_pins` checks both under Forge).
+    assert!(sol.contains("return _cam_macro_doubled(x);"), "macro call site is outlined: {sol}");
     assert!(
-        sol.contains("function macro_doubled(uint64 x) internal view returns (uint64)"),
-        "macro fn missing: {sol}"
+        sol.contains("function _cam_macro_doubled(uint64 x) internal view returns (uint64) {\n        return (x * 2);\n    }"),
+        "macro function emitted once: {sol}"
     );
-    assert!(sol.contains("macro_doubled(x)"), "macro call site: {sol}");
+    assert_eq!(sol.matches("function _cam_macro_doubled").count(), 1, "{sol}");
 }
 
 // ---------------------------------------------------------------------------
@@ -905,8 +1015,7 @@ entity Child {
     let program = parse(src);
     let sol = gen_evm_solidity(&program, true);
     assert!(
-        sol.contains("address(new Child{value: 100}(owner))")
-        || sol.contains("new Child"),
+        sol.contains("ICambrianFactory(_factory).deployChild{value: 100}("),
         "deploy not lowered to new: {sol}"
     );
 }
@@ -990,40 +1099,6 @@ entity Caller {
     );
 }
 
-#[test]
-fn evm6_m1_unknown_external_entity_still_emits_unreachable_stub_in_release() {
-    // Defence in depth: when codegen runs on an unvalidated program (or
-    // a debug_assert is bypassed in release), the empty-stub fallback
-    // is still emitted with a self-documenting marker so users can
-    // diagnose what happened.
-    //
-    // We invoke `gen_evm_solidity` on a program that bypasses the
-    // validator (which would have rejected via E22). This pins the
-    // exact text of the marker comment so a future refactor doesn't
-    // silently regress the diagnostic.
-    let src = r#"
-entity Caller {
-    routes {
-        constructor() => []
-    }
-    m_token: Address<Token> {
-        in constructor() => address(0)
-    }
-}
-"#;
-    let program = parse(src);
-    // Must not panic in release; in debug `gen_evm_solidity` would
-    // hit the `debug_assert!`. Skip in debug builds.
-    if cfg!(debug_assertions) {
-        return;
-    }
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("// EVM-6 M1: external entity 'Token' is not declared"),
-        "release-mode placeholder marker missing: {sol}"
-    );
-}
-
 // ---------------------------------------------------------------------------
 // Phase EVM-7: phased routes
 // ---------------------------------------------------------------------------
@@ -1062,13 +1137,14 @@ fn evm7_phased_member_transforms_in_correct_phase() {
 
 #[test]
 fn evm8_rescue_rejected_e26_no_try_catch() {
+    // `rescue` / `recover` are TVM bounce handling: E26 on EVM. Codegen never
+    // sees them (P11b-6d: no legacy route printer to comment them out).
     let src = r#"
 entity Safe {
     routes {
         send_safe(to: address) => [
             rescue tag1: ~> to with { value: 100 }
         ]
-
         recover tag1() => []
     }
     m_dummy: u64 {}
@@ -1080,15 +1156,6 @@ entity Safe {
         diags.iter().any(|d| d.code == "E26"),
         "rescue/recover must be E26 on EVM: {:?}",
         diags
-    );
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("E26") && sol.contains("tag1"),
-        "force-codegen must comment rescue, not try/catch: {sol}"
-    );
-    assert!(
-        !sol.contains("try ") && !sol.contains("catch {"),
-        "EVM must not lower rescue to try/catch: {sol}"
     );
 }
 
@@ -1496,6 +1563,7 @@ fn evm_named_send_to_typed_address_generates_interface_call() {
     let src = r#"
 entity Token {
     routes {
+        #[factory_only]
         constructor() => []
         transfer(to: address, amount: U256) => []
     }
@@ -1506,9 +1574,10 @@ entity Token {
 
 entity Vault {
     routes {
+        #[factory_only]
         constructor(token_addr: Address<Token>) => []
         forward(recipient: address, amount: U256) => [
-            transfer(amount) ~> m_token
+            transfer(recipient, amount) ~> m_token
         ]
     }
     m_token: Address<Token> {
@@ -1524,7 +1593,7 @@ entity Vault {
         "missing IToken interface for fire-and-forget send: {sol}"
     );
     assert!(
-        sol.contains("IToken(m_token).transfer(amount)"),
+        sol.contains("IToken(m_token).transfer(recipient, amount)"),
         "named send to typed address should use interface call: {sol}"
     );
     assert!(
@@ -1587,7 +1656,7 @@ entity Wallet {
         "plain transfer should use low-level call: {sol}"
     );
     assert!(
-        sol.contains("require(ok,"),
+        sol.contains("if (!ok) revert("),
         "plain transfer should check success: {sol}"
     );
 }
@@ -1612,7 +1681,7 @@ entity Notifier {
         "named send to untyped address should use abi.encodeWithSignature: {sol}"
     );
     assert!(
-        sol.contains("require(ok,"),
+        sol.contains("if (!ok) revert("),
         "named send should check success: {sol}"
     );
 }
@@ -1694,7 +1763,7 @@ entity Lock {
         schedule(id: U256, delay: u64) => []
     }
     m_op_timestamp: HashMap<U256, u64> {
-        in schedule(id, delay) => m_op_timestamp.update(id, sys::timestamp + delay)
+        in schedule(id, delay) => m_op_timestamp.update(id, (sys::timestamp + delay) as u64)
     }
 }
 "#;
@@ -1702,7 +1771,7 @@ entity Lock {
     let sol = gen_evm_solidity(&program, true);
 
     assert!(
-        sol.contains("(block.timestamp + delay)"),
+        sol.contains("(block.timestamp + uint256(delay))"),
         "sys::timestamp + delay should lower to block.timestamp + delay: {sol}"
     );
     assert!(
@@ -2017,7 +2086,7 @@ entity Vesting {
     let sol = gen_evm_solidity(&program, true);
 
     assert!(
-        sol.contains("require((block.timestamp >= deadline), \"throw(501)\");"),
+        sol.contains("require((block.timestamp >= uint256(deadline)), \"throw(501)\");"),
         "sys::timestamp in where must lower to a block.timestamp guard: {sol}"
     );
     assert!(
@@ -2029,7 +2098,7 @@ entity Vesting {
 // ===========================================================================
 // `.fold(init, |acc, x| body)` lowering on EVM
 //
-// `.fold` is a method-call form (`Expr::MethodCall("fold", [init, Closure])`)
+// `.fold` is a method-call form (`Expr::new(ExprKind::MethodCall("fold", [init, Closure]))`)
 // that already works on Acki Nacki / native Rust. On EVM we lower it to an
 // imperative for-loop that threads a single `acc` across iterations — same
 // shape as `gen_for_loop` but writing into a scalar accumulator rather than
@@ -2068,11 +2137,11 @@ entity FoldDemo {
         "fold must initialise the accumulator with the `init` expression: {sol}"
     );
     assert!(
-        sol.contains("for (uint256 _cam_tmp"),
-        "fold must lower to a Solidity for-loop: {sol}"
+        sol.contains("for (uint64 _i = 0; _i < 7; ++_i) {"),
+        "fold must lower to a Solidity for-loop over the range: {sol}"
     );
     assert!(
-        sol.contains("r = ((r == 0) ? 0 : ((r + (x / r)) / 2));"),
+        sol.contains("r = ((r == 0) ? uint256(0) : ((r + (x / r)) / 2));"),
         "fold body must thread back into the accumulator: {sol}"
     );
     assert!(
@@ -2107,8 +2176,8 @@ entity D {
         "fold must initialise the named accumulator: {sol}"
     );
     assert!(
-        sol.contains("for (uint256 _cam_tmp"),
-        "fold must lower to a Solidity for-loop: {sol}"
+        sol.contains("for (uint256 _x = 0; _x < n; ++_x) {"),
+        "fold must lower to a Solidity for-loop over the range: {sol}"
     );
     assert!(
         sol.contains("acc = (acc + 1);"),
@@ -2200,10 +2269,9 @@ entity D {
 
 #[test]
 fn evm_codegen_emits_wrapping_op_helpers_when_used() {
-    // G-U2: contracts that use any `+%` / `-%` / `*%` get the
-    // unchecked-arithmetic helpers emitted, and the operators lower
-    // through them. Contracts that don't reference the operators
-    // must NOT have the helpers added (avoids dead code).
+    // G-U2: every `(op, width)` pair used by `+%` / `-%` / `*%` gets one
+    // file-scope unchecked helper and the operators lower through it.
+    // Unused pairs are not emitted, and contracts never carry their own copy.
     let src = r#"
 entity Wrapper {
     routes {
@@ -2226,10 +2294,12 @@ entity Checked {
     let program = parse(src);
     let sol = gen_evm_solidity(&program, true);
 
-    let helpers_pos = sol.find("function _wadd(uint256 a, uint256 b) internal pure")
+    let helpers_pos = sol.find("function _wadd(uint256 a, uint256 b) pure")
         .expect("Wrapper must emit `_wadd` helper");
-    assert!(sol.contains("function _wsub(uint256 a, uint256 b) internal pure"));
-    assert!(sol.contains("function _wmul(uint256 a, uint256 b) internal pure"));
+    assert!(
+        !sol.contains("function _wsub("),
+        "unused wrap helpers must not be emitted: {sol}"
+    );
     assert!(sol.contains("unchecked { return a + b; }"));
 
     // The wrapping `+%` lowers to a call to `_wadd`.
@@ -2259,9 +2329,9 @@ entity Checked {
 //
 // These tests pin down the lowering for intrinsics that already parse via
 // existing AST nodes (`NamespacedCall` / `EnumVariantWithData("evm", ...)`
-// for the `evm::*` family, `Expr::SysField` for the `sys::*` family) but
+// for the `evm::*` family, `Expr::new(ExprKind::SysField)` for the `sys::*` family) but
 // previously fell through to the silent `/* unsupported expr */ 0`
-// sentinel because `gen_evm_ns` and the `Expr::SysField` match arm only
+// sentinel because `gen_evm_ns` and the `Expr::new(ExprKind::SysField)` match arm only
 // recognised a small subset of names.
 // ===========================================================================
 
@@ -2826,7 +2896,7 @@ fn evm13_for_over_keys_walks_parallel_array() {
     let src = r#"
 entity Reg {
     routes {
-        sumValues() -> u64 => [
+        sumValues() -> U256 => [
             let total = m_data.keys().fold(0, |acc, k| acc + m_data[k]);
             return(total)
         ]
@@ -2869,7 +2939,7 @@ fn evm12_for_tuple_pattern_over_iter_in_route_body() {
     let src = r#"
 entity Reg {
     routes {
-        sumValues() -> u64 => [
+        sumValues() -> U256 => [
             let total = m_data.iter().fold(0, |acc, (_k, v)| acc + v);
             return(total)
         ]
@@ -2893,7 +2963,7 @@ entity Reg {
         "tuple destructuring must bind the V component via the map lookup: {sol}"
     );
     assert!(
-        sol.contains("acc + v"),
+        sol.contains("(acc + uint256(v))"),
         "fold body must reference the bound v: {sol}"
     );
 }
@@ -2919,11 +2989,12 @@ entity Reg {
         "for (k, v) in m.iter() must use parallel keys length: {sol}"
     );
     assert!(
-        sol.contains("address k = m_data_keys["),
+        sol.contains("address _cam_tmp4 = m_data_keys[_cam_tmp3];")
+            && sol.contains("address k = _cam_tmp4;"),
         "K component must be bound to the parallel keys array element: {sol}"
     );
     assert!(
-        sol.contains("uint64 v = m_data["),
+        sol.contains("uint64 v = m_data[_cam_tmp4];"),
         "V component must be bound via the underlying mapping lookup: {sol}"
     );
 }
@@ -3130,7 +3201,7 @@ fn evm12_tuple_pattern_wildcard_components_compile() {
     let src = r#"
 entity Reg {
     routes {
-        countAll() -> u64 => [
+        countAll() -> U256 => [
             let n = m_data.iter().fold(0, |acc, (_, _)| acc + 1);
             return(n)
         ]
@@ -3199,7 +3270,7 @@ fn evm13_for_kv_in_iter_lowers_walking_keys_once() {
     let src = r#"
 entity Reg {
     routes {
-        sumValues() -> u64 => [
+        sumValues() -> U256 => [
             let total = m_data.iter().fold(0, |acc, (k, v)| acc + v);
             return(total)
         ]
@@ -3226,7 +3297,7 @@ fn evm13_bare_for_kv_in_m_sugar_lowers_via_iter() {
     let src = r#"
 entity Reg {
     routes {
-        sumKeys() -> u64 => [
+        sumKeys() -> U256 => [
             let total = m_data.fold(0, |acc, (k, v)| acc + v);
             return(total)
         ]
@@ -3242,7 +3313,7 @@ entity Reg {
         "bare-HashMap fold must lower as if `.iter()` were written: {sol}"
     );
     assert!(
-        sol.contains("m_data[m_data_keys["),
+        sol.contains("uint64 v = m_data["),
         "bare-HashMap iteration must read values through the underlying mapping: {sol}"
     );
 }
@@ -3252,7 +3323,7 @@ fn evm13_for_v_in_values_binds_scalar_per_iter() {
     let src = r#"
 entity Reg {
     routes {
-        sumValues() -> u64 => [
+        sumValues() -> U256 => [
             let total = m_data.values().fold(0, |acc, v| acc + v);
             return(total)
         ]
@@ -3394,16 +3465,16 @@ entity Reg {
     let sol = gen_evm_solidity(&program, true);
 
     assert!(
-        sol.contains("m_data_keys.length"),
-        "tuple destructuring on m.iter() walks the parallel keys array: {sol}"
+        sol.contains("address[] memory _cam_tmp0 = m_data_keys;"),
+        "the loop walks a memory snapshot of the parallel keys array: {sol}"
     );
     assert!(
-        sol.contains("address k = m_data_keys["),
-        "K component must bind from parallel keys array: {sol}"
+        sol.contains("_cam_tmp2[_cam_tmp3] = m_data[_cam_tmp0[_cam_tmp3]];"),
+        "values are read through the mapping before the loop: {sol}"
     );
     assert!(
-        sol.contains("uint256 v = m_data["),
-        "V component must bind via the underlying mapping: {sol}"
+        sol.contains("address k = _cam_tmp0[") && sol.contains("uint256 v = _cam_tmp2["),
+        "K and V components bind from the snapshot: {sol}"
     );
     assert!(
         sol.contains(".call{value: v}"),
@@ -3412,24 +3483,24 @@ entity Reg {
 }
 
 #[test]
-fn evm12_fold_hashmap_acc_rejected_with_workaround() {
+fn evm12_fold_hashmap_acc_is_refused() {
+    // A map accumulator has no Solidity value form (a mapping cannot live in
+    // memory): the route is X01.
     let src = r#"
 entity D {
     routes {
-        build(xs: Vec<u64>) -> u64 => [
+        build(xs: Vec<u64>) -> bool => [
             let m = xs.fold({}, |acc, x| acc.insert(x, x));
-            return(0)
+            return(m.exists(1))
         ]
     }
     m_v: u64 {}
 }
 "#;
-    let program = parse(src);
-    let sol = gen_evm_solidity(&program, true);
-
+    let diags = evm_diags(src);
     assert!(
-        sol.contains("HashMap accumulator") || sol.contains("staging map"),
-        "HashMap fold acc must be rejected with a focused diagnostic mentioning the staging-map workaround: {sol}"
+        diags.iter().any(|d| d.code == "X01" && d.message.contains("`D::build`")),
+        "a map fold accumulator must be X01: {diags:?}"
     );
 }
 
@@ -3442,7 +3513,7 @@ fn evm15_h5_route_reading_msg_value_is_payable() {
     let src = r#"
 entity Vault {
     routes {
-        deposit() => [
+        deposit() -> u256 => [
             return(msg::value)
         ]
         peek() -> u256 => [
@@ -3465,6 +3536,445 @@ entity Vault {
         !sol.contains("function peek() external payable"),
         "peek does not read msg::value, should NOT be payable: {sol}"
     );
+}
+
+#[test]
+fn sl08_accept_makes_entry_payable() {
+    let src = r#"
+entity Vault {
+    routes {
+        accept deposit() => [ ]
+        accept fallback() => [ ]
+        plain() => [ ]
+    }
+    m_n: u64 {
+        in plain() => m_n + 1
+    }
+}
+"#;
+    let program = parse(src);
+    let sol = gen_evm_solidity(&program, true);
+
+    assert!(sol.contains("function deposit() external payable"), "{sol}");
+    assert!(sol.contains("fallback() external payable"), "{sol}");
+    assert!(!sol.contains("function plain() external payable"), "{sol}");
+}
+
+#[test]
+fn c1_spills_only_operands_that_can_fail() {
+    let src = r#"
+pure fn key(a: u64) -> U256 {
+    hashOf(a)
+}
+
+pure fn keys(a: u64, b: u64) -> U256 {
+    key(a) + key(b)
+}
+
+pure fn bumped(a: u64, b: u64) -> u64 {
+    (a + 1) * (b + 1)
+}
+
+entity Keys {
+    routes {
+        touch(a: u64, b: u64) => [ ]
+    }
+    m_k: U256 {
+        in touch(a, b) => keys(a, b) + bumped(a, b) as U256
+    }
+}
+"#;
+    let program = parse(src);
+    let sol = gen_evm_solidity(&program, true);
+
+    assert!(sol.contains("return (key(a) + key(b));"), "{sol}");
+    assert!(sol.contains("uint64 _cam_tmp"), "{sol}");
+}
+
+#[test]
+fn record_update_lowers_to_a_full_record_literal() {
+    let src = r#"
+record Pos {
+    a: u64,
+    b: u64
+}
+
+entity Book {
+    routes {
+        bump(k: u64) => [ ]
+        reset(k: u64) => [ ]
+    }
+    m_pos: HashMap<u64, Pos> {
+        in bump(k) => {
+            let p = m_pos[k];
+            m_pos.update(k, p { b: p.b - 1, a: p.a + 1 })
+        }
+        in reset(k) => {
+            let p = m_pos[k];
+            m_pos.update(k, p { a: 0 })
+        }
+    }
+}
+"#;
+    let program = parse(src);
+    let sol = gen_evm_solidity(&program, true);
+
+    assert!(sol.contains("Pos({b: _cam_tmp0, a: (p.a + 1)})"), "{sol}");
+    assert!(sol.contains("Pos({a: 0, b: p.b})"), "{sol}");
+}
+
+#[test]
+fn nested_map_alias_reads_the_storage_place() {
+    let src = r#"
+entity Lp {
+    routes {
+        add(t: u64, n: U256) => [ ]
+    }
+    m_bal: HashMap<address, HashMap<u64, U256>> {
+        in add(t, n) => {
+            let s = msg::sender;
+            let inner = if m_bal.exists(s) { m_bal[s] } else { {} };
+            let current = if inner.exists(t) { inner[t] } else { 0 };
+            m_bal.update(s, inner.update(t, current + n))
+        }
+    }
+}
+"#;
+    let program = parse(src);
+    let sol = gen_evm_solidity(&program, true);
+
+    assert!(
+        sol.contains("uint256 current = (m_bal_inner_exists[s][t] ? m_bal[s][t] : uint256(0));"),
+        "{sol}"
+    );
+    assert!(sol.contains("m_bal[_cam_tmp0][t] = _cam_tmp1;"), "{sol}");
+}
+
+#[test]
+fn checked_value_transfer_forwards_calldata() {
+    let src = r#"
+entity Relay {
+    routes {
+        forward(to: address, amount: U256, data: CamData) => [
+            ~> to with { value: amount, data: data }
+        ]
+    }
+    m_n: u64 {
+        in forward(_, _, _) => m_n + 1
+    }
+}
+"#;
+    let program = parse(src);
+    let sol = gen_evm_solidity(&program, true);
+
+    assert!(
+        sol.contains("{ (bool ok, ) = payable(to).call{value: amount}(data); if (!ok) revert(\"transfer failed\"); }"),
+        "{sol}"
+    );
+    let commit = sol.find("m_n = next_m_n;").unwrap_or_else(|| panic!("{sol}"));
+    let call = sol.find(".call{value: amount}(data)").unwrap();
+    assert!(commit < call, "{sol}");
+}
+
+#[test]
+fn checked_for_action_evaluates_its_bounds_once() {
+    let src = r#"
+entity Loop {
+    routes {
+        hit(a: U256, b: U256) => [
+            for i in a..b + 1 => [
+                if i == 3 => [ throw 9 ]
+            ]
+        ]
+        scan(items: Vec<u64>) => [
+            for x in items => [
+                if x > 100 => [ throw 8 ]
+            ]
+        ]
+    }
+}
+"#;
+    let program = parse(src);
+    let sol = gen_evm_solidity(&program, true);
+
+    assert!(sol.contains("uint256 _cam_tmp0 = (b + 1);"), "{sol}");
+    assert!(sol.contains("for (uint256 i = a; i < _cam_tmp0; ++i) {"), "{sol}");
+    assert!(sol.contains("uint256 _cam_tmp0 = items.length;"), "{sol}");
+    assert!(sol.contains("for (uint256 _cam_tmp1 = 0; _cam_tmp1 < _cam_tmp0; ++_cam_tmp1) {"), "{sol}");
+    assert!(sol.contains("uint64 x = items[_cam_tmp1];"), "{sol}");
+}
+
+#[test]
+fn checked_deploy_evaluates_args_before_value_then_calls_route() {
+    let src = r#"
+entity Child {
+    identity m_id: u64
+    routes {
+        #[factory_only]
+        init create(seed: U256) => [ ]
+    }
+    m_seed: U256 {
+        in create(s) => s
+    }
+}
+entity Parent {
+    routes {
+        spawn(id: u64, seed: U256) => [
+            deploy Child(id, seed / 2) with { value: msg::value / seed }
+            call bump(seed)
+        ]
+        bump(x: U256) => [ ]
+    }
+    m_n: U256 {
+        in bump(x) => m_n + x
+    }
+}
+"#;
+    let program = parse(src);
+    let sol = gen_evm_solidity(&program, true);
+
+    assert!(sol.contains("uint256 _cam_tmp0 = (seed / 2);"), "{sol}");
+    assert!(
+        sol.contains("ICambrianFactory(_factory).deployChild{value: (msg.value / seed)}(id, _cam_tmp0);"),
+        "{sol}"
+    );
+    let deploy = sol.find(".deployChild{value:").unwrap();
+    let call = sol.find("        bump(seed);").unwrap_or_else(|| panic!("{sol}"));
+    assert!(deploy < call, "{sol}");
+}
+
+#[test]
+fn checked_vec_push_commits_after_compute_and_index_reads_storage() {
+    let src = r#"
+entity Log {
+    routes {
+        add(x: u64, d: u64) => [ ]
+        at(i: u64) -> u64 => [
+            return(m_xs[i])
+        ]
+        has(k: u64) -> bool => [
+            return(m_seen.contains(k))
+        ]
+    }
+    m_xs: Vec<u64> {
+        in add(x, d) => {
+            let y = x / d;
+            m_xs.push(y)
+        }
+    }
+    m_seen: HashMap<u64, bool> {
+        in add(x, _) => m_seen.insert(x, true)
+    }
+    m_n: u64 {
+        in add(_, _) => m_n + m_xs.len() as u64
+    }
+}
+"#;
+    let program = parse(src);
+    let sol = gen_evm_solidity(&program, true);
+
+    assert!(sol.contains("uint64 pushed_m_xs;"), "{sol}");
+    assert!(sol.contains("pushed_m_xs = y;"), "{sol}");
+    let compute = sol.find("uint64 next_m_n").unwrap_or_else(|| panic!("{sol}"));
+    let push = sol.find("m_xs.push(pushed_m_xs);").unwrap();
+    assert!(compute < push, "{sol}");
+    assert!(sol.contains("return m_xs[i];"), "{sol}");
+    assert!(sol.contains("return m_seen_exists[k];"), "{sol}");
+}
+
+#[test]
+fn checked_pure_fn_prints_evm_intrinsics_bytes_literals_and_address_calls() {
+    let src = r#"
+pure fn digest(sep: bytes32, h: bytes32) -> bytes32 {
+    evm::keccak256Packed(b"\x19\x01", sep, h)
+}
+pure fn signer(sep: bytes32, h: bytes32, v: u8, r: bytes32, s: bytes32) -> address {
+    evm::ecrecover(digest(sep, h), v, r, s)
+}
+pure fn or_self(d: address, who: address) -> address {
+    if d == address(0) { who } else { d }
+}
+entity Sig {
+    routes {
+        view who(sep: bytes32, h: bytes32, v: u8, r: bytes32, s: bytes32) -> address => [
+            return(or_self(signer(sep, h, v, r, s), msg::sender))
+        ]
+    }
+}
+"#;
+    let program = parse(src);
+    let typed = cambrian_transpiler::ir::checked::check_program(&program, cambrian_transpiler::target::Domain::Evm);
+    assert!(typed.unselected.is_empty(), "{:?}", typed.unselected);
+    assert!(typed.errors.is_empty(), "{:?}", typed.errors);
+    let sol = gen_evm_solidity(&program, true);
+    assert!(sol.contains("uint256(keccak256(abi.encodePacked(hex\"1901\", sep, h)))"), "{sol}");
+    assert!(sol.contains("ecrecover(bytes32("), "{sol}");
+    assert!(sol.contains("address(uint160(uint256(0)))"), "{sol}");
+}
+
+#[test]
+fn checked_pure_fn_prints_folds_iterator_chains_and_for_expressions() {
+    let src = r#"
+pure fn evens_doubled(xs: Vec<u32>) -> u32 {
+    xs.iter().filter(|x| *x % 2 == 0).map(|x| x * 2).fold(0, |acc, x| acc + x)
+}
+pure fn fib(n: u64) -> U256 {
+    let (a, _) = (0..n).fold((0, 1), |(a, b), _| (b, a + b));
+    a
+}
+pure fn steps(n: u64) -> U256 {
+    let p = (0..n).fold(0, |a, _| a + 1);
+    p
+}
+pure fn squares(n: u32) -> Vec<u32> {
+    for i in 0..n { i * i }
+}
+pure fn around(n: i32) -> Vec<i32> {
+    for i in (0 - n)..n { i }
+}
+pure fn mix(acc: u64, x: U256) -> u64 {
+    (acc + x) as u64
+}
+pure fn sgn(x: i64) -> i64 {
+    std::math::sign(x) as i64
+}
+pure fn high(xs: Vec<U256>) -> U256 {
+    xs.fold(0, |rem, x| {
+        let bit = x & 1;
+        let doubled = rem + rem + bit;
+        doubled
+    })
+}
+entity Folds {
+    routes {
+        view run(xs: Vec<u32>, n: u64, ys: Vec<U256>) -> U256 => [
+            return(evens_doubled(xs) as U256 + fib(n) + steps(n) + squares(3).len() as U256
+                + around(2).len() as U256 + mix(1, 2) as U256 + high(ys) + (sgn(0) + 1) as U256)
+        ]
+    }
+}
+"#;
+    let program = parse(src);
+    let typed = cambrian_transpiler::ir::checked::check_program(&program, cambrian_transpiler::target::Domain::Evm);
+    assert!(typed.unselected.is_empty(), "{:?}", typed.unselected);
+    assert!(typed.errors.is_empty(), "{:?}", typed.errors);
+    let sol = gen_evm_solidity(&program, true);
+    // The accumulator takes the result type; a filter skips the element.
+    assert!(sol.contains("uint32 acc = 0;"), "{sol}");
+    assert!(sol.contains("if (!(((x % 2) == 0))) continue;"), "{sol}");
+    // A tuple accumulator reads every old component before writing one.
+    assert!(sol.contains("acc_0 = _cam_tmp1;\n        acc_1 = _cam_tmp2;"), "{sol}");
+    // An unannotated `let` keeps `main`'s slot for a literal-initialised fold.
+    assert!(sol.contains("uint256 a = 0;"), "{sol}");
+    // A reversed range is empty (C31), also for a signed element type.
+    assert!(sol.contains("0 < n ? uint256(n - 0) : 0"), "{sol}");
+    assert!(sol.contains("uint256(int256(n) - int256(_cam_tmp0))"), "{sol}");
+    assert!(sol.contains("++] = (i * i);"), "{sol}");
+    // C17: the operator keeps its carrier; only the authored `as` narrows.
+    assert!(sol.contains("_toUint64((uint256(acc) + x))"), "{sol}");
+    // A cast starts from the operand's type: `sign(-5) as i64` is -1, not a revert.
+    assert!(!sol.contains("_camI2U(int256(int64(_cam_sign"), "{sol}");
+    // A word-typed fold body stays a word (main truncated it to `uint64`).
+    assert!(sol.contains("uint256 doubled = ((rem + rem) + bit);"), "{sol}");
+}
+
+#[test]
+fn checked_pure_fn_iterates_a_map_parameter_through_its_key_array() {
+    let src = r#"
+pure fn total(m: HashMap<address, U256>) -> U256 {
+    m.values().fold(0, |acc, v| acc + v)
+}
+pure fn count(m: HashMap<address, U256>) -> u64 {
+    m.keys().fold(0, |acc, _k| acc + 1)
+}
+pure fn seen(m: HashMap<address, U256>, a: address) -> bool {
+    m.keys().fold(m.exists(a), |acc, k| acc || k == a)
+}
+entity K {
+    routes {
+        put(a: address, v: U256) => []
+        view t() -> U256 => [ return(total(m_bal) + count(m_bal) as U256) ]
+        view e(a: address) -> bool => [ return(seen(m_bal, a)) ]
+    }
+    m_bal: HashMap<address, U256> {
+        in put(a, v) => m_bal.insert(a, v)
+    }
+}
+"#;
+    let program = parse(src);
+    let typed = cambrian_transpiler::ir::checked::check_program(&program, cambrian_transpiler::target::Domain::Evm);
+    assert!(typed.unselected.is_empty(), "{:?}", typed.unselected);
+    assert!(typed.errors.is_empty(), "{:?}", typed.errors);
+    let sol = gen_evm_solidity(&program, true);
+    assert!(sol.contains("function total(mapping(address => uint256) storage m, address[] storage m_keys) view"), "{sol}");
+    assert!(sol.contains("uint256 v = m[m_keys[_cam_tmp1]];"), "{sol}");
+    // Only the key array is read: the mapping stays unnamed and the key undeclared.
+    assert!(sol.contains("function count(mapping(address => uint256) storage, address[] storage m_keys)"), "{sol}");
+    assert!(!sol.contains("address _k"), "{sol}");
+    // The `_exists` companion comes before the key array, at both ends.
+    assert!(sol.contains("storage m, mapping(address => bool) storage m_exists, address[] storage m_keys, address a)"), "{sol}");
+    assert!(sol.contains("seen(m_bal, m_bal_exists, m_bal_keys, a)"), "{sol}");
+}
+
+#[test]
+fn checked_route_folds_take_and_reads_a_map_key_array() {
+    let src = r#"
+entity R {
+    routes {
+        put(a: address, v: U256) => []
+        view first(xs: Vec<U256>, n: U256) -> U256 => [
+            return(xs.iter().filter(|x| x > 1).take(n).fold(0, |acc, x| acc + x))
+        ]
+        view ks() -> Vec<address> => [
+            let ks = m_bal.keys().collect();
+            return(ks)
+        ]
+        view empty() -> bool => [ return(m_bal.is_empty()) ]
+        view size() -> usize => [ return(m_bal.len()) ]
+        view total() -> U256 => [ return(m_bal.values().fold(0, |acc, v| acc + v)) ]
+    }
+    m_bal: HashMap<address, U256> {
+        in put(a, v) => m_bal.insert(a, v)
+    }
+}
+"#;
+    let program = parse(src);
+    let typed = cambrian_transpiler::ir::checked::check_program(&program, cambrian_transpiler::target::Domain::Evm);
+    assert!(typed.unselected.is_empty(), "{:?}", typed.unselected);
+    assert!(typed.errors.is_empty(), "{:?}", typed.errors);
+    let sol = gen_evm_solidity(&program, true);
+    // `take` stops before an element enters the chain; its count runs after the filter.
+    assert!(sol.contains("if (_cam_tmp1 >= n) break;\n            uint256 x = xs[_cam_tmp2];\n            if (!((x > 1))) continue;\n            ++_cam_tmp1;"), "{sol}");
+    assert!(sol.contains("address[] memory ks = m_bal_keys;"), "{sol}");
+    assert!(sol.contains("return (m_bal_keys.length == 0);"), "{sol}");
+    assert!(sol.contains("return m_bal_keys.length;"), "{sol}");
+    assert!(sol.contains("uint256 v = m_bal[m_bal_keys[_cam_tmp1]];"), "{sol}");
+}
+
+#[test]
+fn checked_context_cast_is_checked_and_bounded_math_stays_in_t() {
+    let src = r#"
+entity Clock {
+    routes {
+        stamp(a: u64, b: u64) => [ ]
+        view lim(a: u64, b: u64) -> u64 => [
+            return(std::math::min(a, b))
+        ]
+    }
+    m_t: u64 {
+        in stamp(_, _) => sys::timestamp as u64
+    }
+    m_c: u64 {
+        in stamp(a, _) => std::math::clamp(a, 0, 100)
+    }
+}
+"#;
+    let program = parse(src);
+    let sol = gen_evm_solidity(&program, true);
+
+    assert!(sol.contains("_toUint64(block.timestamp)"), "{sol}");
+    assert!(!sol.contains("uint64(block.timestamp)"), "{sol}");
+    assert!(sol.contains("function lim(uint64 a, uint64 b) external view returns (uint64)"), "{sol}");
 }
 
 #[test]
@@ -3672,8 +4182,8 @@ entity EnumD {
         "Binding `amount` (Withdraw position 0) must rewrite to `action.withdraw_0`: {sol}"
     );
     assert!(
-        sol.contains("action.tag == Action_Tag.Reset"),
-        "Unit variant within payload enum still dispatches by tag: {sol}"
+        sol.contains(": uint64(0))"),
+        "The last arm, `Reset`, is the fallback of the tag dispatch: {sol}"
     );
 }
 
@@ -3809,34 +4319,8 @@ entity M {
 // ---------------------------------------------------------------------------
 // Phase EVM-P0-A — silent-miscompile cleanup
 //   §1.12: mixed-type tuple destructure
-//   §4.7 : revm test resolver placeholder (covered in test_evm_revm.rs / pinned by visual inspection here)
+//   §4.7 : retired with the old test harness
 // ---------------------------------------------------------------------------
-
-#[test]
-fn evm_p0_a_let_tuple_destructure_with_divmod_emits_uint256_pair() {
-    // `divmod` is a stdlib helper returning `(uint256, uint256)`; the
-    // tuple destructure should pre-P0-A emit `(uint256 q, uint256 r) = divmod(a, b);`
-    // — this is the unchanged baseline. The test pins it so subsequent
-    // P0-A widening doesn't regress the homogeneous case.
-    let src = r#"
-entity D {
-    routes {
-        run(a: U256, b: U256) => [
-            let (q, r) = divmod(a, b);
-            return(q + r)
-        ]
-        view dummy() -> U256 => [ return(0) ]
-    }
-    m_x: U256 {}
-}
-"#;
-    let program = parse(src);
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("(uint256 q, uint256 r) = divmod(a, b);"),
-        "homogeneous tuple destructure should retain (uint256, uint256) shape: {sol}"
-    );
-}
 
 #[test]
 fn evm_p0_a_let_tuple_destructure_from_user_pure_fn_with_address_head() {
@@ -3845,19 +4329,20 @@ fn evm_p0_a_let_tuple_destructure_from_user_pure_fn_with_address_head() {
     // the head `address` to uint256. After P0-A the destructure picks up
     // the correct types from the pure-fn return registry.
     let src = r#"
+pure fn pick(o: address, c: U256, p: bool) -> U256 { if p && o == 0 { c } else { 0 } }
 pure fn split(a: U256) -> (address, U256, bool) {
     if a > 0 {
-        ("", a, true)
+        (0 as address, a, true)
     } else {
-        ("", 0, false)
+        (0 as address, 0, false)
     }
 }
 
 entity D {
     routes {
-        run(a: U256) => [
+        run(a: U256) -> U256 => [
             let (owner, count, paused) = split(a);
-            return(count)
+            return(pick(owner, count, paused))
         ]
         view dummy() -> U256 => [ return(0) ]
     }
@@ -3876,30 +4361,6 @@ entity D {
     assert!(
         sol.contains("(address owner, uint256 count, bool paused) = split(a);"),
         "Tuple destructure should pick up per-slot types from pure-fn return: {sol}"
-    );
-}
-
-#[test]
-fn evm_p0_a_let_tuple_destructure_with_wildcard_keeps_gap() {
-    // Wildcard slots stay empty so Solidity treats them as throwaway
-    // tuple components.
-    let src = r#"
-entity D {
-    routes {
-        run(a: U256, b: U256) => [
-            let (q, _) = divmod(a, b);
-            return(q)
-        ]
-        view dummy() -> U256 => [ return(0) ]
-    }
-    m_x: U256 {}
-}
-"#;
-    let program = parse(src);
-    let sol = gen_evm_solidity(&program, true);
-    assert!(
-        sol.contains("(uint256 q, ) = divmod(a, b);"),
-        "Wildcard slot should leave a typeless gap in the tuple destructure: {sol}"
     );
 }
 
@@ -3935,7 +4396,9 @@ entity Token {
 "#;
     let program = parse(src);
     let sol = gen_evm_solidity(&program, true);
-    let n_indexed = sol.matches("indexed").count();
+    let token = sol.split("contract Token").nth(1).expect("Token contract");
+    let token = token.split("\ncontract ").next().unwrap();
+    let n_indexed = token.matches("indexed").count();
     assert_eq!(n_indexed, 2,
         "expected exactly 2 'indexed' tokens in event signature, got {n_indexed}: {sol}");
 }
@@ -3989,7 +4452,7 @@ entity Token {
     event Ping(value: u64);
     routes {
         kick(big: U256) => [
-            emit Ping(big);
+            emit Ping(big as u64);
         ]
     }
     m_x: u64 {}
@@ -4149,6 +4612,32 @@ entity Vault {
 }
 
 #[test]
+fn evm_p0_b_receive_from_clause_emitted() {
+    let src = r#"
+entity Gate {
+    identity m_id: U256
+    routes {
+        #[factory_only]
+        constructor(id: U256) => []
+        accept receive() from Gate(m_id) : throw 1 => []
+    }
+    m_hits: U256 {
+        in constructor() => 0
+        in receive() => m_hits + 1
+    }
+}
+"#;
+    let program = parse(src);
+    let sol = gen_evm_solidity(&program, true);
+    assert!(
+        sol.contains("receive() external payable {")
+            && sol.contains("msg.sender ==")
+            && sol.contains("throw(1)"),
+        "receive from-clause must emit sender check: {sol}"
+    );
+}
+
+#[test]
 fn evm_p0_e_fallback_payable_when_value_used() {
     let src = r#"
 entity Vault {
@@ -4239,11 +4728,12 @@ entity E {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[should_panic(expected = "cannot resolve the target entity of var call")]
-fn evm_var_call_through_plain_address_stops_the_build() {
+fn evm_var_call_through_plain_address_is_refused() {
+    // A var call needs a typed destination to know the callee's return type.
     let src = r#"
 entity Token {
     routes {
+        #[factory_only]
         constructor(initial_supply: U256) => []
         view balanceOf(owner: address) -> U256 => [
             return(m_total_supply)
@@ -4253,9 +4743,9 @@ entity Token {
         in constructor(initial_supply) => initial_supply
     }
 }
-
 entity Vault {
     routes {
+        #[factory_only]
         constructor(token_addr: address) => []
         view myBalance(who: address) -> U256 => [
             var bal = balanceOf(who) ~> m_token;
@@ -4267,8 +4757,8 @@ entity Vault {
     }
 }
 "#;
-    let program = parse(src);
-    let _ = gen_evm_solidity(&program, true);
+    let diags = evm_diags(src);
+    assert!(diags.iter().any(|d| d.code == "V23"), "untyped var call must be V23: {diags:?}");
 }
 
 // ---------------------------------------------------------------------------
@@ -4639,10 +5129,13 @@ test "seed owner" for Vault with { m_owner: 0x0000000000000000000000000000000000
 }
 
 #[test]
-fn evm_codegen_coerces_uint64_send_dest_to_address() {
+fn evm_send_dest_of_integer_type_is_refused() {
+    // A send destination is an address. Legacy codegen widened a `u64` local
+    // into one (`address(uint160(uint256(dest)))`); the checked IR refuses it.
     let src = r#"
 entity SendU64 {
     routes {
+        #[factory_only]
         constructor() => []
         pay() => [
             let dest = 1;
@@ -4652,11 +5145,10 @@ entity SendU64 {
     m_n: u64 { in constructor() => 0 }
 }
 "#;
-    let program = parse(src);
-    let sol = gen_evm_solidity(&program, true);
+    let diags = evm_diags(src);
     assert!(
-        sol.contains("address(uint160(uint256(dest)))"),
-        "uint64 send dest must wrap to address:\n{sol}"
+        diags.iter().any(|d| d.code == "Y01" && d.message.contains("a send destination is an address")),
+        "integer send destination must be Y01: {diags:?}"
     );
 }
 
@@ -4692,4 +5184,69 @@ entity NarrowPfx {
         sol.contains("_toUint64") || sol.contains("uint64("),
         "u64 return of a sum must still narrow:\n{sol}"
     );
+}
+
+#[test]
+fn foundry_expect_without_bound_call_fails_loudly() {
+    // T5 rejects this in source; the harness guard covers expects whose call
+    // codegen itself dropped, so it is exercised here without validation.
+    let src = r#"
+entity Orphan {
+    routes {
+        #[factory_only]
+        constructor() => []
+        bump() => []
+    }
+    m_x: U256 {
+        in constructor() => 0
+        in bump() => m_x + 1
+    }
+}
+
+test "orphan" for Orphan {
+    expect m_x == 1
+}
+"#;
+    let program = parse(src);
+    let cfg = cambrian_transpiler::project::InvariantConfig::default();
+    let files =
+        cambrian_transpiler::codegen::evm_test_codegen::generate_evm_tests(&program, true, &cfg);
+    let sol = files
+        .iter()
+        .find(|(name, _)| name.ends_with("Orphan.t.sol"))
+        .map(|(_, s)| s.as_str())
+        .expect("Orphan.t.sol");
+    assert!(
+        sol.contains("assertTrue(false, \"test 'orphan': expect without a preceding call or deploy\");"),
+        "an unbound expect must fail the generated test, not vanish:\n{sol}"
+    );
+}
+
+fn map_transform_sol(map_ty: &str, body: &str) -> String {
+    let src = format!(
+        "entity A {{ routes {{ go(k: u64, j: u64, v: u64) => [] }} \
+         m: {map_ty} {{ in go(k, j, v) => {body} }} }}"
+    );
+    gen_evm_solidity(&parse(&src), true)
+}
+
+#[test]
+fn evm_map_transform_prints_every_operation_of_a_chain() {
+    let sol = map_transform_sol("HashMap<u64, u64>", "m.insert(k, v).remove(j)");
+    let write = sol.find("m[k] = v;").unwrap_or_else(|| panic!("{sol}"));
+    let delete = sol.find("delete m[j];").unwrap_or_else(|| panic!("{sol}"));
+    assert!(write < delete, "{sol}");
+}
+
+#[test]
+fn evm_map_transform_removes_from_a_nested_map_through_its_value() {
+    let sol = map_transform_sol("HashMap<u64, HashMap<u64, u64>>", "m.update(k, m[k].remove(j))");
+    assert!(sol.contains("delete m[k][j];"), "{sol}");
+    let sol = map_transform_sol(
+        "HashMap<u64, HashMap<u64, u64>>",
+        "{ let inner = m[k]; m.update(k, inner.insert(j, v).insert(v, j)) }",
+    );
+    let first = sol.find("m[k][j] = v;").unwrap_or_else(|| panic!("{sol}"));
+    let second = sol.find("m[k][v] = j;").unwrap_or_else(|| panic!("{sol}"));
+    assert!(first < second, "{sol}");
 }

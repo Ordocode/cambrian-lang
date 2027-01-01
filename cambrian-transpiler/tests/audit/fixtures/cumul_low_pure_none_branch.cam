@@ -1,0 +1,41 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Low (review §3.3): `none` in an `if` branch of a `pure fn` takes the Option
+// struct of the other branch (solc 1080); `call` of a public route compiles (7576).
+entity Caller {
+    routes {
+        #[factory_only]
+        constructor() => []
+        bump() => []
+        twice() => [
+            call bump()
+            call bump()
+        ]
+        viaNone(x: U256) => [ let some(h) = pick(x); emit Got(h); ]
+    }
+    m_n: U256 {
+        in constructor() => 0
+        in bump() => m_n + 1
+    }
+}
+
+event Got(v: U256);
+
+pure fn pick(x: U256) -> Option<U256> {
+    if x > 5 { some(x) } else { none }
+}
+
+pure fn nothing() -> Option<U256> {
+    none
+}
+
+test "twice bumps" for Caller {
+    call twice()
+    expect state { m_n: 2 }
+}
+
+test "none path" for Caller {
+    expect emit Got(9)
+    call viaNone(9)
+}

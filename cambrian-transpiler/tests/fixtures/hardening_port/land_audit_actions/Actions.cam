@@ -1,0 +1,50 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Land audit D / E (fbdb0b1d): invariant action bodies lower the same way in
+// single- and multi-entity handlers, and `advanceTime` inside an action warps
+// the clock before the call. Each invariant fails if its step is dropped.
+entity LeftBox {
+    routes {
+        #[factory_only] constructor() => []
+        put(v: U256) => []
+    }
+    m_value: U256 { in put(v) => v }
+}
+
+entity Clock {
+    routes {
+        #[factory_only] constructor() => []
+        touch() => []
+    }
+    m_last: U256 { in touch() => sys::now }
+}
+
+// Forge starts at timestamp 1: only a warped `touch` records 18 or later.
+invariant "action advances time" for Clock {
+    action touch() { advanceTime(17) }
+    check m_last == 0 || m_last >= 18
+}
+
+invariant "multi skip and time" for { a: LeftBox, c: Clock } {
+    action a.put(v: U256) { skip if v > 0 }
+    action c.touch() { advanceTime(17) }
+    check a.m_value == 0
+    check c.m_last == 0 || c.m_last >= 18
+}
+// Two `advanceTime`s in one action move two blocks; Forge starts at block 1,
+// so the block `touch` records is odd. The handler reads the clock through
+// `vm.getBlockNumber()`: with via-IR and the optimizer (the generated default)
+// a second `block.number` in the same function reused the first read, so the
+// second roll moved nothing (03e12534 handoff, F4).
+entity Stamp {
+    routes {
+        #[factory_only] constructor() => []
+        touch() => []
+    }
+    m_block: U256 { in touch() => sys::block_number }
+}
+invariant "two blocks per action" for Stamp {
+    action touch() { advanceTime(1) advanceTime(1) }
+    check m_block == 0 || m_block % 2 == 1
+}

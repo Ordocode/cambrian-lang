@@ -3,19 +3,22 @@
 
 //! Phase N Wave-3 — storage layout matrix (PW3-S-001).
 //!
-//! Compares `storage_layout::compute_layout` (used by Foundry/revm test seeding)
+//! Compares `storage_layout::compute_layout` (used by Foundry test seeding)
 //! against `forge inspect … storage-layout`. Mismatch on HEAD = CONFIRMED finding
 //! (PW3-O-003 / PW3-O-004); fixes land on `kernel-adapter-refactor` after triage.
 //!
 //! Run:
 //!   cargo test -p cambrian-transpiler --test test_audit_layout_matrix -- --nocapture
 
+#[path = "harness/tools.rs"]
+mod tools;
+use tools::has_forge;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cambrian_transpiler::codegen::evm_test_codegen;
-use cambrian_transpiler::codegen::solidity::evm;
+use cambrian_transpiler::codegen::solidity as evm;
 use cambrian_transpiler::codegen::storage_layout::compute_layout_with_program;
 use cambrian_transpiler::project::InvariantConfig;
 use cambrian_transpiler::ProgramParser;
@@ -46,14 +49,6 @@ fn unique_out_dir(tag: &str) -> PathBuf {
         std::process::id(),
         n
     ))
-}
-
-fn has_forge() -> bool {
-    Command::new("forge")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
 }
 
 fn parse_fixture(name: &str) -> cambrian_transpiler::ast::Program {

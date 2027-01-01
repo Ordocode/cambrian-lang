@@ -5,6 +5,9 @@
 //!
 //! Fixture: `tests/audit/fixtures/smafd_s6/`
 
+#[path = "harness/tools.rs"]
+mod tools;
+use tools::has_forge;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,14 +29,6 @@ fn unique_out(tag: &str) -> PathBuf {
         std::process::id(),
         n
     ))
-}
-
-fn has_forge() -> bool {
-    Command::new("forge")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
 }
 
 fn transpile(yaml_name: &str) -> (Project, Vec<(String, String)>) {
@@ -61,16 +56,8 @@ fn ensure_forge_std(out_dir: &Path) {
     if out_dir.join("lib/forge-std").is_dir() {
         return;
     }
-    let _ = Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(out_dir)
-        .status();
-    let status = Command::new("forge")
-        .args(["install", "foundry-rs/forge-std"])
-        .current_dir(out_dir)
-        .status()
-        .expect("forge install");
-    assert!(status.success(), "forge install forge-std failed");
+    cambrian_transpiler::codegen::evm_test_codegen::install_forge_std(out_dir)
+        .unwrap_or_else(|e| panic!("{e}"));
 }
 
 fn run_forge(out_dir: &Path) -> String {

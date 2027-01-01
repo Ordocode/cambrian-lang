@@ -3,13 +3,11 @@
 
 //! Shared scaffolding for the test-codegen backends.
 //!
-//! Three backends emit test code from `TestDecl` / `FuzzDecl` /
+//! Two backends emit test code from `TestDecl` / `FuzzDecl` /
 //! `InvariantDecl`:
 //!
 //!   * [`super::evm_test_codegen`] — Foundry (`forge test` / `forge invariant`)
 //!     Solidity test contracts.
-//!   * [`super::evm_revm_test_codegen`] — `revm-tests/` Rust crate driving
-//!     the compiled Solidity through `revm` in-memory.
 //!   * [`super::test_codegen`] — Acki Nacki host-Rust tests against the
 //!     WASM crate's `execute_impl`.
 //!
@@ -22,10 +20,6 @@
 //!     `expect_*` steps that bind to that call's outcome".
 //!   * [`PendingReturn`] — the three return-shape variants every backend
 //!     has to handle (scalar, tuple, lens).
-//!   * [`lower_check_expr_multi`] / [`substitute_member_accessors`] — the
-//!     two utilities the Foundry backend exports for use by extension
-//!     points (the old Echidna pipeline relied on these too; future
-//!     test-emitter additions can reuse them).
 //!   * [`TestStepLowerer`] / [`InvariantLowerer`] traits — the API surface
 //!     new backends and Foundry-side feature additions implement.
 //!
@@ -35,6 +29,7 @@
 //! handler / setup / check structure). Backends are free to implement only
 //! the variants they support and `unimplemented!` or no-op the rest.
 
+use crate::ast::ExprKind;
 use crate::ast::*;
 
 // ===========================================================================
@@ -64,75 +59,75 @@ impl TraceFeatures {
 }
 
 fn collect_trace_features(expr: &Expr, f: &mut TraceFeatures) {
-    match expr {
-        Expr::TraceField(field) => {
+    match &expr.kind {
+        ExprKind::TraceField(field) => {
             if field == "length" {
                 f.uses_length = true;
             }
         }
-        Expr::TraceCall { name, route } => match name.as_str() {
+        ExprKind::TraceCall { name, route } => match name.as_str() {
             "count" => f.add_count(route),
             "lastWas" => f.uses_last = true,
             _ => {}
         },
-        Expr::BinOp(l, _, r) | Expr::Index(l, r) | Expr::Range(l, r) => {
+        ExprKind::BinOp(l, _, r) | ExprKind::Index(l, r) | ExprKind::Range(l, r) => {
             collect_trace_features(l, f);
             collect_trace_features(r, f);
         }
-        Expr::UnaryOp(_, e) | Expr::FieldAccess(e, _) | Expr::Cast(e, _) | Expr::Some(e) => {
+        ExprKind::UnaryOp(_, e) | ExprKind::FieldAccess(e, _) | ExprKind::Cast(e, _) | ExprKind::Some(e) => {
             collect_trace_features(e, f)
         }
-        Expr::FnCall(_, args)
-        | Expr::ArrayLit(args)
-        | Expr::Tuple(args)
-        | Expr::EnumVariantWithData(_, _, args)
-        | Expr::MacroRef(_, args)
-        | Expr::NamespacedCall { args, .. } => {
+        ExprKind::FnCall(_, args)
+        | ExprKind::ArrayLit(args)
+        | ExprKind::Tuple(args)
+        | ExprKind::EnumVariantWithData(_, _, args)
+        | ExprKind::MacroRef(_, args)
+        | ExprKind::NamespacedCall { args, .. } => {
             for a in args {
                 collect_trace_features(a, f);
             }
         }
-        Expr::MethodCall(recv, _, args) => {
+        ExprKind::MethodCall(recv, _, args) => {
             collect_trace_features(recv, f);
             for a in args {
                 collect_trace_features(a, f);
             }
         }
-        Expr::If(c, t, e) => {
+        ExprKind::If(c, t, e) => {
             collect_trace_features(c, f);
             collect_trace_features(t, f);
             if let Some(e) = e {
                 collect_trace_features(e, f);
             }
         }
-        Expr::Let(_, v, b) => {
+        ExprKind::Let(_, v, b) => {
             collect_trace_features(v, f);
             collect_trace_features(b, f);
         }
-        Expr::Block(items) => {
+        ExprKind::Block(items) => {
             for it in items {
                 collect_trace_features(it, f);
             }
         }
-        Expr::Match(s, arms) => {
+        ExprKind::Match(s, arms) => {
             collect_trace_features(s, f);
             for arm in arms {
                 collect_trace_features(&arm.body, f);
             }
         }
-        Expr::RecordConstruct(_, fields) => {
+        ExprKind::RecordConstruct(_, fields) => {
             for (_, v) in fields {
                 collect_trace_features(v, f);
             }
         }
-        Expr::RecordUpdate(b, fields) => {
+        ExprKind::RecordUpdate(b, fields) => {
             collect_trace_features(b, f);
             for (_, v) in fields {
                 collect_trace_features(v, f);
             }
         }
-        Expr::Closure(_, b) => collect_trace_features(b, f),
-        Expr::For(_, it, b) => {
+        ExprKind::Closure(_, b) => collect_trace_features(b, f),
+        ExprKind::For(_, it, b) => {
             collect_trace_features(it, f);
             collect_trace_features(b, f);
         }
@@ -194,8 +189,8 @@ pub fn collect_post_call_assertions(body: &[TestStep], start: usize) -> Vec<Post
             TestStep::ExpectState { fields } => {
                 result.push(PostCallAssert::State(fields.clone()));
             }
-            TestStep::ExpectThrow { code } => {
-                result.push(PostCallAssert::Throw(*code));
+            TestStep::ExpectThrow { target } => {
+                result.push(PostCallAssert::Throw(target.resolved_code()));
             }
             TestStep::ExpectReturn { value } => {
                 result.push(PostCallAssert::Return(value.clone()));
@@ -387,180 +382,3 @@ pub trait InvariantLowerer {
 // Shared expression-rewriting utilities
 // ===========================================================================
 
-/// Lower a Cambrian `check` expression in the *multi-instance* invariant
-/// scope to a Solidity-compatible expression by walking the AST. References
-/// of the form `<inst>.<member>` (parsed as `FieldAccess(Ident(inst), member)`)
-/// lower to `_<inst>.<member>()`. Any other sub-expression is delegated to
-/// the generic `gen_expr` (whose Rust-flavoured output happens to be a
-/// valid Solidity expression for the operators we use here — arithmetic,
-/// comparison, logical connectors, integer/hex/bool literals).
-pub fn lower_check_expr_multi(expr: &Expr, entity_for_inst: &[(String, &Entity)]) -> String {
-    use crate::ast::{BinOp, UnaryOp};
-    fn is_inst(name: &str, ents: &[(String, &Entity)]) -> bool {
-        ents.iter().any(|(n, _)| n == name)
-    }
-    match expr {
-        Expr::FieldAccess(inner, member) => {
-            if let Expr::Ident(name) = inner.as_ref() {
-                if is_inst(name, entity_for_inst) {
-                    return format!("_{}.{}()", name, member);
-                }
-            }
-            let recv = lower_check_expr_multi(inner, entity_for_inst);
-            format!("{}.{}", recv, member)
-        }
-        Expr::BinOp(l, op, r) => {
-            let ls = lower_check_expr_multi(l, entity_for_inst);
-            let rs = lower_check_expr_multi(r, entity_for_inst);
-            let op_str = match op {
-                BinOp::Add | BinOp::WrappingAdd => "+",
-                BinOp::Sub | BinOp::WrappingSub => "-",
-                BinOp::Mul | BinOp::WrappingMul => "*",
-                BinOp::Div => "/",
-                BinOp::Mod => "%",
-                BinOp::Eq => "==",
-                BinOp::Ne => "!=",
-                BinOp::Lt => "<",
-                BinOp::Le => "<=",
-                BinOp::Gt => ">",
-                BinOp::Ge => ">=",
-                BinOp::And => "&&",
-                BinOp::Or => "||",
-                BinOp::BitAnd => "&",
-                BinOp::BitOr => "|",
-                BinOp::BitXor => "^",
-                BinOp::Shl => "<<",
-                BinOp::Shr => ">>",
-            };
-            format!("({} {} {})", ls, op_str, rs)
-        }
-        Expr::UnaryOp(op, inner) => {
-            let s = lower_check_expr_multi(inner, entity_for_inst);
-            match op {
-                UnaryOp::Not => format!("!({})", s),
-                UnaryOp::Neg => format!("-({})", s),
-                UnaryOp::Deref => s,
-            }
-        }
-        Expr::Index(base, key) => {
-            let k = lower_check_expr_multi(key, entity_for_inst);
-            if let Expr::FieldAccess(inner, member) = base.as_ref() {
-                if let Expr::Ident(name) = inner.as_ref() {
-                    if is_inst(name, entity_for_inst) {
-                        // Public mapping getter: `_inst.member(key)`.
-                        return format!("_{}.{}({})", name, member, k);
-                    }
-                }
-            }
-            format!("{}[{}]", lower_check_expr_multi(base, entity_for_inst), k)
-        }
-        _ => {
-            let ctx = super::solidity::EvmCtx::empty();
-            let scope = super::solidity::EmitScope::none();
-            let scratch = std::cell::RefCell::new(super::solidity::EmitScratch::new());
-            super::solidity::gen_expr(expr, &ctx, &scope, &scratch).unwrap_or_else(|| {
-                unreachable!(
-                    "I17 skipped (bug): {}",
-                    super::predicate_expr::i17_message("multi-entity", 0)
-                )
-            })
-        }
-    }
-}
-
-/// Best-effort rewrite of bare member identifiers to `var.member()`
-/// accessors so invariant `check` expressions can reference entity state
-/// by name. Also rewrites bare references to public route names to
-/// `var.route` so a `check allPairsLength() == 0` clause binds to the
-/// entity instance rather than emitting an unbound free-function call.
-///
-/// `state_idents` is the set of already-bound state-snapshot / query
-/// identifiers exposed by the handler — these are *not* rewritten (they
-/// reside on the handler itself, not on the SUT). When empty, behaves the
-/// same as the legacy two-pass rewriter.
-pub fn substitute_member_accessors(
-    expr_src: &str,
-    entity: &Entity,
-    var_name: &str,
-    state_idents: &[String],
-) -> String {
-    let mut result = expr_src.to_string();
-    for m in &entity.members {
-        if m.is_identity {
-            continue;
-        }
-        if state_idents.iter().any(|s| s == &m.name) {
-            // Shadowed by a handler-side snapshot/query.
-            continue;
-        }
-        let needle = m.name.clone();
-        let replacement = format!("{}.{}()", var_name, m.name);
-        result = whole_word_replace(&result, &needle, &replacement);
-    }
-    for r in &entity.routes {
-        if r.is_init || r.name == "constructor" {
-            continue;
-        }
-        if state_idents.iter().any(|s| s == &r.name) {
-            continue;
-        }
-        let needle = r.name.clone();
-        let replacement = format!("{}.{}", var_name, r.name);
-        result = whole_word_replace_before_paren(&result, &needle, &replacement);
-    }
-    result
-}
-
-fn whole_word_replace_before_paren(haystack: &str, needle: &str, replacement: &str) -> String {
-    if needle.is_empty() {
-        return haystack.to_string();
-    }
-    let chars: Vec<char> = haystack.chars().collect();
-    let n_chars: Vec<char> = needle.chars().collect();
-    let mut out = String::new();
-    let mut i = 0;
-    while i < chars.len() {
-        let end = i + n_chars.len();
-        if end < chars.len()
-            && chars[i..end] == n_chars[..]
-            && (i == 0 || !is_ident_char(chars[i - 1]))
-            && chars[end] == '('
-        {
-            out.push_str(replacement);
-            i = end;
-        } else {
-            out.push(chars[i]);
-            i += 1;
-        }
-    }
-    out
-}
-
-fn whole_word_replace(haystack: &str, needle: &str, replacement: &str) -> String {
-    if needle.is_empty() {
-        return haystack.to_string();
-    }
-    let chars: Vec<char> = haystack.chars().collect();
-    let n_chars: Vec<char> = needle.chars().collect();
-    let mut out = String::new();
-    let mut i = 0;
-    while i < chars.len() {
-        let end = i + n_chars.len();
-        if end <= chars.len()
-            && chars[i..end] == n_chars[..]
-            && (i == 0 || !is_ident_char(chars[i - 1]))
-            && (end == chars.len() || !is_ident_char(chars[end]))
-        {
-            out.push_str(replacement);
-            i = end;
-        } else {
-            out.push(chars[i]);
-            i += 1;
-        }
-    }
-    out
-}
-
-fn is_ident_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
-}

@@ -4,6 +4,9 @@
 //! INV-TYPED Tier A — invariant `check` → Foundry `require(...)` emission oracle.
 //! See `docs/plans/invariant-check-typed-lowering.md`.
 
+#[path = "harness/tools.rs"]
+mod tools;
+use tools::has_forge;
 use std::path::Path;
 use std::process::Command;
 use std::sync::OnceLock;
@@ -272,10 +275,13 @@ fn inv_multi_02_qualified_route_call_address_arg() {
         }}
     "#
     ));
-    let requires = join_requires(&invariant_handler_sol(&program));
+    // The two calls are ordered through a temporary (P11b-6e-3c), so the
+    // `balanceOf` call sits on the line before the `require`.
+    let sol = invariant_handler_sol(&program);
+    let requires = join_requires(&sol);
     assert!(
-        requires.contains("_tok.balanceOf("),
-        "multi route call must target instance handle:\n{requires}"
+        sol.contains("= _tok.balanceOf(") && requires.contains("_cam_tmp0 + _vlt.totalAssets()"),
+        "multi route call must target instance handle:\n{sol}"
     );
     assert_address_coercion_present(&requires);
     assert!(
@@ -432,7 +438,7 @@ fn inv_len_01_vec_member_len_multi() {
     );
     let requires = join_requires(&invariant_handler_sol(&program));
     assert!(
-        requires.contains(".length()") && requires.contains("_fac.m_all_pairs"),
+        requires.contains("_fac.m_all_pairsLength()") && !requires.contains(".m_all_pairs().length"),
         "Vec member len on multi instance:\n{requires}"
     );
     assert_not_require_true(&requires);
@@ -526,7 +532,7 @@ fn inv_bool_01_member_eq_false_and_not() {
     );
     let requires_not = join_requires(&invariant_handler_sol(&program_not));
     assert!(
-        requires_not.contains("!(") || requires_not.contains("! "),
+        requires_not.contains("require(!_pausable.m_paused(), "),
         "UnaryOp Not:\n{requires_not}"
     );
 }
@@ -624,28 +630,12 @@ fn coverage_forge_enabled() -> bool {
     std::env::var("CAMBRIAN_TEST_COVERAGE_FORGE").as_deref() == Ok("1")
 }
 
-fn has_forge() -> bool {
-    Command::new("forge")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
-
 fn ensure_forge_std_installed(out_dir: &Path) {
     if out_dir.join("lib/forge-std").is_dir() {
         return;
     }
-    let _ = Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(out_dir)
-        .status();
-    let status = Command::new("forge")
-        .args(["install", "foundry-rs/forge-std", "--no-git"])
-        .current_dir(out_dir)
-        .status()
-        .unwrap_or_else(|e| panic!("forge install failed to start: {e}"));
-    assert!(status.success(), "forge install forge-std failed");
+    cambrian_transpiler::codegen::evm_test_codegen::install_forge_std(out_dir)
+        .unwrap_or_else(|e| panic!("{e}"));
 }
 
 fn shared_forge_std_root() -> std::path::PathBuf {

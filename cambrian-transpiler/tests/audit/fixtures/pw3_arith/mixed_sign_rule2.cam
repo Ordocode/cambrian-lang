@@ -1,0 +1,41 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// P3b (SL-04 / C17, CSQ-003): mixed-sign arithmetic runs in the Rule 2 carrier
+// `max(2 × unsigned width, signed width)` with checked arithmetic, so an
+// overflow of the carrier panics `0x11`; comparisons are value-preserving.
+// `f_*` go through the checked pure-function path, routes through the route
+// printer; `m_sum` is a member transform (no destination type on operands).
+
+pure fn f_add(a: i64, b: u32) -> i64 { a + b }
+pure fn f_wide(a: i64, b: u64) -> i128 { a + b }
+pure fn f_sub(a: u16, b: i32) -> i32 { a - b }
+pure fn f_lt(a: i64, b: u64) -> bool { a < b }
+pure fn f_eq(a: i8, b: u128) -> bool { a == b }
+
+entity MixedSignRule2 {
+    routes {
+        #[factory_only]
+        constructor() => []
+
+        pureAdd(a: i64, b: u32) -> i64 => [ return(f_add(a, b)) ]
+        pureWide(a: i64, b: u64) -> i128 => [ return(f_wide(a, b)) ]
+        pureSub(a: u16, b: i32) -> i32 => [ return(f_sub(a, b)) ]
+        pureLt(a: i64, b: u64) -> bool => [ return(f_lt(a, b)) ]
+        pureEq(a: i8, b: u128) -> bool => [ return(f_eq(a, b)) ]
+
+        routeAdd(a: i64, b: u32) -> i64 => [ return(a + b) ]
+        routeWide(a: i64, b: u64) -> i128 => [ return(a + b) ]
+        routeNarrowed(a: i64, b: u64) -> i64 => [ return((a + b) as i64) ]
+        routeMul(a: i8, b: u8) -> i16 => [ return(a * b) ]
+        routeSub(a: u16, b: i32) -> i32 => [ return(a - b) ]
+        routeLt(a: i64, b: u64) -> bool => [ return(a < b) ]
+        routeEq(a: i8, b: u128) -> bool => [ return(a == b) ]
+        guarded(a: i64, b: u64) where (a < b) : throw 7 => []
+        store(a: i64, b: u32) => []
+    }
+
+    m_sum: i64 {
+        in store(a, b) => a + b
+    }
+}

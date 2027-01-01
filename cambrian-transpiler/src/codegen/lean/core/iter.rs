@@ -3,7 +3,7 @@
 
 //! Lean P4c — `for` / `.fold` / iterator chains over `Vec` and `HashMap`.
 
-use crate::ast::{Expr, Pattern, Type};
+use crate::ast::{Expr, ExprKind, Pattern, Type};
 
 use super::super::expr::{gen_expr, map_type_of, pattern_to_lean, LeanExprCtx};
 use super::hashmap::{ident_is_hashmap, map_member_name, try_gen_map_method_call};
@@ -92,8 +92,8 @@ fn parse_collect_chain(expr: &Expr) -> (Expr, Vec<ChainStage<'_>>) {
     let mut stages = Vec::new();
     let mut cur = expr;
     loop {
-        match cur {
-            Expr::MethodCall(base, method, args) => match method.as_str() {
+        match &cur.kind {
+            ExprKind::MethodCall(base, method, args) => match method.as_str() {
                 "iter" if args.is_empty() => {
                     stages.push(ChainStage::Iter);
                     cur = base;
@@ -107,7 +107,7 @@ fn parse_collect_chain(expr: &Expr) -> (Expr, Vec<ChainStage<'_>>) {
                     cur = base;
                 }
                 "filter" if args.len() == 1 => {
-                    if let Expr::Closure(pats, body) = &args[0] {
+                    if let ExprKind::Closure(pats, body) = &args[0].kind {
                         if let Some(p) = pats.first() {
                             stages.push(ChainStage::Filter(p, body));
                         }
@@ -115,7 +115,7 @@ fn parse_collect_chain(expr: &Expr) -> (Expr, Vec<ChainStage<'_>>) {
                     cur = base;
                 }
                 "map" if args.len() == 1 => {
-                    if let Expr::Closure(pats, body) = &args[0] {
+                    if let ExprKind::Closure(pats, body) = &args[0].kind {
                         if let Some(p) = pats.first() {
                             stages.push(ChainStage::Map(p, body));
                         }
@@ -171,17 +171,17 @@ fn hashmap_iter_pairs(member: &str, ctx: &LeanExprCtx<'_>) -> String {
 
 /// Resolve an iterator expression to a `List` Lean term.
 pub fn resolve_iter_list(iter: &Expr, ctx: &LeanExprCtx<'_>) -> Option<String> {
-    if let Expr::Range(start, end) = iter {
+    if let ExprKind::Range(start, end) = &iter.kind {
         return Some(super::super::expr::gen_range_list(start, end, ctx));
     }
-    if let Expr::Ident(name) = iter {
+    if let ExprKind::Ident(name) = &iter.kind {
         if let Some(m) = ctx.entity.members.iter().find(|x| x.name == *name) {
             if matches!(&m.ty, Type::Generic(g, _) if g == "HashMap") {
                 return Some(hashmap_iter_pairs(name, ctx));
             }
         }
     }
-    if let Expr::MethodCall(base, method, args) = iter {
+    if let ExprKind::MethodCall(base, method, args) = &iter.kind {
         if method == "keys" && args.is_empty() {
             return try_gen_map_method_call(base, "keys", &[], ctx);
         }
@@ -191,7 +191,7 @@ pub fn resolve_iter_list(iter: &Expr, ctx: &LeanExprCtx<'_>) -> Option<String> {
 
 fn resolve_chain_source(source: &Expr, stages: &[ChainStage<'_>], ctx: &LeanExprCtx<'_>) -> String {
     let member = map_member_name(source).or_else(|| {
-        if let Expr::Ident(n) = source {
+        if let ExprKind::Ident(n) = &source.kind {
             Some(n.clone())
         } else {
             None
@@ -288,14 +288,14 @@ fn apply_chain_stages(list: String, stages: &[ChainStage<'_>], ctx: &LeanExprCtx
 }
 
 pub fn try_lower_iter_chain(expr: &Expr, ctx: &LeanExprCtx<'_>) -> Option<String> {
-    let (source, stages, term) = match expr {
-        Expr::MethodCall(base, method, args) if method == "collect" && args.is_empty() => {
+    let (source, stages, term) = match &expr.kind {
+        ExprKind::MethodCall(base, method, args) if method == "collect" && args.is_empty() => {
             let (src, st) = parse_collect_chain(base);
             (src, st, ChainTerminator::Collect)
         }
-        Expr::MethodCall(base, method, args) if method == "fold" && args.len() == 2 => {
+        ExprKind::MethodCall(base, method, args) if method == "fold" && args.len() == 2 => {
             let (src, st) = parse_collect_chain(base);
-            let Expr::Closure(params, body) = &args[1] else {
+            let ExprKind::Closure(params, body) = &args[1].kind else {
                 return None;
             };
             let acc_pat = params.first()?;
@@ -331,7 +331,7 @@ pub fn try_lower_iter_chain(expr: &Expr, ctx: &LeanExprCtx<'_>) -> Option<String
             let (acc, acc_proj) = closure_binder(acc_pat, 0);
             let (iter, iter_proj) = closure_binder(iter_pat, 1);
             // UPSTREAM B-19: range element binders are `Nat`.
-            let body_ctx = if matches!(source, Expr::Range(_, _)) {
+            let body_ctx = if matches!(source.kind, ExprKind::Range(_, _)) {
                 with_range_nat_binders(ctx, iter_pat)
             } else {
                 ctx.dup()
@@ -354,7 +354,7 @@ pub fn try_lower_iter_chain(expr: &Expr, ctx: &LeanExprCtx<'_>) -> Option<String
 pub fn gen_for_expr(pat: &Pattern, iter: &Expr, body: &Expr, ctx: &LeanExprCtx<'_>) -> String {
     let list = resolve_iter_list(iter, ctx).unwrap_or_else(|| gen_expr(iter, ctx));
     let (binder, proj) = closure_binder(pat, 0);
-    let body_ctx = if matches!(iter, Expr::Range(_, _)) {
+    let body_ctx = if matches!(&iter.kind, ExprKind::Range(_, _)) {
         with_range_nat_binders(ctx, pat)
     } else {
         ctx.dup()
@@ -362,7 +362,7 @@ pub fn gen_for_expr(pat: &Pattern, iter: &Expr, body: &Expr, ctx: &LeanExprCtx<'
     let mut body_term = gen_expr(body, &body_ctx);
     // A body built only from the `Nat` range binder and literals is `Nat`;
     // the element type is the range bounds' width.
-    if let Expr::Range(lo, hi) = iter {
+    if let ExprKind::Range(lo, hi) = &iter.kind {
         let bound_w = super::super::expr::bitvec_width(hi, ctx)
             .or_else(|| super::super::expr::bitvec_width(lo, ctx));
         if let Some(w) = bound_w {
@@ -379,13 +379,13 @@ pub fn gen_for_expr(pat: &Pattern, iter: &Expr, body: &Expr, ctx: &LeanExprCtx<'
 
 fn is_nat_valued(expr: &Expr, ctx: &LeanExprCtx<'_>) -> bool {
     fn walk(e: &Expr, ctx: &LeanExprCtx<'_>, seen_binder: &mut bool) -> bool {
-        match e {
-            Expr::Ident(n) if ctx.nat_idents.contains(n) => {
+        match &e.kind {
+            ExprKind::Ident(n) if ctx.nat_idents.contains(n) => {
                 *seen_binder = true;
                 true
             }
-            Expr::IntLiteral(_) => true,
-            Expr::BinOp(l, op, r) => {
+            ExprKind::IntLiteral(_) => true,
+            ExprKind::BinOp(l, op, r) => {
                 matches!(
                     op,
                     crate::ast::BinOp::Add
@@ -413,7 +413,7 @@ pub fn try_gen_fold_method(
     closure: &Expr,
     ctx: &LeanExprCtx<'_>,
 ) -> Option<String> {
-    let Expr::Closure(params, body) = closure else {
+    let ExprKind::Closure(params, body) = &closure.kind else {
         return None;
     };
     let acc_pat = params.first()?;
@@ -423,7 +423,7 @@ pub fn try_gen_fold_method(
         .get(1)
         .map(|p| closure_binder(p, 1))
         .unwrap_or_else(|| ("__e".to_string(), String::new()));
-    let body_ctx = if matches!(base, Expr::Range(_, _)) {
+    let body_ctx = if matches!(&base.kind, ExprKind::Range(_, _)) {
         // Range elements are `Nat` (`List.range`). Mark Cam's second
         // param so body idents coerce via ofNat — and use that name as
         // the foldl binder so it cannot shadow an outer `x`.
@@ -455,7 +455,7 @@ pub fn try_gen_fold_method_fail(
     closure: &Expr,
     ctx: &LeanExprCtx<'_>,
 ) -> Option<String> {
-    let Expr::Closure(params, body) = closure else {
+    let ExprKind::Closure(params, body) = &closure.kind else {
         return None;
     };
     if !super::super::expr::expr_has_narrow_cast(body)
@@ -471,7 +471,7 @@ pub fn try_gen_fold_method_fail(
         .get(1)
         .map(|p| closure_binder(p, 1))
         .unwrap_or_else(|| ("__e".to_string(), String::new()));
-    let body_ctx = if matches!(base, Expr::Range(_, _)) {
+    let body_ctx = if matches!(&base.kind, ExprKind::Range(_, _)) {
         let mut c = ctx.dup();
         if let Some(iter_pat) = params.get(1) {
             c = with_range_nat_binders(&c, iter_pat);

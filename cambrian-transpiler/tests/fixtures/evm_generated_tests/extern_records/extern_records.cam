@@ -1,0 +1,46 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// An extern interface route that returns or takes a record declares the
+// record's Solidity struct (it printed `uint256`).
+record Observation { approved: bool, owner: address }
+
+extern entity Source {
+    view route observation() -> Observation;
+    view route ownerIn(o: Observation) -> address;
+}
+
+entity Feed {
+    identity tag: u64
+    routes {
+        #[factory_only] constructor() => []
+        view observation() -> Observation => [ return(Observation { approved: true, owner: 0x0000000000000000000000000000000000000a11 }) ]
+        view ownerIn(o: Observation) -> address => [ return(o.owner) ]
+    }
+}
+
+entity Reader {
+    identity source: Address<Source>
+    routes {
+        #[factory_only] constructor() => []
+        readObservation(expected: address) where true : throw 1 => [
+            read: [ var observation = observation() ~> source; ]
+            apply where observation.approved && observation.owner == expected : throw 2: []
+        ]
+    }
+    m_owner: address { in readObservation(expected) => apply: observation.owner }
+}
+
+test "a record crosses the interface" for Reader {
+    deploy f = Feed() with { tag: 1 }
+    deploy r = Reader() with { source: f as Address<Source> }
+    call r.readObservation(0x0000000000000000000000000000000000000a11)
+    expect r.m_owner == 0x0000000000000000000000000000000000000a11
+}
+
+test "a wrong owner is refused" for Reader {
+    deploy f = Feed() with { tag: 2 }
+    deploy r = Reader() with { source: f as Address<Source> }
+    call r.readObservation(0x0000000000000000000000000000000000000b22)
+    expect throw 2
+}

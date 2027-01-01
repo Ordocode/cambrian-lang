@@ -9,6 +9,7 @@
 
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use cambrian_transpiler::validate::{check_lean_target_compat, Diagnostic, Severity};
 use cambrian_transpiler::ProgramParser;
@@ -115,7 +116,7 @@ fn cells() -> Vec<StmtCell> {
             hypothesis: "LEAN-ST-H1",
             matrix_mirror: "—",
             program: for_bare_program(),
-            expect: Expect::Faithful(&["elided: effect-free for-loop"]),
+            expect: Expect::Faithful(&["for x in items do"]),
         },
         StmtCell {
             id: "T-LEAN-ST-002",
@@ -131,7 +132,7 @@ fn cells() -> Vec<StmtCell> {
             hypothesis: "LEAN-ST-H1",
             matrix_mirror: "—",
             program: for_phased_program(),
-            expect: Expect::Faithful(&["elided: effect-free for-loop"]),
+            expect: Expect::Faithful(&["for x in items do"]),
         },
         StmtCell {
             id: "T-LEAN-ST-010",
@@ -175,7 +176,7 @@ fn cells() -> Vec<StmtCell> {
                 "",
                 "fThrowFor(items: Vec<u64>) => [ for x in items => [ if x > 0 => [ throw 7 ] ] ]",
             ),
-            expect: Expect::Faithful(&[".foldlM", "Cambrian.ThrowCode.ofNat 7"]),
+            expect: Expect::Faithful(&["for x in items do", "Cambrian.ThrowCode.ofNat 7"]),
         },
         StmtCell {
             id: "T-LEAN-ST-015",
@@ -185,7 +186,7 @@ fn cells() -> Vec<StmtCell> {
                 "    error TooSmall(x: u64);\n",
                 "fThrowCustom(n: u64) => [ if n > 0 => [ throw TooSmall(n) ] ]",
             ),
-            expect: Expect::Faithful(&["-- TooSmall"]),
+            expect: Expect::Faithful(&["Cambrian.ThrowCode.custom \"TooSmall\""]),
         },
         StmtCell {
             id: "T-LEAN-ST-016",
@@ -225,7 +226,7 @@ fn cells() -> Vec<StmtCell> {
                 "",
                 "fRetIf(n: u64) -> u64 => [ if n > 0 => [ return(n) ] else [ return(0) ] ]",
             ),
-            expect: Expect::Faithful(&["if (n > ((0 : BitVec 64))) then (n) else ((0 : BitVec 64))"]),
+            expect: Expect::Faithful(&["if (n > (0 : BitVec 64)) then", "return (w, n)", "return (w, (0 : BitVec 64))"]),
         },
         StmtCell {
             id: "T-STD-LEAN-STMT-001a",
@@ -235,7 +236,10 @@ fn cells() -> Vec<StmtCell> {
                 "",
                 "clampIf() -> u64 => [ if m_count < 200 => [ let capped = std::math::clamp(m_count, 0, 100); return(capped) ] else [ return(0) ] ]",
             ),
-            expect: Expect::Faithful(&["s.m_count < ((200 : BitVec 64))"]),
+            expect: Expect::Faithful(&[
+                "s₀.m_count < (200 : BitVec 64)",
+                "Cambrian.clamp (Cambrian.castWidth 256 s₀.m_count) (0 : Cambrian.U256) (100 : Cambrian.U256)",
+            ]),
         },
         StmtCell {
             id: "T-STD-LEAN-STMT-001b",
@@ -245,7 +249,7 @@ fn cells() -> Vec<StmtCell> {
                 "",
                 "clampFor(items: Vec<u64>) -> u64 => [ for i in items => [ let capped = std::math::clamp(i, 0, 50); if capped < 51 => [ ] ] return(0) ]",
             ),
-            expect: Expect::Faithful(&["elided: effect-free for-loop"]),
+            expect: Expect::Faithful(&["for i in items do", "Cambrian.clamp (Cambrian.castWidth 256 i)"]),
         },
     ]
 }
@@ -260,11 +264,14 @@ fn transpiler_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_cambrian-transpiler"))
 }
 
+/// Fresh per call: several tests transpile the same cell in parallel.
 fn tempdir(stem: &str) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
     let dir = std::env::temp_dir().join(format!(
-        "cambrian-audit-lean-stmt-{}-{}",
+        "cambrian-audit-lean-stmt-{}-{}-{}",
         stem,
-        std::process::id()
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create temp dir");
@@ -276,12 +283,19 @@ fn transpile(cell: &StmtCell) -> (PathBuf, String) {
     let cam = dir.join("input.cam");
     std::fs::write(&cam, &cell.program).expect("write cam");
     let out = dir.join("out");
+    // The oracles pin the BitVec lowering; single-file mode is `nat`.
+    let yaml = dir.join("project.yaml");
+    std::fs::write(
+        &yaml,
+        format!(
+            "name: cell\nsources: [input.cam]\noutput_dir: {}\ntarget: lean\nlean:\n  numerics: overflow-wrap\n",
+            out.display()
+        ),
+    )
+    .expect("write project.yaml");
     let result = Command::new(transpiler_bin())
-        .arg(&cam)
-        .arg("-o")
-        .arg(&out)
-        .arg("--target")
-        .arg("lean")
+        .arg("--project")
+        .arg(&yaml)
         .output()
         .expect("invoke transpiler");
     assert!(

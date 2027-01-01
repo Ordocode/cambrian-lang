@@ -1,0 +1,88 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Land audit B (fbdb0b1d): an `expect emit` matches only the events of the
+// call it precedes; several in a row are an ordered subsequence of them, and
+// a reverted call has none (Foundry's `expectEmit`). Some tests here are
+// false on purpose; ProofsEmits.lean says which.
+event Mark(value: U256);
+entity Signal {
+    routes {
+        #[factory_only] constructor() => []
+        put(v: U256) => [ emit Mark(v); ]
+        quiet() => []
+        twice() => [ emit Mark(7); emit Mark(8); ]
+        stop(v: U256) where v > 0 : throw 71 => [ emit Mark(v); ]
+        stamp(v: U256) => [ emit Mark(3); ]
+        view read() -> U256 => [ return(m_value) ]
+    }
+    m_value: U256 {
+        in put(v) => v
+        in stamp(v) => v
+    }
+}
+
+test "fresh" for Signal {
+    call constructor()
+    expect emit Mark(7)
+    call put(7)
+}
+test "old" for Signal {
+    call constructor()
+    call put(7)
+    expect emit Mark(7)
+    call quiet()
+}
+test "first" for Signal {
+    call constructor()
+    expect emit Mark(7)
+    call twice()
+}
+test "both in order" for Signal {
+    call constructor()
+    expect emit Mark(7)
+    expect emit Mark(8)
+    call twice()
+}
+test "both reversed" for Signal {
+    call constructor()
+    expect emit Mark(8)
+    expect emit Mark(7)
+    call twice()
+}
+test "emit before revert" for Signal {
+    call constructor()
+    expect emit Mark(0)
+    call stop(0)
+    expect throw 71
+}
+
+// The arguments of an `expect emit` are evaluated where it is written, before
+// the call, as Foundry evaluates the `emit` after `vm.expectEmit`: m_value is
+// 3 there, the call emits Mark(7).
+test "member read before the call" for Signal {
+    call constructor()
+    call put(3)
+    expect emit Mark(m_value)
+    call put(7)
+}
+test "view read before the call" for Signal {
+    call constructor()
+    call put(3)
+    expect emit Mark(read())
+    call put(7)
+}
+test "let read before the call" for Signal {
+    call constructor()
+    call put(3)
+    let v = m_value
+    expect emit Mark(v)
+    call put(7)
+}
+// The call writes 7 and emits Mark(3): the pre-call read matches.
+test "pre-call read matches" for Signal {
+    call constructor()
+    call put(3)
+    expect emit Mark(m_value)
+    call stamp(7)
+}

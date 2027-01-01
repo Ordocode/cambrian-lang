@@ -3,7 +3,7 @@
 
 // T-X-003: deploy with non-identity constructor args must initialize
 // callee members. EVM: factory calls `initialize(initial)`. Lean: must
-// project init args into `withVault` state, not only identity + default.
+// run `Vault.Routes.constructor` with the init args, not only identity + default.
 
 entity Vault {
     identity m_id: u64

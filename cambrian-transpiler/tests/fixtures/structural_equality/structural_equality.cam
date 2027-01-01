@@ -1,0 +1,207 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Structural `==` / `!=` on values Solidity cannot compare directly:
+// records, payload enums, an entity-local record, options, strings and
+// arrays, in routes and in pure functions.
+
+enum K { A, B(U256), C(bool, U256) }
+record P { a: U256, b: bool }
+record Q { p: P, s: String, k: K, o: Option<P>, v: Vec<P> }
+
+pure fn peq(x: P, y: P) -> bool {
+    x == y
+}
+
+pure fn veq(x: Vec<U256>, y: Vec<U256>) -> bool {
+    x == y
+}
+
+entity Probe {
+    record L { n: U256, q: P }
+    routes {
+        #[factory_only]
+        constructor() => []
+        view eq(a: U256, b: bool, c: U256, d: bool) -> bool => [ return(P { a: a, b: b } == P { a: c, b: d }) ]
+        view ne(a: U256, c: U256) -> bool => [ return(P { a: a, b: true } != P { a: c, b: true }) ]
+        view ekb(x: U256, y: U256) -> bool => [ return(K::B(x) == K::B(y)) ]
+        view ekc(x: U256, y: U256) -> bool => [ return(K::C(true, x) == K::C(true, y)) ]
+        view ekbc(x: U256) -> bool => [ return(K::B(x) == K::C(true, x)) ]
+        view ekcn(x: U256) -> bool => [ return(K::C(true, x) != K::C(false, x)) ]
+        view ka() -> bool => [ return(K::A == K::A) ]
+        view kab() -> bool => [ return(K::A == K::B(0)) ]
+        view el(x: U256, y: U256) -> bool => [ return(L { n: 1, q: P { a: x, b: false } } == L { n: 1, q: P { a: y, b: false } }) ]
+        view os(x: U256, y: U256) -> bool => [ return(some(x) == some(y)) ]
+        view on(x: U256) -> bool => [ let o = some(x); return(o == none) ]
+        view st(x: String, y: String) -> bool => [ return(x == y) ]
+        view sne(x: String) -> bool => [ return(x != "abc") ]
+        view vf(x: U256, y: U256) -> bool => [ return(peq(P { a: x, b: true }, P { a: y, b: true })) ]
+        view qq(s: String, t: String, n: U256) -> bool => [
+            let q1 = Q { p: P { a: 1, b: true }, s: s, k: K::B(2), o: some(P { a: 3, b: false }), v: m_v };
+            let q2 = Q { p: P { a: 1, b: true }, s: t, k: K::B(2), o: some(P { a: n, b: false }), v: m_v };
+            return(q1 == q2)
+        ]
+        view vv(a: U256, b: U256) -> bool => [ return(veq(array(a, a), array(a, b))) ]
+        view vl(a: U256) -> bool => [ return(veq(array(a), array(a, a))) ]
+        view mem(x: U256) -> bool => [ return(m_p == P { a: x, b: false }) ]
+    }
+    m_v: Vec<P> { in constructor() => array() }
+    m_p: P { in constructor() => P { a: 7, b: false } }
+}
+
+test "eq(1,true,1,true) is true" for Probe {
+    call eq(1, true, 1, true)
+    expect return true
+}
+
+test "eq(1,true,1,false) is false" for Probe {
+    call eq(1, true, 1, false)
+    expect return false
+}
+
+test "eq(1,true,2,true) is false" for Probe {
+    call eq(1, true, 2, true)
+    expect return false
+}
+
+test "ne(1,2) is true" for Probe {
+    call ne(1, 2)
+    expect return true
+}
+
+test "ne(3,3) is false" for Probe {
+    call ne(3, 3)
+    expect return false
+}
+
+test "ekbc(1) is false" for Probe {
+    call ekbc(1)
+    expect return false
+}
+
+test "ekb(5,5) is true" for Probe {
+    call ekb(5, 5)
+    expect return true
+}
+
+test "ekb(5,6) is false" for Probe {
+    call ekb(5, 6)
+    expect return false
+}
+
+test "ekc(5,5) is true" for Probe {
+    call ekc(5, 5)
+    expect return true
+}
+
+test "ekcn(5) is true" for Probe {
+    call ekcn(5)
+    expect return true
+}
+
+test "ka() is true" for Probe {
+    call ka()
+    expect return true
+}
+
+test "kab() is false" for Probe {
+    call kab()
+    expect return false
+}
+
+test "el(1,1) is true" for Probe {
+    call el(1, 1)
+    expect return true
+}
+
+test "el(1,2) is false" for Probe {
+    call el(1, 2)
+    expect return false
+}
+
+test "os(1,1) is true" for Probe {
+    call os(1, 1)
+    expect return true
+}
+
+test "os(1,2) is false" for Probe {
+    call os(1, 2)
+    expect return false
+}
+
+test "on(1) is false" for Probe {
+    call on(1)
+    expect return false
+}
+
+test "st(x,x) is true" for Probe {
+    call st("x", "x")
+    expect return true
+}
+
+test "st(x,y) is false" for Probe {
+    call st("x", "y")
+    expect return false
+}
+
+test "sne(abc) is false" for Probe {
+    call sne("abc")
+    expect return false
+}
+
+test "sne(abd) is true" for Probe {
+    call sne("abd")
+    expect return true
+}
+
+test "vf(4,4) is true" for Probe {
+    call vf(4, 4)
+    expect return true
+}
+
+test "vf(4,5) is false" for Probe {
+    call vf(4, 5)
+    expect return false
+}
+
+test "mem(7) is true" for Probe {
+    call constructor()
+    call mem(7)
+    expect return true
+}
+
+test "mem(8) is false" for Probe {
+    call constructor()
+    call mem(8)
+    expect return false
+}
+
+test "qq(a,a,3) is true" for Probe {
+    call qq("a", "a", 3)
+    expect return true
+}
+
+test "qq(a,b,3) is false" for Probe {
+    call qq("a", "b", 3)
+    expect return false
+}
+
+test "qq(a,a,4) is false" for Probe {
+    call qq("a", "a", 4)
+    expect return false
+}
+
+test "vv(2,2) is true" for Probe {
+    call vv(2, 2)
+    expect return true
+}
+
+test "vv(2,3) is false" for Probe {
+    call vv(2, 3)
+    expect return false
+}
+
+test "vl(2) is false" for Probe {
+    call vl(2)
+    expect return false
+}

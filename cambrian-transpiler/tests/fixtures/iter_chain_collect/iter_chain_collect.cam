@@ -1,0 +1,56 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Library pure fns: E07 refuses `collect` chains in program-level ones.
+library Seq {
+    pure fn evens(n: U256) -> Vec<U256> {
+        (0..n).filter(|i| *i % 2 == 0).collect()
+    }
+
+    pure fn doubled(xs: Vec<U256>) -> Vec<U256> {
+        xs.filter(|x| *x > 0).map(|x| *x * 2).collect()
+    }
+
+    pure fn first(xs: Vec<U256>, n: U256) -> Vec<U256> {
+        xs.take(n).collect()
+    }
+
+    // `enumerate` numbers the elements that reach it, after the filter.
+    pure fn kept_positions(xs: Vec<U256>) -> Vec<U256> {
+        xs.filter(|x| *x > 0).enumerate().map(|(i, _)| i as U256).collect()
+    }
+
+    pure fn sum(xs: Vec<U256>) -> U256 {
+        xs.fold(0, |a, x| a + x)
+    }
+}
+
+entity Chains {
+    routes {
+        #[factory_only] constructor() => []
+        view evensSum(n: U256) -> U256 => [ return(Seq::sum(Seq::evens(n))) ]
+        view doubledSum(n: U256) -> U256 => [ return(Seq::sum(Seq::doubled(Seq::evens(n)))) ]
+        view firstSum(n: U256, k: U256) -> U256 => [ return(Seq::sum(Seq::first(Seq::evens(n), k))) ]
+        view positionsSum(n: U256) -> U256 => [ return(Seq::sum(Seq::kept_positions(Seq::evens(n)))) ]
+    }
+}
+
+test "a filtered range collects the kept elements" for Chains {
+    call evensSum(7)
+    expect return == 12
+}
+
+test "filter then map collects the mapped elements" for Chains {
+    call doubledSum(7)
+    expect return == 24
+}
+
+test "take stops the collect" for Chains {
+    call firstSum(7, 3)
+    expect return == 6
+}
+
+test "enumerate after a filter counts kept elements" for Chains {
+    call positionsSum(7)
+    expect return == 3
+}

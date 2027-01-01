@@ -1,7 +1,7 @@
 // Copyright (C) 2025-2026 The Cambrian Authors
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! EVM/Solidity adapter — entities, routes, factory, emitter.
+//! EVM/Solidity adapter — entities, routes, factory.
 //!
 //! ## CEI ordering (adapter policy)
 //!
@@ -14,13 +14,14 @@
 //! Phased routes repeat (checks → updates → actions) per phase.
 
 pub mod analysis;
-pub mod emitter;
 pub mod entity;
 pub mod expr;
 pub mod factory;
+pub mod foreign_const;
 pub mod interface;
 pub mod route;
-pub mod transform;
+pub mod typed_addr;
+pub mod upgrade;
 
 use crate::ast::{Program, Type};
 use std::cell::RefCell;
@@ -31,13 +32,14 @@ use crate::codegen::solidity::core::option::{
     gen_option_structs_for_named, gen_option_structs_primitive,
 };
 use crate::codegen::solidity::core::state::is_payload_enum;
-use crate::codegen::solidity::core::types::{gen_checked_downcast_helpers, sol_type, sol_type_entity};
+use crate::codegen::solidity::core::types::{
+    gen_checked_downcast_helpers, sol_abi_param_names, sol_field_ident, sol_type_entity,
+};
 
-pub use emitter::EvmActionEmitter;
 
 use crate::codegen::solidity::core::library::gen_program_libraries;
 use crate::codegen::solidity::core::pure::{gen_program_pure_fns, gen_stdlib_helpers};
-use emitter::collect_typed_addr_refs_from_action;
+use typed_addr::collect_typed_addr_refs_from_action;
 use entity::{gen_entity_contract, gen_payload_enum_struct};
 use factory::{gen_factory_contract, gen_factory_interface};
 use interface::{gen_extern_interface_decl, gen_interface_decl};
@@ -51,9 +53,30 @@ pub fn gen_evm_solidity_opts(
     deterministic: bool,
     allow_constructor_payable: bool,
 ) -> String {
+    gen_evm_solidity_project(program, deterministic, allow_constructor_payable, &Default::default())
+}
+
+/// The project's Solidity, with its upgradeable entities behind proxies.
+pub fn gen_evm_solidity_project(
+    program: &Program,
+    deterministic: bool,
+    allow_constructor_payable: bool,
+    upgrades: &crate::project::UpgradePlan,
+) -> String {
+    // Only the legacy route printer had a non-deterministic constructor and
+    // body path (P11b-6d); F6 already refuses `deterministic_addresses: false`.
+    assert!(
+        deterministic,
+        "EVM emission is deterministic only (CREATE2 factory, F6)"
+    );
     let expanded = crate::codegen::solidity::core::alias::expand_type_aliases(program);
     let program: &Program = &expanded;
-    let ctx = EvmCtx::build(program, deterministic, allow_constructor_payable);
+    let _names = crate::codegen::solidity::core::types::FileScopeNames::install(program);
+    let mut ctx = EvmCtx::build(program, deterministic, allow_constructor_payable);
+    ctx.upgrades = upgrades.clone();
+    let typed = crate::ir::checked::check_program(program, crate::target::Domain::Evm);
+    let specs = crate::ir::checked::check_specs(program, crate::target::Domain::Evm);
+    ctx.checked_options = crate::codegen::solidity::core::option::CheckedOptions::collect(&typed, &specs);
     let scratch = RefCell::new(EmitScratch::new());
     let mut out = String::new();
     // Generated Solidity is the user's. UNLICENSED = no extra license from
@@ -92,12 +115,23 @@ pub fn gen_evm_solidity_opts(
             }
         };
 
+    // `x as Address<I>` (C37) calls through `I`'s interface.
+    let mut cast_targets = Vec::new();
+    crate::ast::map_program_exprs(&mut program.clone(), |e| {
+        if let crate::ast::ExprKind::Cast(_, Type::TypedAddress(en)) = &e.kind {
+            cast_targets.push(en.clone());
+        }
+    });
+    for en in &cast_targets {
+        push_iface(en, &defined_entity_names, &mut ext_interfaces, &mut int_interfaces);
+    }
+
     for entity in &program.entities {
         for route in &entity.routes {
             for param in &route.params {
-                if let Type::TypedAddress(en) = &param.ty {
+                for en in typed_addresses_in(&param.ty) {
                     push_iface(
-                        en,
+                        &en,
                         &defined_entity_names,
                         &mut ext_interfaces,
                         &mut int_interfaces,
@@ -117,9 +151,9 @@ pub fn gen_evm_solidity_opts(
             }
         }
         for member in &entity.members {
-            if let Type::TypedAddress(en) = &member.ty {
+            for en in typed_addresses_in(&member.ty) {
                 push_iface(
-                    en,
+                    &en,
                     &defined_entity_names,
                     &mut ext_interfaces,
                     &mut int_interfaces,
@@ -131,6 +165,7 @@ pub fn gen_evm_solidity_opts(
     if deterministic {
         out.push_str(&gen_factory_interface(program, &ctx, &scratch));
         out.push('\n');
+        out.push_str(&upgrade::gen_header(&ctx));
     }
 
     for iface_name in &ext_interfaces {
@@ -142,7 +177,7 @@ pub fn gen_evm_solidity_opts(
             if ext.solidity_import.is_some() {
                 continue;
             }
-            out.push_str(&gen_extern_interface_decl(ext));
+            out.push_str(&gen_extern_interface_decl(ext, &ctx));
             out.push('\n');
         } else {
             debug_assert!(
@@ -176,7 +211,7 @@ pub fn gen_evm_solidity_opts(
                     out.push_str(&format!(
                         "    {} {};\n",
                         sol_type_entity(&program_scope, &field.ty, false, &ctx),
-                        field.name
+                        sol_field_ident(&field.name)
                     ));
                 }
                 out.push_str("}\n\n");
@@ -184,7 +219,7 @@ pub fn gen_evm_solidity_opts(
             }
             crate::analysis::TypeItem::Enum(e) => {
                 if is_payload_enum(e) {
-                    out.push_str(&gen_payload_enum_struct(e, ""));
+                    out.push_str(&gen_payload_enum_struct(e, &program_scope, &ctx, ""));
                     out.push('\n');
                 } else {
                     let variants: Vec<&str> = e.variants.iter().map(|v| v.name.as_str()).collect();
@@ -200,15 +235,17 @@ pub fn gen_evm_solidity_opts(
     }
 
     for ev in &program.events {
+        let names = sol_abi_param_names(ev.params.iter().map(|p| p.name.as_str()));
         let params: Vec<String> = ev
             .params
             .iter()
-            .map(|p| {
-                let ty = sol_type(&p.ty, true);
+            .zip(names)
+            .map(|(p, name)| {
+                let ty = sol_type_entity(&program_scope, &p.ty, false, &ctx);
                 if p.indexed {
-                    format!("{} indexed {}", ty, p.name)
+                    format!("{ty} indexed {name}")
                 } else {
-                    format!("{} {}", ty, p.name)
+                    format!("{ty} {name}")
                 }
             })
             .collect();
@@ -219,12 +256,14 @@ pub fn gen_evm_solidity_opts(
     }
 
     for er in &program.errors {
+        let names = sol_abi_param_names(er.params.iter().map(|p| p.name.as_str()));
         let params: Vec<String> = er
             .params
             .iter()
-            .map(|p| {
-                let ty = sol_type(&p.ty, true);
-                format!("{} {}", ty, p.name)
+            .zip(names)
+            .map(|(p, name)| {
+                let ty = sol_type_entity(&program_scope, &p.ty, false, &ctx);
+                format!("{ty} {name}")
             })
             .collect();
         out.push_str(&format!("error {}({});\n", er.name, params.join(", ")));
@@ -234,17 +273,32 @@ pub fn gen_evm_solidity_opts(
     }
 
     out.push_str(&gen_stdlib_helpers(program));
-    out.push_str(gen_checked_downcast_helpers());
-    if entity::pure_code_uses_wrapping_ops(program) {
-        out.push_str(&entity::gen_wrapping_op_helpers(true));
-    }
-    out.push_str(&gen_program_libraries(program, &ctx, &scratch));
-    out.push_str(&gen_program_pure_fns(program, &ctx, &scratch));
-
+    out.push_str(&gen_checked_downcast_helpers());
+    let mut body = String::new();
+    let foreign_const_refs = foreign_const::collect_program_foreign_const_refs(program, &ctx);
+    foreign_const::emit_foreign_const_libraries(
+        program,
+        &typed,
+        &foreign_const_refs,
+        &ctx,
+        &scratch,
+        &mut body,
+    );
+    body.push_str(&gen_program_libraries(program, &typed, &ctx, &scratch));
+    body.push_str(&gen_program_pure_fns(program, &typed, &ctx, &scratch));
     for entity in &program.entities {
-        out.push_str(&gen_entity_contract(entity, program, &ctx, &scratch));
-        out.push('\n');
+        body.push_str(&gen_entity_contract(entity, program, &typed, &ctx, &scratch));
+        body.push('\n');
+        if ctx.upgrade_policy(&entity.name).is_some() {
+            body.push_str(&upgrade::gen_proxy(entity, &ctx));
+        }
     }
+    out.push_str(&crate::codegen::solidity::core::equality::gen_eq_helpers(
+        program, None, &ctx, &scratch,
+    ));
+    let wrapping = scratch.borrow_mut().take_wrapping_helpers();
+    out.push_str(&crate::codegen::solidity::core::wrapping::gen_wrapping_helpers(&wrapping));
+    out.push_str(&body);
 
     if deterministic {
         out.push_str(&gen_factory_contract(program, &ctx, &scratch));
@@ -252,4 +306,19 @@ pub fn gen_evm_solidity_opts(
     }
 
     out
+}
+
+/// The entities of every `Address<E>` in `ty`, nested in `Vec`, `HashMap`,
+/// `Option` or a tuple too: a send to an element calls through `E`'s
+/// interface.
+fn typed_addresses_in(ty: &Type) -> Vec<String> {
+    match ty {
+        Type::TypedAddress(e) => vec![e.clone()],
+        Type::Generic(n, ps) if n == "Address" => match ps.as_slice() {
+            [Type::Simple(e)] => vec![e.clone()],
+            _ => Vec::new(),
+        },
+        Type::Generic(_, ps) | Type::Tuple(ps) => ps.iter().flat_map(typed_addresses_in).collect(),
+        _ => Vec::new(),
+    }
 }

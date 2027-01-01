@@ -1,0 +1,18 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Labelled lawful companion: the unchanged H17 original returns a U256
+// binding as bytes32 without a conversion and remains an E30 negative.
+// Keep the exact same bits, using the existing explicit word conversion.
+entity HexProbe {
+    routes {
+        #[factory_only]
+        constructor() => []
+        probe() -> bytes32 => [
+            let h = 0xA11CE00000000000000000000000000000000000;
+            return(h as bytes32)
+        ]
+    }
+
+    m_x: U256 {}
+}

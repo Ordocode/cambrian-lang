@@ -1,0 +1,20 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Ported from cambrian-hardening `foundry_effect_values/repeated-expectation.cam`.
+entity Sender {
+ routes {
+  #[factory_only] constructor()=>[]
+  noop()=>[]
+  send(to:address)=>[~>to]
+  two(first:address,second:address)=>[~>first ~>second]
+ }
+}
+test "repeated-expectation" for Sender {
+
+ let first:address=0x00000000000000000000000000000000000000a1
+ let second:address=0x00000000000000000000000000000000000000a2
+ call send(first)
+ expect effects [~>first]
+ expect effects [~>first]
+}

@@ -1,0 +1,28 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// An invariant check over a whole map runs in the entity's harness subclass;
+// an entity with a payable `receive` converts to it from `address payable`.
+entity Vault {
+    routes {
+        #[factory_only] constructor() => []
+        accept receive() => []
+        put(k: u64, v: u64) => []
+    }
+    m_items: HashMap<u64, u64> {
+        in constructor() => {}
+        in put(k, v) => m_items.update(k, v)
+    }
+    m_total: u64 {
+        in put(k, v) => m_total + v
+    }
+}
+
+pure fn sum(m: HashMap<u64, u64>) -> u64 {
+    m.values().fold(0 as u64, |acc, x| acc + x)
+}
+
+invariant "total covers items" for Vault {
+    action put(k: u64, v: u64) { bound k in 0..4 bound v in 0..100 }
+    check sum(m_items) <= m_total
+}

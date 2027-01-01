@@ -6,6 +6,7 @@
 #[path = "harness/mod.rs"]
 mod harness;
 
+use harness::tools::has_forge;
 use std::path::{Path, PathBuf};
 
 use harness::factory_oracle::{assert_factory_setup, assert_no_sut_legacy_new, extract_setup_sol};
@@ -46,14 +47,6 @@ fn unique_out(tag: &str) -> PathBuf {
     ))
 }
 
-fn has_forge() -> bool {
-    Command::new("forge")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
-
 fn transpile_evm() -> std::collections::HashMap<String, String> {
     let yaml = fixture_dir().join("project.yaml");
     let project = Project::load(&yaml).expect("load factory_deploy_mint project");
@@ -78,16 +71,8 @@ fn ensure_forge_std(out_dir: &Path) {
     if out_dir.join("lib/forge-std").is_dir() {
         return;
     }
-    let _ = Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(out_dir)
-        .status();
-    let status = Command::new("forge")
-        .args(["install", "foundry-rs/forge-std", "--no-git"])
-        .current_dir(out_dir)
-        .status()
-        .expect("forge install");
-    assert!(status.success(), "forge install forge-std failed");
+    cambrian_transpiler::codegen::evm_test_codegen::install_forge_std(out_dir)
+        .unwrap_or_else(|e| panic!("{e}"));
 }
 
 fn run_forge_probe(match_test: &str) -> (bool, String) {
@@ -180,9 +165,9 @@ fn bug_u4_emit_initialize_path_not_ctor_args_in_new() {
         "deploy must expose init-route param:\n{combined}"
     );
     assert!(
-        combined.contains("new MintProbe{salt: bytes32(0), value:")
-            && combined.contains("(address(this))"),
-        "CREATE2 new must pass only factory_ (+ identity), not holder:\n{combined}"
+        combined.contains("create2(callvalue(),")
+            && combined.contains("_loadCreationCode(keccak256(\"MintProbe\")), abi.encode(address(this))"),
+        "root CREATE2 must encode only factory_ (+ identity), not holder:\n{combined}"
     );
     assert!(
         combined.contains("_instance.initialize(holder)"),

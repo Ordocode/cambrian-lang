@@ -1,0 +1,22 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Multi-entity invariant (RehearsalToken-owned): fixed total supply on the token
+// and an immutable registry pointer are independent surfaces. Only token routes
+// mutate balances/allowances; the registry has no mutating routes in the pool.
+invariant "INV-RHT-M01 token supply and registry pointer stable"
+    for { tok: RehearsalToken, reg: RhtRegistry } {
+    init tok { m_total_supply: INITIAL_SUPPLY }
+
+    senders {
+        0x0000000000000000000000000000000000000000000000000000000000000a01,
+        0x0000000000000000000000000000000000000000000000000000000000000a02
+    }
+
+    action tok.transfer(to: address, amount: U256) { }
+    action tok.approve(spender: address, amount: U256) { }
+    action tok.transferFrom(from_addr: address, to: address, amount: U256) { }
+
+    check tok.m_total_supply == INITIAL_SUPPLY
+    check reg.m_token != 0x0000000000000000000000000000000000000000
+}

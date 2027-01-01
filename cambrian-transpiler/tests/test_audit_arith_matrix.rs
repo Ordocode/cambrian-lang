@@ -10,6 +10,9 @@
 //!
 //!   cargo test -p cambrian-transpiler --test test_audit_arith_matrix -- --nocapture
 
+#[path = "harness/tools.rs"]
+mod tools;
+use tools::{has_forge, has_lake};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -50,22 +53,6 @@ fn unique_out_dir(tag: &str) -> PathBuf {
         std::process::id(),
         n
     ))
-}
-
-fn has_forge() -> bool {
-    Command::new("forge")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
-
-fn has_lake() -> bool {
-    Command::new("lake")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
 }
 
 fn lean_build_enabled() -> bool {
@@ -232,7 +219,7 @@ import Cambrian.Generated.NatSubUnderflowRoutes
   let inst : NatSubUnderflow.Identity := {}
   let ctx := Cambrian.MsgCtx.default
   let s0 := NatSubUnderflow.State.default
-  let (_, r) := NatSubUnderflow.Local.probe s0 ctx inst
+  let (_, r) := NatSubUnderflow.Routes.probe (Cambrian.Generated.World.withNatSubUnderflow Cambrian.Generated.World.default inst s0) inst ctx
   pure (r == 0)
 "#,
         // INTENDED: Lean `Nat` subtraction is total/saturating (`0 - 1 = 0`).
@@ -251,7 +238,7 @@ import Cambrian.Generated.DivByZeroRoutes
   let inst : DivByZero.Identity := {}
   let ctx := Cambrian.MsgCtx.default
   let s0 := DivByZero.State.default
-  match DivByZero.Local.divByZero s0 ctx inst with
+  match DivByZero.Routes.divByZero (Cambrian.Generated.World.withDivByZero Cambrian.Generated.World.default inst s0) inst ctx with
   | Except.error _ => pure true
   | Except.ok _ => pure false
 "#,
@@ -270,7 +257,7 @@ import Cambrian.Generated.SignedSltPureRoutes
   let inst : SignedSltPure.Identity := {}
   let ctx := Cambrian.MsgCtx.default
   let s0 := SignedSltPure.State.default
-  let (_, r) := SignedSltPure.Local.probe s0 ctx inst ((BitVec.ofInt 8 (-1))) ((0 : BitVec 8))
+  let (_, r) := SignedSltPure.Routes.probe (Cambrian.Generated.World.withSignedSltPure Cambrian.Generated.World.default inst s0) inst ctx ((BitVec.ofInt 8 (-1))) ((0 : BitVec 8))
   pure r
 "#,
         expected: "true",
@@ -295,7 +282,7 @@ fn pw3_o002_lean_nat_lowering_documents_total_sub() {
         .get("Cambrian/Generated/NatSubUnderflowRoutes.lean")
         .expect("routes");
     assert!(
-        routes.contains("State × Nat") && routes.contains("(s.m_x - 1)"),
+        routes.contains("World × Nat") && routes.contains("(s₀.m_x - 1)"),
         "PW3-O-002 INTENDED: nat profile must emit total Nat subtraction:\n{routes}"
     );
 }
@@ -350,6 +337,21 @@ fn pw3_o006_evm_forge_div_by_zero_reverts() {
         "PW3-O-006",
     );
     assert!(ok, "PW3-O-006 EVM: 1/0 must revert:\n{log}");
+}
+
+#[test]
+fn p3b_evm_forge_mixed_sign_rule2() {
+    if !has_forge() {
+        eprintln!("skip P3b mixed-sign forge");
+        return;
+    }
+    let (ok, log) = run_forge(
+        &yaml("mixed_sign_rule2_evm.yaml"),
+        "P3MixedSignRule2.t.sol",
+        "test_P3b_",
+        "P3b-mixed-sign",
+    );
+    assert!(ok, "P3b EVM: mixed-sign Rule 2 carriers (SL-04, C17):\n{log}");
 }
 
 #[test]

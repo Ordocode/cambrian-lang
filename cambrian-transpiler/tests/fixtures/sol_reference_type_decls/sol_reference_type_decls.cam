@@ -1,0 +1,31 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+error Rejected(reason: String, codes: Vec<u64>);
+event Logged(reason: String, codes: Vec<u64>);
+
+entity Notes {
+    error Refused(note: String);
+    event Noted(note: String, codes: Vec<u64>);
+
+    routes {
+        #[factory_only] constructor() => []
+        note(n: String) => [
+            emit Noted(n, m_codes);
+            emit Logged(n, m_codes);
+        ]
+        refuse(n: String) where false : throw Refused(n) => []
+        reject(n: String) where false : throw Rejected(n, m_codes) => []
+    }
+
+    m_codes: Vec<u64> { in constructor() => array() }
+}
+
+test "an entity error with a String payload" for Notes {
+    call refuse("hi")
+    expect throw Refused("hi")
+}
+
+test "events with String and Vec parameters" for Notes {
+    call note("hi")
+}

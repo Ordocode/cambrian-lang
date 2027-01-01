@@ -1,0 +1,27 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+pure fn selectKey(keys: Vec<U256>, index: U256) -> U256 { keys[index] }
+
+entity PrivateProbe {
+    identity key: U256
+    routes {
+        #[factory_only] constructor() => []
+        private put(value: U256) => []
+        seed(value: U256) => [call put(value)]
+        view get() -> U256 => [return(stored)]
+        view getSender() -> address => [return(lastSender)]
+        sendTo(targetKey: U256, value: U256) => [
+            put(value) ~> PrivateProbe.address(targetKey)
+        ]
+        phasedSendTo(targetKey: U256, value: U256) => [
+            first: []
+            finish: [put(value) ~> PrivateProbe.address(targetKey)]
+        ]
+        checkedTarget(keys: Vec<U256>, index: U256, value: U256) => [
+            put(value) ~> PrivateProbe.address(selectKey(keys, index))
+        ]
+    }
+    stored: U256 { in put(value) => value }
+    lastSender: address { in put(value) => msg::sender }
+}

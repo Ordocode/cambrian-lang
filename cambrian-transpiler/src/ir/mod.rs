@@ -13,14 +13,18 @@
 //! numeric coercion nodes. Solidity-specific and Lean BitVec-width inference
 //! remain printer-side until later phases.
 
+pub mod cast;
+pub mod checked;
 pub mod expr;
 pub mod lower;
+pub mod place;
 pub mod route;
+pub mod scoped_types;
 pub mod ty;
 
 pub use expr::{
     coerce_binop_operands, coerce_kind_for_cast, infer_type, CoerceKind, InferCtx, TypedExpr,
-    TypedExprKind, IR_BIN_LITERAL_CAST, IR_HEX_LITERAL_CAST,
+    TypedExprKind,
 };
 pub use lower::{lower_expr, lower_program, lower_route, LowerCtx};
 pub use route::{IrStmt, IrTransform, PhaseIr, ProgramIr, RouteIr};

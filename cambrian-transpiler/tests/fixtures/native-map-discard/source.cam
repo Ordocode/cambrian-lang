@@ -1,0 +1,100 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+pure fn discardedDivision(denominator:U256)->U256 { 1 / denominator }
+pure fn discardedValue(denominator:U256,value:U256)->U256 {
+    let _=1 / denominator;
+    value
+}
+entity MapDiscard {
+    routes {
+        #[factory_only] constructor()=>[]
+        write(denominator:U256,value:U256)=>[]
+        erase(denominator:U256)=>[]
+        lexical(denominator:U256,value:U256)=>[]
+        prepared(denominator:U256,value:U256)=>[]
+        conditional(selected:bool,denominator:U256,value:U256)=>[]
+        ordered(denominator:U256,value:U256)=>[]
+        nested(outer:U256,denominator:U256,value:U256)=>[]
+        namedTuple(denominator:U256,value:U256)=>[]
+        borrowedTuple(denominator:U256,value:U256)=>[]
+        borrowedIndexTuple(denominator:U256,value:U256)=>[]
+        staged(denominator:U256,value:U256)=>[begin:[] finish:[]]
+        scalar(denominator:U256,value:U256)=>[]
+        scalarBorrowed(denominator:U256,value:U256)=>[]
+        conditionalValue(selected:bool,left:U256,right:U256)=>[]
+        vector(denominator:U256,value:U256)=>[]
+        view ordinary(denominator:U256,value:U256)->U256=>[return(discardedValue(denominator,value))]
+        view read()->U256=>[return(m_values[7])]
+        view nestedRead(outer:U256)->U256=>[return(m_nested[outer][7])]
+        view itemCount()->U256=>[return(m_items.len())]
+    }
+    m_values:HashMap<U256,U256> {
+        in constructor()=>HashMap::new()
+        in write(denominator,value)=>{
+            let _=1 / denominator;
+            m_values.insert(7,value)
+        }
+        in erase(denominator)=>{
+            let _=discardedDivision(denominator);
+            m_values.remove(7)
+        }
+        in lexical(denominator,value)=>{
+            let divisor=denominator;
+            let _=1 / divisor;
+            m_values.update(7,value)
+        }
+        in prepared(denominator,value)=>{
+            let _=(1 / denominator,value as u8).0;
+            m_values.insert(7,value)
+        }
+        in conditional(selected,denominator,value)=>{if selected {
+            let _=1 / denominator;
+            m_values.insert(7,value)
+        } else { m_values }}
+        in ordered(denominator,value)=>{
+            let _=1 / denominator;
+            m_values.insert(7,(value as u8) as U256)
+        }
+        in conditionalValue(selected,left,right)=>{
+            let chosen=if selected {
+                ((left as u8,1 as U256).0) as U256
+            } else {
+                ((right as u8,1 as U256).0) as U256
+            };
+            m_values.insert(7,chosen)
+        }
+        in namedTuple(denominator,value)=>{
+            let _pair=(1 / denominator,2);
+            m_values.insert(7,value)
+        }
+        in borrowedTuple(denominator,value)=>{
+            let _hidden=(m_values,1 / denominator);
+            m_values.insert(7,value)
+        }
+        in borrowedIndexTuple(denominator,value)=>{
+            let _hidden=(m_nested[1 / denominator],value);
+            m_values.insert(7,value)
+        }
+        in staged(denominator,value)=>finish:{
+            let _=1 / denominator;
+            m_values.insert(7,value)
+        }
+    }
+    m_nested:HashMap<U256,HashMap<U256,U256>> {
+        in constructor()=>HashMap::new()
+        in nested(outer,denominator,value)=>{
+            let inner=m_nested[outer];
+            let _=1 / denominator;
+            m_nested.update(outer,inner.update(7,value))
+        }
+    }
+    m_marker:U256=0 { in staged(denominator,value)=>begin:m_marker+1 }
+    m_scalar:U256=0 {
+        in scalar(denominator,value)=>{let _=1 / denominator; value}
+        in scalarBorrowed(denominator,value)=>{let _hidden=(m_values,1 / denominator); value}
+    }
+    m_items:Vec<U256> {
+        in vector(denominator,value)=>{let _=1 / denominator; m_items.push(value)}
+    }
+}

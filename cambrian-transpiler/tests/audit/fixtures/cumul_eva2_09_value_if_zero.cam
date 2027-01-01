@@ -1,0 +1,16 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// PoC EVA2-09: value `if` without else must not default to 0.
+entity ValIf {
+    routes {
+        #[factory_only]
+        constructor() => []
+
+        pick(on: bool) -> U256 => [
+            if on => [
+                return(1)
+            ]
+        ]
+    }
+}

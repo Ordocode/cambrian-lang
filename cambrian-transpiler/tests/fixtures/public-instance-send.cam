@@ -1,0 +1,28 @@
+// Copyright (C) 2025-2026 The Cambrian Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+pure fn selectKey(keys: Vec<U256>, index: U256) -> U256 { keys[index] }
+
+entity InstanceProbe {
+    identity key: U256
+    routes {
+        #[factory_only] constructor() => []
+        put(value: U256) => []
+        view get() -> U256 => [return(stored)]
+        sendTo(targetKey: U256, value: U256) => [
+            put(value) ~> InstanceProbe.address(targetKey)
+        ]
+        capture(targetKey: U256) -> U256 => [
+            var got = get() ~> InstanceProbe.address(targetKey);
+            return(got)
+        ]
+        phasedCapture(targetKey: U256) -> U256 => [
+            first: [var got = get() ~> InstanceProbe.address(targetKey);]
+            finish: [return(got)]
+        ]
+        checkedTarget(keys: Vec<U256>, index: U256, value: U256) => [
+            put(value) ~> InstanceProbe.address(selectKey(keys, index))
+        ]
+    }
+    stored: U256 { in put(value) => value }
+}

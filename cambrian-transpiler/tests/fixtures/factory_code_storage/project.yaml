@@ -1,0 +1,20 @@
+# Copyright (C) 2025-2026 The Cambrian Authors
+# SPDX-License-Identifier: GPL-3.0-only
+
+name: factory_code_storage
+target: evm
+deterministic_addresses: true
+output_dir: build/
+evm:
+  allow_constructor_payable: true
+# LargeInit's creation code must span two code pages. The optimizer folds its
+# repeating literal to about 7 KB, so the tests build unoptimized (as they did
+# when this project had no foundry.toml); the `deploy` profile still optimizes.
+foundry:
+  solc_version: "0.8.24"
+  evm_version: cancun
+  optimizer: false
+  optimizer_runs: 200
+  via_ir: false
+sources:
+  - Storage.cam
